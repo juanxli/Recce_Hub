@@ -5,6 +5,8 @@
 #include <LovyanGFX.hpp>
 #include <Preferences.h>
 #include <SD.h>
+#include <atomic>
+#include <ctype.h>
 #include <math.h>
 #include <vector>
 #include "hud_types.h"
@@ -355,13 +357,30 @@ public:
     std::vector<RecceNote> snapNotes;
     uint8_t stIdx = 0;
     uint8_t passNum = 1;
-    bool takenData =
-        (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(25)) == pdTRUE);
+    float stageLenM = 2000.0f;
+    bool takenData = false;
+    if (xDataMutex) {
+      for (int attempt = 0; attempt < 3; attempt++) {
+        if (xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          takenData = true;
+          break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+      }
+      if (!takenData) {
+        if (S.powerPhase != PHASE_SLEEP) {
+          pendingExport_ = true;
+          showHudToast("EXPORT BUSY - RETRY", COLOR_AMBER, 1000);
+        }
+        return false;
+      }
+    }
     if (notes_ && noteCount_ > 0) {
       snapNotes.assign(notes_, notes_ + noteCount_);
     }
-    stIdx = S.stageIdx;
-    passNum = S.recce.passNum;
+    stIdx = (S.stageIdx < STAGE_COUNT) ? S.stageIdx : 0;
+    passNum = max((uint8_t)1, S.recce.passNum);
+    stageLenM = hudResolveStage(S, stIdx).lengthKm * 1000.0f;
     if (takenData)
       xSemaphoreGive(xDataMutex);
 
@@ -385,8 +404,43 @@ public:
     }
     stageSlug[j] = '\0';
 
+    // Auto-increment passNum by scanning /recce/ so exports after reboot never overwrite prior passes
+    {
+      char prefix[48];
+      snprintf(prefix, sizeof(prefix), "T4S3_%s_P", stageSlug);
+      const size_t prefixLen = strlen(prefix);
+      uint16_t maxFoundPass = 0;
+      File dir = SD.open("/recce");
+      if (dir && dir.isDirectory()) {
+        File entry = dir.openNextFile();
+        while (entry) {
+          const char *en = entry.name();
+          if (en) {
+            const char *slash = strrchr(en, '/');
+            const char *fn = slash ? (slash + 1) : en;
+            if (strncasecmp(fn, prefix, prefixLen) == 0) {
+              const char *pNum = fn + prefixLen;
+              if (isdigit((unsigned char)*pNum)) {
+                char *endPtr = nullptr;
+                unsigned long v = strtoul(pNum, &endPtr, 10);
+                if (endPtr > pNum && *endPtr == '_' && v > maxFoundPass && v <= 255UL) {
+                  maxFoundPass = (uint16_t)v;
+                }
+              }
+            }
+          }
+          entry.close();
+          entry = dir.openNextFile();
+        }
+        dir.close();
+      }
+      if (maxFoundPass >= passNum) {
+        passNum = (maxFoundPass < 255U) ? (uint8_t)(maxFoundPass + 1U) : 255U;
+      }
+    }
+
     char base[80];
-    snprintf(base, sizeof(base), "/recce/T4S3_%s_P%u", stageSlug, passNum);
+    snprintf(base, sizeof(base), "/recce/T4S3_%s_P%u", stageSlug, (unsigned)passNum);
     uint8_t filesOk = 0;
 
     // 1. Standard Full CSV
@@ -431,7 +485,7 @@ public:
           const RecceNote &n = snapNotes[i];
           uint32_t nextD = (i + 1 < count)
                                ? snapNotes[i + 1].distM
-                               : (uint32_t)(hudResolveStage(S, stIdx).lengthKm * 1000.0f);
+                               : (uint32_t)max(0.0f, stageLenM);
           int32_t gap = max((int32_t)0, (int32_t)nextD - (int32_t)n.distM);
           f.printf("%u,%lu,%ld,", i + 1, (unsigned long)n.distM, (long)gap);
           writeCsvField(f, n.dir);
@@ -522,14 +576,12 @@ public:
 
     xSemaphoreGive(xSdMutex);
     if (filesOk == 4) {
-      if (xDataMutex &&
-          xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(25)) == pdTRUE) {
-        if (S.recce.passNum < 255)
-          S.recce.passNum++;
+      uint8_t nextPass = (passNum < 255U) ? (uint8_t)(passNum + 1U) : 255U;
+      if (!xDataMutex) {
+        S.recce.passNum = nextPass;
+      } else if (xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        S.recce.passNum = nextPass;
         xSemaphoreGive(xDataMutex);
-      } else {
-        if (S.recce.passNum < 255)
-          S.recce.passNum++;
       }
       AudioEngine::instance().enqueueTone(1760, 80, 0.35f, 2, 50, false);
       showHudToast("EXPORTED 4 FORMATS TO SD!", COLOR_EMERALD, 1500);
@@ -811,6 +863,7 @@ public:
 
   uint16_t getNoteCount() const { return noteCount_; }
   const RecceNote *getNotes() const { return notes_; }
+  bool isClearArmed() const { return clearArmed_; }
 
 private:
   RecceEngine() = default;
@@ -1014,20 +1067,56 @@ public:
     return tl;
   }
 
-  bool startNewFile() {
+  void requestStartNewFile(uint8_t stageIdx) {
+    pendingStageIdx_.store((stageIdx < STAGE_COUNT) ? stageIdx : 0,
+                           std::memory_order_relaxed);
+    pendingCmd_.store(LOG_CMD_START, std::memory_order_release);
+  }
+
+  void requestCloseFile() {
+    pendingCmd_.store(LOG_CMD_CLOSE, std::memory_order_release);
+  }
+
+  void processPending() {
+    uint8_t cmd = pendingCmd_.exchange(LOG_CMD_NONE, std::memory_order_acq_rel);
+    bool lockBusy = false;
+    if (cmd == LOG_CMD_START) {
+      startNewFile(pendingStageIdx_.load(std::memory_order_acquire), &lockBusy);
+    } else if (cmd == LOG_CMD_CLOSE) {
+      closeFile(&lockBusy);
+    }
+    if (lockBusy && cmd != LOG_CMD_NONE) {
+      uint8_t expected = LOG_CMD_NONE;
+      pendingCmd_.compare_exchange_strong(expected, cmd,
+                                          std::memory_order_release,
+                                          std::memory_order_relaxed);
+    }
+  }
+
+  bool startNewFile(uint8_t stageIdx = 255, bool *outLockBusy = nullptr) {
+    if (outLockBusy)
+      *outLockBusy = false;
     if (!S.sdOk || !xSdMutex)
       return false;
-    if (xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(100)) != pdTRUE)
+    uint8_t safeIdx = (stageIdx < STAGE_COUNT)
+                          ? stageIdx
+                          : ((S.stageIdx < STAGE_COUNT) ? S.stageIdx : 0);
+    if (xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+      if (outLockBusy)
+        *outLockBusy = true;
       return false;
+    }
 
-    if (logFile_)
+    if (logFile_) {
       logFile_.close();
+      fileOpen_.store(false, std::memory_order_release);
+    }
     if (!SD.exists("/logs"))
       SD.mkdir("/logs");
 
     uint32_t seq = nextLogSeq();
     char name[64];
-    snprintf(name, sizeof(name), "/logs/T4S3_S%u_%04lu.csv", S.stageIdx,
+    snprintf(name, sizeof(name), "/logs/T4S3_S%u_%04lu.csv", (unsigned)safeIdx,
              (unsigned long)seq);
     logFile_ = SD.open(name, FILE_WRITE);
     if (logFile_) {
@@ -1040,6 +1129,7 @@ public:
       }
       if (hdrBytes == 0 || logFile_.getWriteError()) {
         logFile_.close();
+        fileOpen_.store(false, std::memory_order_release);
         xSemaphoreGive(xSdMutex);
         updateSharedLogState(true, false, false, false);
         showHudToast("SD LOG OPEN ERROR", COLOR_RED, 1400);
@@ -1049,12 +1139,15 @@ public:
       errStreak_ = 0;
     }
     bool opened = (bool)logFile_;
+    fileOpen_.store(opened, std::memory_order_release);
     xSemaphoreGive(xSdMutex);
     updateSharedLogState(true, opened, opened, false);
     return opened;
   }
 
-  void closeFile() {
+  void closeFile(bool *outLockBusy = nullptr) {
+    if (outLockBusy)
+      *outLockBusy = false;
     if (!xSdMutex)
       return;
     if (xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
@@ -1062,17 +1155,24 @@ public:
         logFile_.flush();
         logFile_.close();
       }
+      fileOpen_.store(false, std::memory_order_release);
+      if (!outLockBusy) {
+        pendingCmd_.store(LOG_CMD_NONE, std::memory_order_release);
+      }
       xSemaphoreGive(xSdMutex);
       updateSharedLogState(true, false, false, false);
+    } else if (outLockBusy) {
+      *outLockBusy = true;
     }
   }
 
   void logRow25Hz(const TelemetryLogSample &smp) {
-    if (!S.sdOk || !logFile_ || !xSdMutex)
+    if (!S.sdOk || !fileOpen_.load(std::memory_order_acquire) || !xSdMutex)
       return;
 
     if (xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(8)) == pdTRUE) {
       if (!logFile_) {
+        fileOpen_.store(false, std::memory_order_release);
         xSemaphoreGive(xSdMutex);
         return;
       }
@@ -1115,6 +1215,7 @@ public:
         errStreak_++;
         if (errStreak_ >= 5) {
           logFile_.close();
+          fileOpen_.store(false, std::memory_order_release);
           halted = true;
         }
       }
@@ -1130,7 +1231,15 @@ public:
 
 private:
   TelemetryLogger() = default;
+  enum PendingLogCmd : uint8_t {
+    LOG_CMD_NONE = 0,
+    LOG_CMD_START = 1,
+    LOG_CMD_CLOSE = 2
+  };
   File logFile_;
+  std::atomic<bool> fileOpen_{false};
+  std::atomic<uint8_t> pendingCmd_{LOG_CMD_NONE};
+  std::atomic<uint8_t> pendingStageIdx_{0};
   uint8_t flushCounter_ = 0;
   uint8_t errStreak_ = 0;
   uint32_t fallbackSeq_ = 0;
@@ -1170,7 +1279,9 @@ private:
 };
 
 inline void hudStartTelemetryLog() {
-  TelemetryLogger::instance().startNewFile();
+  TelemetryLogger::instance().requestStartNewFile(S.stageIdx);
 }
 
-inline void hudStopTelemetryLog() { TelemetryLogger::instance().closeFile(); }
+inline void hudStopTelemetryLog() {
+  TelemetryLogger::instance().requestCloseFile();
+}

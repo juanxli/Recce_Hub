@@ -12,6 +12,7 @@
 #include <SD.h>
 #include <SPI.h>
 #include <Wire.h>
+#include <atomic>
 #include <driver/rtc_io.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
@@ -67,7 +68,128 @@ static Bmi088 *bmi = nullptr;
 static bool s_imuCalSaved = false;
 static bool s_canvasReady = false;
 static volatile bool s_sleepRequested = false;
+static std::atomic<bool> s_sleepPhaseFlag{false};
+static std::atomic<bool> s_sensorParked{false};
 static bool s_sleepConfirmArmed = false;
+
+enum DeferredBleOp : uint8_t {
+  DEF_BLE_NONE = 0,
+  DEF_OBD_SCAN,
+  DEF_OBD_CONNECT_CAND,
+  DEF_OBD_DISCONNECT,
+  DEF_OBD_FORGET,
+  DEF_PHN_SCAN,
+  DEF_PHN_CONNECT_CAND,
+  DEF_PHN_ARM_ADV,
+  DEF_PHN_FORGET,
+  DEF_PHN_TOGGLE_ROUTE,
+  DEF_PHN_TOGGLE_OUT,
+  DEF_PHN_SET_OUT,
+  DEF_PHN_SAVE_PREFS,
+  DEF_CAM_SCAN,
+  DEF_CAM_CONNECT_CAND,
+  DEF_CAM_ARM_INSTA_ADV,
+  DEF_CAM_FORGET,
+  DEF_CAM_TOGGLE_AUTOREC,
+  DEF_CAM_TOGGLE_HILIGHT,
+  DEF_CAM_TOGGLE_GPSPUSH
+};
+struct DeferredBleCmd {
+  DeferredBleOp op;
+  int16_t arg;
+};
+static DeferredBleCmd s_defBleQ[16] = {};
+static uint8_t s_defBleHead = 0;
+static uint8_t s_defBleTail = 0;
+static uint8_t s_defBleCount = 0;
+static portMUX_TYPE s_defBleMux = portMUX_INITIALIZER_UNLOCKED;
+
+static void queueDeferredBleOp(DeferredBleOp op, int16_t arg = 0) {
+  portENTER_CRITICAL(&s_defBleMux);
+  if (s_defBleCount < 16U) {
+    s_defBleQ[s_defBleTail] = {op, arg};
+    s_defBleTail = (uint8_t)((s_defBleTail + 1U) % 16U);
+    s_defBleCount++;
+  }
+  portEXIT_CRITICAL(&s_defBleMux);
+}
+
+static void drainDeferredBleOps() {
+  for (;;) {
+    DeferredBleCmd cmd = {DEF_BLE_NONE, 0};
+    portENTER_CRITICAL(&s_defBleMux);
+    if (s_defBleCount > 0U) {
+      cmd = s_defBleQ[s_defBleHead];
+      s_defBleHead = (uint8_t)((s_defBleHead + 1U) % 16U);
+      s_defBleCount--;
+    }
+    portEXIT_CRITICAL(&s_defBleMux);
+    if (cmd.op == DEF_BLE_NONE)
+      break;
+    switch (cmd.op) {
+    case DEF_OBD_SCAN:
+      BleObdEngine::instance().startScan((uint32_t)max<int16_t>(1, cmd.arg));
+      break;
+    case DEF_OBD_CONNECT_CAND:
+      BleObdEngine::instance().connectCandidate((int)cmd.arg);
+      break;
+    case DEF_OBD_DISCONNECT:
+      BleObdEngine::instance().disconnectClient();
+      break;
+    case DEF_OBD_FORGET:
+      BleObdEngine::instance().forgetBond();
+      break;
+    case DEF_PHN_SCAN:
+      PhoneBridgeEngine::instance().startScan(
+          (uint32_t)max<int16_t>(1, cmd.arg));
+      break;
+    case DEF_PHN_CONNECT_CAND:
+      PhoneBridgeEngine::instance().connectCandidate((int)cmd.arg);
+      break;
+    case DEF_PHN_ARM_ADV:
+      PhoneBridgeEngine::instance().armAdvertisingWait(cmd.arg != 0);
+      break;
+    case DEF_PHN_FORGET:
+      PhoneBridgeEngine::instance().forgetBond();
+      break;
+    case DEF_PHN_TOGGLE_ROUTE:
+      PhoneBridgeEngine::instance().toggleRouteProfile();
+      break;
+    case DEF_PHN_TOGGLE_OUT:
+      PhoneBridgeEngine::instance().toggleCopilotOut();
+      break;
+    case DEF_PHN_SET_OUT:
+      PhoneBridgeEngine::instance().setDesiredAudioOut(cmd.arg != 0);
+      break;
+    case DEF_PHN_SAVE_PREFS:
+      PhoneBridgeEngine::instance().savePrefs();
+      break;
+    case DEF_CAM_SCAN:
+      CamBleEngine::instance().startScan((uint32_t)max<int16_t>(1, cmd.arg));
+      break;
+    case DEF_CAM_CONNECT_CAND:
+      CamBleEngine::instance().connectCandidate((int)cmd.arg);
+      break;
+    case DEF_CAM_ARM_INSTA_ADV:
+      CamBleEngine::instance().armInsta360RemoteAdv();
+      break;
+    case DEF_CAM_FORGET:
+      CamBleEngine::instance().forgetBond();
+      break;
+    case DEF_CAM_TOGGLE_AUTOREC:
+      CamBleEngine::instance().toggleAutoRec();
+      break;
+    case DEF_CAM_TOGGLE_HILIGHT:
+      CamBleEngine::instance().toggleHilightSync();
+      break;
+    case DEF_CAM_TOGGLE_GPSPUSH:
+      CamBleEngine::instance().toggleGpsPush();
+      break;
+    default:
+      break;
+    }
+  }
+}
 static volatile bool s_saveSettingsReq = false;
 static volatile bool s_saveFaultsReq = false;
 static volatile bool s_saveBattNvsReq = false;
@@ -997,7 +1119,7 @@ void releaseStageLaunchNow() {
   }
 
   if (S.sdOk) {
-    TelemetryLogger::instance().startNewFile();
+    hudStartTelemetryLog();
   }
   showHudToast("GREEN LIGHT · GO!", hudCol(COLOR_EMERALD), 1100);
 }
@@ -1008,9 +1130,17 @@ void enterDeepSleep() {
     return;
   s_sleeping = true;
 
-  CamBleEngine::instance().stopRecording("SLEEP");
-  vTaskDelay(pdMS_TO_TICKS(180));
+  // 1. Stop active camera recording before entering PHASE_SLEEP (~400ms max wait with early exit)
+  if (CamBleEngine::instance().stopRecording("SLEEP")) {
+    const uint32_t camStopT0 = millis();
+    while ((millis() - camStopT0) < 400UL &&
+           CamBleEngine::instance().isStopPending()) {
+      esp_task_wdt_reset();
+      vTaskDelay(pdMS_TO_TICKS(15));
+    }
+  }
 
+  // 2. Publish PHASE_SLEEP so Core 0 tasks self-park cleanly outside all mutexes
   if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     S.powerPhase = PHASE_SLEEP;
     if (S.lowBattAutoDimmed) {
@@ -1021,11 +1151,25 @@ void enterDeepSleep() {
   } else {
     S.powerPhase = PHASE_SLEEP;
   }
+  s_sleepPhaseFlag.store(true, std::memory_order_release);
+  AudioEngine::instance().stopAll();
 
-  // Disarm Task Watchdog before sleeping & exporting SD logs
+  // 3. Cooperative self-park wait (<=250ms) for hSensorTask & AudioPcmTask with zero mutexes held
+  const uint32_t parkT0 = millis();
+  while ((millis() - parkT0) < 250UL) {
+    const bool sensorDone =
+        (!hSensorTask) || s_sensorParked.load(std::memory_order_acquire);
+    const bool audioDone = (!AudioEngine::instance().isInitialized()) ||
+                           AudioEngine::instance().isSleepParked();
+    if (sensorDone && audioDone)
+      break;
+    esp_task_wdt_reset();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+
+  // 4. Disarm Task Watchdog before sleeping & exporting SD logs (never vTaskSuspend mid-mutex)
   if (hSensorTask) {
     esp_task_wdt_delete(hSensorTask);
-    vTaskSuspend(hSensorTask);
   }
   esp_task_wdt_delete(nullptr);
   esp_task_wdt_deinit();
@@ -1038,9 +1182,9 @@ void enterDeepSleep() {
     RecceEngine::instance().exportAllFormatsToSd();
   }
   TelemetryLogger::instance().closeFile();
-  AudioEngine::instance().stopAll();
   BleRadioCoordinator::instance().stopAllForSleep();
   BleObdEngine::instance().disconnectClient();
+  PhoneBridgeEngine::instance().disconnectClient();
   CamBleEngine::instance().disconnectClient();
 
   // Flush dark WS2812B frame and sleep GNSS/IMU/Display BEFORE cutting 5V boost
@@ -1900,11 +2044,21 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
   bool pending25HzStep = false;
 
   for (;;) {
+    if (s_sleepPhaseFlag.load(std::memory_order_acquire) ||
+        S.powerPhase == PHASE_SLEEP) {
+      s_sensorParked.store(true, std::memory_order_release);
+      for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+      }
+    }
     esp_task_wdt_reset();
     vTaskDelayUntil(&xLastWakeTime, xFreq);
-    if (S.powerPhase == PHASE_SLEEP) {
-      vTaskDelay(pdMS_TO_TICKS(50));
-      continue;
+    if (s_sleepPhaseFlag.load(std::memory_order_acquire) ||
+        S.powerPhase == PHASE_SLEEP) {
+      s_sensorParked.store(true, std::memory_order_release);
+      for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+      }
     }
     uint32_t nowMs = millis();
     float dt = constrain((float)(nowMs - lastStepMs) / 1000.0f, 0.001f, 0.05f);
@@ -2505,7 +2659,7 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             }
             AudioEngine::instance().enqueueCue(CUE_FINISH, false);
             hudNotifyCamEvent(CAM_EVT_FINISH);
-            TelemetryLogger::instance().closeFile();
+            hudStopTelemetryLog();
           } else {
             TrackProEngine::instance().step(dt, customTrackGateHit);
           }
@@ -2610,7 +2764,7 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             }
             AudioEngine::instance().enqueueCue(CUE_FINISH, false);
             hudNotifyCamEvent(CAM_EVT_FINISH);
-            TelemetryLogger::instance().closeFile();
+            hudStopTelemetryLog();
           }
         }
       }
@@ -2660,8 +2814,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
 
       xSemaphoreGive(xDataMutex);
 
-      // Execute MicroSD writes OUTSIDE xDataMutex so UI/BLE never stall on card
-      // latency
+      // Execute MicroSD open/close/writes OUTSIDE xDataMutex so UI/BLE never stall on card latency
+      TelemetryLogger::instance().processPending();
       if (wantLogRow) {
         TelemetryLogger::instance().logRow25Hz(logSample);
       }
@@ -6180,7 +6334,7 @@ static void maybeAutoScanPhoneTabLocked() {
   if (S.bleTab == BLE_TAB_PHONE && S.phone.state == PHN_UNPAIRED &&
       S.phone.candidateCount == 0 &&
       !BleRadioCoordinator::instance().isScanning()) {
-    PhoneBridgeEngine::instance().startScan(4);
+    queueDeferredBleOp(DEF_PHN_SCAN, 4);
   }
 }
 
@@ -6208,14 +6362,14 @@ void executeShortTap(uint8_t btnIdx) {
         if (S.phone.state != PHN_LINKED && S.phone.candidateCount > 0)
           S.phone.focusIdx = (S.phone.focusIdx + 1) % S.phone.candidateCount;
         else
-          PhoneBridgeEngine::instance().toggleRouteProfile();
+          queueDeferredBleOp(DEF_PHN_TOGGLE_ROUTE);
       } else {
         if (S.cam.state == CAM_LINKED && S.cam.recording)
           CamBleEngine::instance().triggerHiLight("BTN1");
         else if (S.cam.candidateCount > 0)
           S.cam.focusIdx = (S.cam.focusIdx + 1) % S.cam.candidateCount;
         else
-          CamBleEngine::instance().toggleAutoRec();
+          queueDeferredBleOp(DEF_CAM_TOGGLE_AUTOREC);
       }
       return;
     }
@@ -6241,16 +6395,16 @@ void executeShortTap(uint8_t btnIdx) {
     if (S.bleOverlayOpen) {
       if (S.bleTab == BLE_TAB_OBD) {
         if (S.bleState == BLE_LIST && S.bleCandidateCount > 0)
-          BleObdEngine::instance().connectCandidate(S.bleFocusIdx);
+          queueDeferredBleOp(DEF_OBD_CONNECT_CAND, S.bleFocusIdx);
         else
-          BleObdEngine::instance().startScan(4);
+          queueDeferredBleOp(DEF_OBD_SCAN, 4);
       } else if (S.bleTab == BLE_TAB_PHONE) {
         if (S.phone.state == PHN_LINKED)
-          PhoneBridgeEngine::instance().toggleCopilotOut();
+          queueDeferredBleOp(DEF_PHN_TOGGLE_OUT);
         else if (S.phone.candidateCount > 0 && S.phone.state != PHN_CONNECTING)
-          PhoneBridgeEngine::instance().connectCandidate(S.phone.focusIdx);
+          queueDeferredBleOp(DEF_PHN_CONNECT_CAND, S.phone.focusIdx);
         else
-          PhoneBridgeEngine::instance().startScan(4);
+          queueDeferredBleOp(DEF_PHN_SCAN, 4);
       } else {
         if (S.cam.state == CAM_LINKED) {
           if (S.cam.recording)
@@ -6259,9 +6413,9 @@ void executeShortTap(uint8_t btnIdx) {
             CamBleEngine::instance().startRecording("BTN2");
         } else if (S.cam.candidateCount > 0 && S.cam.state != CAM_CONNECTING &&
                    S.cam.state != CAM_ADV_INSTA) {
-          CamBleEngine::instance().connectCandidate(S.cam.focusIdx);
+          queueDeferredBleOp(DEF_CAM_CONNECT_CAND, S.cam.focusIdx);
         } else {
-          CamBleEngine::instance().startScan(4);
+          queueDeferredBleOp(DEF_CAM_SCAN, 4);
         }
       }
       return;
@@ -6661,7 +6815,7 @@ void hudDispatchPhoneRemoteCmd(uint8_t opcode, uint8_t arg) {
     break;
   case PHN_CMD_SET_ROUTE_MODE:
     S.phone.routeMode = (arg == 1) ? PHONE_HFP_CALL : PHONE_NAV_DUCK;
-    PhoneBridgeEngine::instance().savePrefs();
+    queueDeferredBleOp(DEF_PHN_SAVE_PREFS);
     appendLogRing(S.phone.logLines, S.phone.logCount,
                   S.phone.routeMode == PHONE_HFP_CALL
                       ? "[0xFF13] Route -> HFP Call"
@@ -6681,7 +6835,7 @@ void hudDispatchPhoneRemoteCmd(uint8_t opcode, uint8_t arg) {
     CamBleEngine::instance().triggerHiLight("PHONE");
     break;
   case PHN_CMD_SET_AUDIO_OUT:
-    PhoneBridgeEngine::instance().setDesiredAudioOutLocked(arg == 1);
+    queueDeferredBleOp(DEF_PHN_SET_OUT, arg == 1 ? 1 : 0);
     break;
   case PHN_CMD_LOCK_START_FLAG:
     hudToggleStageFlagLocked(S.stageIdx, false);
@@ -6844,21 +6998,21 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
       } else if (S.bleTab == BLE_TAB_PHONE) {
         if (S.phone.state == PHN_LINKED) {
           if (ty < 146)
-            PhoneBridgeEngine::instance().toggleCopilotOut();
+            queueDeferredBleOp(DEF_PHN_TOGGLE_OUT);
           else if (ty < 218)
-            PhoneBridgeEngine::instance().toggleRouteProfile();
+            queueDeferredBleOp(DEF_PHN_TOGGLE_ROUTE);
           else if (ty < 292)
             PhoneBridgeEngine::instance().testVoiceCue();
         } else if (S.phone.candidateCount > 0) {
           int tapped =
               constrain((ty - 76) / 46, 0, (int)S.phone.candidateCount - 1);
           if (tapped == S.phone.focusIdx && S.phone.state != PHN_CONNECTING) {
-            PhoneBridgeEngine::instance().connectCandidate(tapped);
+            queueDeferredBleOp(DEF_PHN_CONNECT_CAND, (int16_t)tapped);
           } else {
             S.phone.focusIdx = tapped;
           }
         } else if (ty >= 264) {
-          PhoneBridgeEngine::instance().toggleRouteProfile();
+          queueDeferredBleOp(DEF_PHN_TOGGLE_ROUTE);
         }
       } else {
         if (S.cam.state == CAM_LINKED) {
@@ -6870,17 +7024,17 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
           } else if (ty < 216) {
             CamBleEngine::instance().triggerHiLight("TOUCH");
           } else if (ty < 286) {
-            CamBleEngine::instance().toggleAutoRec();
+            queueDeferredBleOp(DEF_CAM_TOGGLE_AUTOREC);
           } else if (tx < 152) {
             if (ty < 322)
-              CamBleEngine::instance().toggleHilightSync();
+              queueDeferredBleOp(DEF_CAM_TOGGLE_HILIGHT);
             else
-              CamBleEngine::instance().toggleGpsPush();
+              queueDeferredBleOp(DEF_CAM_TOGGLE_GPSPUSH);
           }
         } else if (S.cam.candidateCount > 0 && S.cam.state != CAM_ADV_INSTA) {
           int tapped = constrain((ty - 76) / 46, 0, (int)S.cam.candidateCount - 1);
           if (tapped == S.cam.focusIdx && S.cam.state != CAM_CONNECTING) {
-            CamBleEngine::instance().connectCandidate(tapped);
+            queueDeferredBleOp(DEF_CAM_CONNECT_CAND, (int16_t)tapped);
           } else {
             S.cam.focusIdx = tapped;
           }
@@ -6891,35 +7045,35 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
     if (ty >= 372 && ty <= 430) {
       if (S.bleTab == BLE_TAB_OBD) {
         if (tx < 198)
-          BleObdEngine::instance().startScan(4);
+          queueDeferredBleOp(DEF_OBD_SCAN, 4);
         else if (tx < 395) {
           if (S.bleState == BLE_LINKED)
-            BleObdEngine::instance().disconnectClient();
+            queueDeferredBleOp(DEF_OBD_DISCONNECT);
           else if (S.bleCandidateCount > 0)
-            BleObdEngine::instance().connectCandidate(S.bleFocusIdx);
+            queueDeferredBleOp(DEF_OBD_CONNECT_CAND, S.bleFocusIdx);
           else
-            BleObdEngine::instance().startScan(4);
+            queueDeferredBleOp(DEF_OBD_SCAN, 4);
         } else {
-          BleObdEngine::instance().forgetBond(true);
+          queueDeferredBleOp(DEF_OBD_FORGET);
         }
       } else if (S.bleTab == BLE_TAB_PHONE) {
         if (tx < 198)
-          PhoneBridgeEngine::instance().startScan(4);
+          queueDeferredBleOp(DEF_PHN_SCAN, 4);
         else if (tx < 395) {
           if (S.phone.state == PHN_LINKED)
-            PhoneBridgeEngine::instance().toggleCopilotOut();
+            queueDeferredBleOp(DEF_PHN_TOGGLE_OUT);
           else if (S.phone.state == PHN_CONNECTING)
             showHudToast("CONNECTING TO PHONE...", COLOR_AMBER, 800);
           else if (S.phone.candidateCount > 0)
-            PhoneBridgeEngine::instance().connectCandidate(S.phone.focusIdx);
+            queueDeferredBleOp(DEF_PHN_CONNECT_CAND, S.phone.focusIdx);
           else
-            PhoneBridgeEngine::instance().armAdvertisingWait(false);
+            queueDeferredBleOp(DEF_PHN_ARM_ADV, 0);
         } else {
-          PhoneBridgeEngine::instance().forgetBond(true);
+          queueDeferredBleOp(DEF_PHN_FORGET);
         }
       } else {
         if (tx < 198)
-          CamBleEngine::instance().startScan(4);
+          queueDeferredBleOp(DEF_CAM_SCAN, 4);
         else if (tx < 395) {
           if (S.cam.state == CAM_LINKED) {
             if (S.cam.recording)
@@ -6929,12 +7083,12 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
           } else if (S.cam.state == CAM_CONNECTING) {
             showHudToast("CONNECTING TO CAMERA...", COLOR_AMBER, 800);
           } else if (S.cam.candidateCount > 0) {
-            CamBleEngine::instance().connectCandidate(S.cam.focusIdx);
+            queueDeferredBleOp(DEF_CAM_CONNECT_CAND, S.cam.focusIdx);
           } else {
-            CamBleEngine::instance().armInsta360RemoteAdv(true);
+            queueDeferredBleOp(DEF_CAM_ARM_INSTA_ADV);
           }
         } else {
-          CamBleEngine::instance().forgetBond(true);
+          queueDeferredBleOp(DEF_CAM_FORGET);
         }
       }
     }
@@ -7397,6 +7551,7 @@ enum FingerDragKind : uint8_t {
 };
 
 static constexpr uint8_t PIN_TP_INT = 8; // CST226SE IRQ (active LOW)
+static HUDState s_renderSnap; // Shared Core-1 snapshot (reused by Finger-Drag base + loop render)
 static HUDState s_dragSnapState;
 static FingerDragKind s_fDragKind = FDRAG_NONE;
 static int8_t s_fDragDir = 0;
@@ -7409,22 +7564,44 @@ static float s_fAnimTarget = 0.0f;
 static bool s_fAnimCommit = false;
 static bool s_fDragCloseIsBle = false;
 
-static void renderHudStateIntoBuf(const HUDState &st, uint16_t *dstBuf) {
+struct FingerDragRenderJob {
+  bool active = false;
+  bool needTarget = false;
+  bool swapAB = false; // false: base->snapA, target->snapB; true: base->snapB, target->snapA
+  HudDisplayNote note = {};
+};
+
+static void renderHudStateIntoBuf(const HUDState &st, const HudDisplayNote &note,
+                                  uint16_t *dstBuf, bool reuseLiveCanvas) {
   if (!s_canvasReady || !dstBuf)
     return;
-  if (&st == &S && s_canvasHasLiveFrame) {
+  if (reuseLiveCanvas && s_canvasHasLiveFrame) {
     memcpy(dstBuf, canvas.getBuffer(), DisplayFastEngine::FRAME_BYTES);
     return;
   }
-  const StageDef stDef = hudResolveStage(st);
-  const HudDisplayNote note = resolveActiveHudNote(stDef, st);
   renderDisplayScene(st, note);
   s_canvasHasLiveFrame = false;
   memcpy(dstBuf, canvas.getBuffer(), DisplayFastEngine::FRAME_BYTES);
 }
 
+static void executeFingerDragRenderOffLock(const FingerDragRenderJob &job) {
+  if (!job.active)
+    return;
+  DisplayFastEngine &disp = DisplayFastEngine::instance();
+  if (!disp.isReady() || !disp.snapA() || !disp.snapB())
+    return;
+  uint16_t *baseBuf = job.swapAB ? disp.snapB() : disp.snapA();
+  uint16_t *targetBuf = job.swapAB ? disp.snapA() : disp.snapB();
+  // Base runs first so it can fast-copy live canvas before target overwrites it.
+  renderHudStateIntoBuf(s_renderSnap, job.note, baseBuf, true);
+  if (job.needTarget) {
+    renderHudStateIntoBuf(s_dragSnapState, job.note, targetBuf, false);
+  }
+}
+
 static bool engageFingerDragLocked(int16_t startX, int16_t startY, int16_t dx,
-                                   int16_t dy) {
+                                   int16_t dy, FingerDragRenderJob &job) {
+  job = {};
   DisplayFastEngine &disp = DisplayFastEngine::instance();
   if (!disp.isReady() || !disp.snapA() || !disp.snapB())
     return false;
@@ -7448,26 +7625,34 @@ static bool engageFingerDragLocked(int16_t startX, int16_t startY, int16_t dx,
   s_fAnimActive = false;
   s_fDragCloseIsBle = false;
 
+  auto prepareJob = [&](bool needTarget, bool swapAB) {
+    s_renderSnap = S;
+    if (needTarget) {
+      s_dragSnapState = S;
+    }
+    const StageDef curSt = hudResolveStage(S);
+    job.note = resolveActiveHudNote(curSt, S);
+    job.active = true;
+    job.needTarget = needTarget;
+    job.swapAB = swapAB;
+  };
+
   if (S.bleOverlayOpen) {
     if (horiz) {
       s_fDragKind = FDRAG_BLE_TAB_H;
       s_fDragDir = (dx < 0) ? +1 : -1;
       s_fDragTargetIdx =
           (uint8_t)(((int)S.bleTab + (s_fDragDir > 0 ? 1 : 2)) % 3);
-      renderHudStateIntoBuf(S, disp.snapA());
-      s_dragSnapState = S;
+      prepareJob(true, false);
       s_dragSnapState.bleTab = (BleOverlayTab)s_fDragTargetIdx;
-      renderHudStateIntoBuf(s_dragSnapState, disp.snapB());
       s_fDragOff = constrain((float)sdx, -600.0f, 600.0f);
       return true;
     }
     if (dy < 0 && startY >= 160) {
       s_fDragKind = FDRAG_OVERLAY_PUSH_UP;
       s_fDragCloseIsBle = true;
-      renderHudStateIntoBuf(S, disp.snapB());
-      s_dragSnapState = S;
+      prepareJob(true, true);
       s_dragSnapState.bleOverlayOpen = false;
-      renderHudStateIntoBuf(s_dragSnapState, disp.snapA());
       s_fDragOff = constrain((float)sdy, -450.0f, 0.0f);
       return true;
     }
@@ -7480,21 +7665,17 @@ static bool engageFingerDragLocked(int16_t startX, int16_t startY, int16_t dx,
       s_fDragDir = (dx < 0) ? +1 : -1;
       s_fDragTargetIdx =
           (uint8_t)(((int)S.menuTab + (s_fDragDir > 0 ? 1 : 2)) % 3);
-      renderHudStateIntoBuf(S, disp.snapA());
-      s_dragSnapState = S;
+      prepareJob(true, false);
       s_dragSnapState.menuTab = (MenuTab)s_fDragTargetIdx;
       s_dragSnapState.menuFocusIdx = 0;
-      renderHudStateIntoBuf(s_dragSnapState, disp.snapB());
       s_fDragOff = constrain((float)sdx, -600.0f, 600.0f);
       return true;
     }
     if (dy < 0 && startY >= 160) {
       s_fDragKind = FDRAG_OVERLAY_PUSH_UP;
       s_fDragCloseIsBle = false;
-      renderHudStateIntoBuf(S, disp.snapB());
-      s_dragSnapState = S;
+      prepareJob(true, true);
       s_dragSnapState.menuOpen = false;
-      renderHudStateIntoBuf(s_dragSnapState, disp.snapA());
       s_fDragOff = constrain((float)sdy, -450.0f, 0.0f);
       return true;
     }
@@ -7504,10 +7685,8 @@ static bool engageFingerDragLocked(int16_t startX, int16_t startY, int16_t dx,
   if (S.recce.active) {
     if (!horiz && dy > 0 && startY < 160) {
       s_fDragKind = FDRAG_RECCE_PUSH_DOWN;
-      renderHudStateIntoBuf(S, disp.snapB());
-      s_dragSnapState = S;
+      prepareJob(true, true);
       s_dragSnapState.recce.active = false;
-      renderHudStateIntoBuf(s_dragSnapState, disp.snapA());
       s_fDragOff = constrain((float)sdy, 0.0f, 450.0f);
       return true;
     }
@@ -7521,22 +7700,18 @@ static bool engageFingerDragLocked(int16_t startX, int16_t startY, int16_t dx,
     s_fDragKind = FDRAG_VIEW_H;
     s_fDragDir = (dx < 0) ? +1 : -1;
     s_fDragTargetIdx = (uint8_t)((S.activeView + 5 + s_fDragDir) % 5);
-    renderHudStateIntoBuf(S, disp.snapA());
-    s_dragSnapState = S;
+    prepareJob(true, false);
     s_dragSnapState.activeView = s_fDragTargetIdx;
-    renderHudStateIntoBuf(s_dragSnapState, disp.snapB());
     s_fDragOff = constrain((float)sdx, -600.0f, 600.0f);
     return true;
   }
 
   if (dy > 0 && startY < 160) {
     s_fDragKind = FDRAG_MENU_PULL_DOWN;
-    renderHudStateIntoBuf(S, disp.snapA());
-    s_dragSnapState = S;
+    prepareJob(true, false);
     s_dragSnapState.menuOpen = true;
     s_dragSnapState.menuTab = TAB_SETUP;
     s_dragSnapState.menuFocusIdx = 0;
-    renderHudStateIntoBuf(s_dragSnapState, disp.snapB());
     s_fDragOff = constrain((float)sdy, 0.0f, 450.0f);
     return true;
   }
@@ -7544,16 +7719,14 @@ static bool engageFingerDragLocked(int16_t startX, int16_t startY, int16_t dx,
   if (dy < 0 && startY >= 240) {
     if (hudResolveStage(S).type == TYPE_DRAG) {
       s_fDragKind = FDRAG_BLOCKED_BOUNCE;
-      renderHudStateIntoBuf(S, disp.snapA());
+      prepareJob(false, false);
       s_fDragOff = constrain((float)sdy * 0.32f, -64.0f, 0.0f);
       return true;
     }
     s_fDragKind = FDRAG_RECCE_PULL_UP;
-    renderHudStateIntoBuf(S, disp.snapA());
-    s_dragSnapState = S;
+    prepareJob(true, false);
     s_dragSnapState.recce.active = true;
     s_dragSnapState.recce.recState = 1;
-    renderHudStateIntoBuf(s_dragSnapState, disp.snapB());
     s_fDragOff = constrain((float)sdy, -450.0f, 0.0f);
     return true;
   }
@@ -7561,8 +7734,9 @@ static bool engageFingerDragLocked(int16_t startX, int16_t startY, int16_t dx,
   return false;
 }
 
-static void updateFingerDragLocked(int16_t dx, int16_t dy) {
-  DisplayFastEngine &disp = DisplayFastEngine::instance();
+static void updateFingerDragLocked(int16_t dx, int16_t dy, bool &needReRenderB,
+                                   HudDisplayNote &noteB) {
+  needReRenderB = false;
   switch (s_fDragKind) {
   case FDRAG_VIEW_H:
   case FDRAG_MENU_TAB_H:
@@ -7585,7 +7759,9 @@ static void updateFingerDragLocked(int16_t dx, int16_t dy) {
               (uint8_t)(((int)S.bleTab + (wantDir > 0 ? 1 : 2)) % 3);
           s_dragSnapState.bleTab = (BleOverlayTab)s_fDragTargetIdx;
         }
-        renderHudStateIntoBuf(s_dragSnapState, disp.snapB());
+        const StageDef curSt = hudResolveStage(S);
+        noteB = resolveActiveHudNote(curSt, S);
+        needReRenderB = true;
       }
     }
     s_fDragOff = constrain((float)dx, -600.0f, 600.0f);
@@ -8076,9 +8252,18 @@ void pollTouchInput() {
     }
 
     if (dragEngaged) {
+      bool needReRenderB = false;
+      HudDisplayNote noteB = {};
       if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(8)) == pdTRUE) {
-        updateFingerDragLocked(curX - anchorX, curY - anchorY);
+        updateFingerDragLocked(curX - anchorX, curY - anchorY, needReRenderB,
+                               noteB);
         xSemaphoreGive(xDataMutex);
+      }
+      if (needReRenderB) {
+        DisplayFastEngine &disp = DisplayFastEngine::instance();
+        if (disp.isReady() && disp.snapB()) {
+          renderHudStateIntoBuf(s_dragSnapState, noteB, disp.snapB(), false);
+        }
       }
       return;
     }
@@ -8089,8 +8274,9 @@ void pollTouchInput() {
         s_canvasHasLiveFrame = false;
         holdPreviewShown = false;
       }
+      FingerDragRenderJob dragJob = {};
       if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(15)) == pdTRUE) {
-        if (engageFingerDragLocked(startX, startY, dx, dy)) {
+        if (engageFingerDragLocked(startX, startY, dx, dy, dragJob)) {
           dragEngaged = true;
           if (s_fDragKind == FDRAG_VIEW_H || s_fDragKind == FDRAG_MENU_TAB_H ||
               s_fDragKind == FDRAG_BLE_TAB_H) {
@@ -8101,6 +8287,7 @@ void pollTouchInput() {
             anchorY = startY + ((dy > 0) ? 12 : -12);
           }
           xSemaphoreGive(xDataMutex);
+          executeFingerDragRenderOffLock(dragJob);
           return;
         }
         // Fallback discrete swipe for Staging Countdown abort etc.
@@ -8385,25 +8572,54 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
     h ^= v;
     h *= 16777619UL;
   };
+  auto mixStr = [&](const char *str, size_t maxLen) {
+    if (!str)
+      return;
+    for (size_t i = 0; i < maxLen && str[i] != '\0'; i++) {
+      mix((uint32_t)(uint8_t)str[i]);
+    }
+    mix(0xFFU);
+  };
   mix((uint32_t)s.powerPhase | ((uint32_t)s.runState << 4) |
       ((uint32_t)s.activeView << 8) | ((uint32_t)s.stageIdx << 12) |
       ((uint32_t)s.freeStageType << 16) |
       ((uint32_t)s.freeGateSeparated << 18));
   mix((s.menuOpen ? 1U : 0U) | ((uint32_t)s.menuTab << 1) |
-      ((uint32_t)s.menuFocusIdx << 4) | (s.bleOverlayOpen ? 0x100U : 0U) |
-      ((uint32_t)s.bleTab << 9) | ((uint32_t)s.bleFocusIdx << 12) |
-      ((uint32_t)s.bleState << 16) | ((uint32_t)s.bleCandidateCount << 20));
+      ((uint32_t)(uint8_t)s.menuFocusIdx << 4) |
+      (s.bleOverlayOpen ? (1U << 12) : 0U) | ((uint32_t)s.bleTab << 13) |
+      ((uint32_t)(uint8_t)s.bleFocusIdx << 16) |
+      ((uint32_t)s.bleState << 24) | ((uint32_t)s.bleCandidateCount << 28));
   mix(((uint32_t)s.phone.state) | ((uint32_t)s.phone.candidateCount << 4) |
-      ((uint32_t)s.phone.focusIdx << 8) | ((uint32_t)s.cam.state << 12) |
-      ((uint32_t)s.cam.candidateCount << 16) |
-      ((uint32_t)s.cam.focusIdx << 20) | (s.cam.recording ? 0x1000000U : 0U));
+      ((uint32_t)(uint8_t)s.phone.focusIdx << 8) |
+      ((uint32_t)s.cam.state << 16) | ((uint32_t)s.cam.candidateCount << 20) |
+      ((uint32_t)(uint8_t)s.cam.focusIdx << 24));
+  mix(((uint32_t)s.copilotAudioOut) | ((uint32_t)s.phone.routeMode << 2) |
+      (s.phone.clientLink ? (1U << 4) : 0U) |
+      (s.cam.recording ? (1U << 5) : 0U) |
+      (s.cam.autoRecOnLaunch ? (1U << 6) : 0U) |
+      (s.cam.autoStopOnFinish ? (1U << 7) : 0U) |
+      (s.cam.hilightOnSync ? (1U << 8) : 0U) |
+      (s.cam.gpsPushOn ? (1U << 9) : 0U) |
+      ((uint32_t)s.cam.bondedProto << 10) |
+      ((uint32_t)(uint8_t)s.phone.batteryPct << 16) |
+      ((uint32_t)s.cam.camBattPct << 24));
+  mix(s.phone.txCuePkts ^ (s.phone.txTelemPkts << 1) ^
+      ((uint32_t)s.cam.hilightCount << 16) ^ (s.cam.gpsPushPkts << 3));
+  if (s.cam.recording) {
+    mix((uint32_t)s.cam.recElapsedSec);
+  }
   mix((s.recce.active ? 1U : 0U) | ((uint32_t)s.recce.modPage << 1) |
       ((uint32_t)s.recce.recState << 4) |
-      (s.recce.verifyMode ? 0x40U : 0U) | ((uint32_t)s.recce.noteCount << 8) |
-      ((uint32_t)s.recce.selectedNoteIdx << 16) |
-      ((uint32_t)s.recce.draftGrade << 24));
-  mix((uint32_t)s.recce.draftDir[0] | ((uint32_t)s.recce.draftMods[0] << 8) |
-      ((uint32_t)s.recce.trackPtCount << 16));
+      (s.recce.verifyMode ? (1U << 6) : 0U) |
+      ((uint32_t)s.recce.autoMode << 7) |
+      (RecceEngine::instance().isClearArmed() ? (1U << 9) : 0U) |
+      ((uint32_t)s.recce.passNum << 10) |
+      ((uint32_t)s.recce.selectedModsMask << 18) |
+      ((uint32_t)(s.recce.draftGrade & 0x3FU) << 26));
+  mix((uint32_t)s.recce.noteCount | ((uint32_t)s.recce.selectedNoteIdx << 16));
+  mix(s.recce.trackPtCount);
+  mixStr(s.recce.draftDir, sizeof(s.recce.draftDir));
+  mixStr(s.recce.draftMods, sizeof(s.recce.draftMods));
   mix((s.timeslipOpen ? 1U : 0U) | (s.alarmPopupVisible ? 2U : 0U) |
       (s.ignSleepActive ? 4U : 0U) | (!s.faultBannerDismissed ? 8U : 0U) |
       (s.demoSimOn ? 16U : 0U) | (s.evMode ? 32U : 0U) |
@@ -8412,34 +8628,72 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
       ((uint32_t)s.audioVolumePct << 12) | ((uint32_t)s.scrBrightIdx << 20) |
       ((uint32_t)s.ledBrightIdx << 22) | (s.debugHud ? (1U << 24) : 0U) |
       (s.shiftLightsOn ? (1U << 25) : 0U) |
-      ((uint32_t)s.sideLedMode << 26) | ((uint32_t)s.deltaLedMode << 28));
+      ((uint32_t)s.sideLedMode << 26) | ((uint32_t)s.deltaLedMode << 28) |
+      (s.deltaLedCenterOut ? (1U << 30) : 0U));
+  mix(((uint32_t)s.dataSource) | ((uint32_t)s.vehSimPreset << 4) |
+      (s_sleepConfirmArmed ? (1U << 8) : 0U) |
+      (s.manualAbs ? (1U << 9) : 0U) | (s.manualEsc ? (1U << 10) : 0U) |
+      (s.manualTc ? (1U << 11) : 0U) |
+      (s.chassisAidDemoOn ? (1U << 12) : 0U) |
+      (s.absActive ? (1U << 13) : 0U) | (s.escActive ? (1U << 14) : 0U) |
+      (s.tcActive ? (1U << 15) : 0U) | (s.alarmForceOpen ? (1U << 16) : 0U) |
+      ((s.greenGoFlash && nowMs < s.greenGoExpireMs) ? (1U << 17) : 0U) |
+      (s.clapFlashActive ? (1U << 18) : 0U) |
+      (s.isLogging ? (1U << 19) : 0U) | (s.sdOk ? (1U << 20) : 0U) |
+      (s.littleFsOk ? (1U << 21) : 0U) | (s.imuOnline ? (1U << 22) : 0U) |
+      (s.ubloxOnline ? (1U << 23) : 0U));
+  mix(s.alarmPopupHash ^ ((uint32_t)s.sensorValidMask << 16));
+  mix(((uint32_t)s.evPresetIdx) | ((uint32_t)s.evTelemetrySource << 4) |
+      ((uint32_t)s.evSideLedStyle << 8) | ((uint32_t)s.obdEvProfile << 12) |
+      ((uint32_t)s.evMassKg << 16));
+  mix(((uint32_t)s.evMaxDriveKw) | ((uint32_t)s.evMaxRegenKw << 16));
+  mix(((uint32_t)(uint16_t)lroundf(s.evMaxRegenG * 100.0f)) |
+      ((uint32_t)(uint16_t)lroundf(s.evSocPct * 2.0f) << 16));
   mix(((uint32_t)s.drag.treeType) | ((uint32_t)s.drag.stage << 2) |
       (s.drag.falseStart ? 16U : 0U) | (s.drag.greenLit ? 32U : 0U) |
-      (s.drag.redLit ? 64U : 0U) | ((uint32_t)s.track.stint << 8) |
-      (s.track.pitLimiterOn ? 512U : 0U) |
-      (s.track.brakeBoardActive ? 1024U : 0U) | ((uint32_t)s.lapNum << 12) |
-      ((uint32_t)(s.activeHoldBtn + 1) << 20) |
-      ((uint32_t)(s.activeHoldElapsedMs / 30U) << 22));
-  mix((s.gpsFixOk ? 1U : 0U) | ((uint32_t)s.sats << 1) |
-      (s.obdOk ? 64U : 0U) | (s.vbusPresent ? 128U : 0U) |
-      (s.battPresent ? 256U : 0U) | (s.isCharging ? 512U : 0U) |
-      ((uint32_t)s.battPct << 10) | ((uint32_t)s.dtcCount << 18) |
-      ((uint32_t)s.redlineRpm << 22));
+      (s.drag.redLit ? 64U : 0U) | (s.drag.treeHoldWaiting ? 128U : 0U) |
+      (s.drag.preStageLit ? 256U : 0U) | (s.drag.stageLit ? 512U : 0U) |
+      (s.drag.amberLit[0] ? 1024U : 0U) | (s.drag.amberLit[1] ? 2048U : 0U) |
+      (s.drag.amberLit[2] ? 4096U : 0U) | ((uint32_t)s.track.stint << 13) |
+      (s.track.pitLimiterOn ? (1U << 15) : 0U) |
+      (s.track.brakeBoardActive ? (1U << 16) : 0U) |
+      ((uint32_t)s.lapNum << 17) |
+      ((uint32_t)(uint8_t)(s.activeHoldBtn + 1) << 25));
+  if (s.activeHoldBtn >= 0) {
+    mix(s.activeHoldElapsedMs / 30U);
+  }
+  if (s.resultsTimerSec > 0.0f) {
+    mix((uint32_t)ceilf(s.resultsTimerSec * 2.0f));
+  }
+  if (s.ignSleepActive) {
+    mix((uint32_t)max(0, (int)ceilf(s.ignSleepRemSec)));
+  }
+  if (s.track.lapHoldSec > 0.0f) {
+    mix(1U | ((uint32_t)s.track.lapHoldKind << 1) |
+        ((uint32_t)s.track.lapHoldNo << 4));
+  }
+  mix((s.gpsFixOk ? 1U : 0U) | (s.obdOk ? 2U : 0U) |
+      (s.vbusPresent ? 4U : 0U) | (s.battPresent ? 8U : 0U) |
+      (s.isCharging ? 16U : 0U) | (s.thermalPaused ? 32U : 0U) |
+      (s.thermalFoldback ? 64U : 0U) | (s.pmicNtcFault ? 128U : 0U) |
+      ((uint32_t)s.lowBattStage << 8) | ((uint32_t)s.sats << 12) |
+      ((uint32_t)s.battPct << 20));
+  mix(((uint32_t)s.redlineRpm) | ((uint32_t)s.dtcCount << 16));
   mix((uint32_t)lroundf(s.speedKph * 2.0f));
   mix((uint32_t)(s.rpm / 25U) | ((uint32_t)s.gear << 16) |
       ((uint32_t)s.activePacenoteIdx << 20));
   mix((uint32_t)lroundf(s.deltaSec * 100.0f));
   mix((uint32_t)lroundf(s.distMeters * 2.0f));
   mix((uint32_t)lroundf(s.longG * 50.0f) ^ ((uint32_t)lroundf(s.latG * 50.0f) << 16));
-  mix((uint32_t)lroundf(s.evPowerKw));
+  mix((uint32_t)lroundf(s.evPowerKw) ^ ((uint32_t)lroundf(s.evRegenKw) << 16));
   if (s.runState == STATE_RUNNING) {
     mix((uint32_t)lroundf(s.elapsedSec * 100.0f));
   } else if (s.runState == STATE_STAGING_COUNTDOWN) {
     mix((uint32_t)lroundf(s.wrcCountdownSec * 20.0f));
   }
   if (s.toastText[0] && nowMs < s.toastExpireMs) {
-    mix((uint32_t)s.toastText[0] ^ ((uint32_t)s.toastColor << 8) ^
-        (uint32_t)s.toastExpireMs);
+    mixStr(s.toastText, sizeof(s.toastText));
+    mix(((uint32_t)s.toastColor << 16) ^ (uint32_t)s.toastExpireMs);
   }
   if (s_touchCalStep > 0) {
     mix((uint32_t)s_touchCalStep | ((uint32_t)s_touchCalTouchDown << 4) |
@@ -8453,25 +8707,65 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
         ((uint32_t)(s_lastRawTouchY + 100) << 12) |
         (s_touchCal.valid ? (1U << 30) : 0U));
   }
-  if (s.customGateValid[s.stageIdx] || s.customFinValid[s.stageIdx]) {
+  if (s.stageIdx < STAGE_COUNT &&
+      (s.customGateValid[s.stageIdx] || s.customFinValid[s.stageIdx])) {
     mix((s.customGateValid[s.stageIdx] ? 1U : 0U) |
         (s.customFinValid[s.stageIdx] ? 2U : 0U));
   }
   if (s.menuOpen || s.bleOverlayOpen) {
+    mix(hudGetLogSeq());
     mix((uint32_t)s.bleLogCount | ((uint32_t)s.phone.logCount << 8) |
         ((uint32_t)s.cam.logCount << 16) |
         ((uint32_t)s.obdEvProfile << 24));
     mix((uint32_t)lround(s.gpsLat * 10000.0) ^
         ((uint32_t)lround(s.gpsLon * 10000.0) << 16));
+    if (s.bleOverlayOpen) {
+      mixStr(s.bleFailMsg, sizeof(s.bleFailMsg));
+      mixStr(s.bleBondedName, sizeof(s.bleBondedName));
+      mixStr(s.phone.failMsg, sizeof(s.phone.failMsg));
+      mixStr(s.phone.bondedName, sizeof(s.phone.bondedName));
+      mixStr(s.cam.failMsg, sizeof(s.cam.failMsg));
+      mixStr(s.cam.bondedName, sizeof(s.cam.bondedName));
+      mixStr(s.cam.lastCmdLabel, sizeof(s.cam.lastCmdLabel));
+      mixStr(s.cam.lastCmdHex, sizeof(s.cam.lastCmdHex));
+    }
   }
   if (s.activeView == 4 || s.debugHud) {
     mix((uint32_t)lroundf(s.battV * 20.0f) | ((uint32_t)s.actualChgMa << 10) |
-        ((uint32_t)lroundf(s.amoledTempC) << 22));
-    mix((uint32_t)lroundf(s.hdop * 10.0f) | ((uint32_t)s.ectC << 10) |
+        ((uint32_t)(uint16_t)lroundf(s.amoledTempC) << 22));
+    mix((uint32_t)lroundf(s.hdop * 10.0f) |
+        ((uint32_t)(uint16_t)s.ectC << 10) |
         ((uint32_t)lroundf(s.oilPressBar * 10.0f) << 20));
+    mix(((uint32_t)(uint16_t)s.oilTempC) |
+        ((uint32_t)(uint16_t)s.iatTempC << 16));
+    mix(((uint32_t)(uint16_t)lroundf(s.car12vV * 20.0f)) |
+        ((uint32_t)(uint16_t)lroundf(s.boostBar * 50.0f) << 16));
+    mix(((uint32_t)(uint16_t)lroundf(s.tpmsMinBar * 20.0f)) |
+        ((uint32_t)(uint16_t)s.brkTempC << 16));
+    mix(((uint32_t)(uint16_t)lroundf(s.battTempC * 2.0f)) |
+        ((uint32_t)(uint16_t)lroundf(s.pcbTempC * 2.0f) << 16));
+    mix(s.sdLogRows ^ ((uint32_t)s.syncCount << 16));
+    if (s.evMode) {
+      mix(((uint32_t)(uint16_t)s.evHvPackV) |
+          ((uint32_t)(uint16_t)s.evCellTempC << 16));
+      mix(((uint32_t)(uint16_t)s.evInvTempC) |
+          ((uint32_t)(uint16_t)s.evMotTempC << 16));
+      mix(((uint32_t)s.evCellDeltaMv) |
+          ((uint32_t)(uint16_t)lroundf(s.evAux12vV * 20.0f) << 16));
+    }
   }
-  if (s.debugHud) {
-    mix(nowMs / 250UL); // Keep debug bar FPS/sensor stats refreshing 4x/sec
+  if (s.debugHud ||
+      (s.bleOverlayOpen &&
+       (s.bleState == BLE_SCANNING || s.phone.state == PHN_SCANNING ||
+        s.cam.state == CAM_SCANNING))) {
+    mix(nowMs / 250UL); // Refresh debug stats & live BLE scan list 4x/sec
+  }
+  const bool redlineStrobe =
+      (!s.evMode && s.redlineRpm > 0 &&
+       (float)s.rpm >= (float)s.redlineRpm * 0.965f);
+  if (redlineStrobe || s.absActive || s.escActive || s.tcActive ||
+      s.cam.recording || s.alarmPopupVisible || s.alarmPopupHash != 0) {
+    mix(nowMs / 80UL);
   }
   if (s.shiftTestTimerSec > 0.0f || s.hazardLedTimerSec > 0.0f ||
       s.ledTestTimerSec > 0.0f || (s.runState == STATE_STAGING_COUNTDOWN)) {
@@ -8483,7 +8777,6 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
 void loop() {
   const uint32_t frameStartMs = millis();
   static uint32_t lastFrameMs = millis();
-  static HUDState renderSnap;
   static uint32_t lastVisualKey = 0;
   static bool hasVisualKey = false;
   static int16_t lastDragCompOff = 32767;
@@ -8492,6 +8785,9 @@ void loop() {
   esp_task_wdt_reset();
   checkHardwareButtons();
   pollTouchInput();
+  if (!s_sleepRequested) {
+    drainDeferredBleOps();
+  }
   if (s_sleepConfirmArmed && xDataMutex &&
       xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(3)) == pdTRUE) {
     if (!S.menuOpen || S.menuTab != TAB_SETUP ||
@@ -8550,7 +8846,7 @@ void loop() {
       dispNote = resolveActiveHudNote(curDispSt, S);
     }
 
-    renderSnap = S;
+    s_renderSnap = S;
     goSleep = s_sleepRequested;
     haveSnap = true;
     xSemaphoreGive(xDataMutex);
@@ -8560,15 +8856,16 @@ void loop() {
     enterDeepSleep();
     return;
   }
+  drainDeferredBleOps();
 
   if (haveSnap) {
-    uint8_t brtVal = (renderSnap.scrBrightIdx == 1)
+    uint8_t brtVal = (s_renderSnap.scrBrightIdx == 1)
                          ? 190
-                         : ((renderSnap.scrBrightIdx == 2) ? 115 : 255);
+                         : ((s_renderSnap.scrBrightIdx == 2) ? 115 : 255);
     s_pendingAmoledBrt = brtVal;
 
 #if HUD_TESTING_DISABLE_ERRORS
-    uint32_t drawUs = 0;
+    static uint32_t s_lastDrawUs = 0;
 #endif
     if (dragActiveRender) {
       hasVisualKey = false; // Force clean full sync once drag finishes
@@ -8582,25 +8879,25 @@ void loop() {
 #endif
         renderFingerDragComposite(brtVal);
 #if HUD_TESTING_DISABLE_ERRORS
-        drawUs = micros() - tDraw0;
+        s_lastDrawUs = micros() - tDraw0;
 #endif
       }
     } else {
       lastDragCompKind = 255;
-      const uint32_t visKey = calcUiVisualKey(renderSnap, frameStartMs);
+      const uint32_t visKey = calcUiVisualKey(s_renderSnap, frameStartMs);
       if (!hasVisualKey || visKey != lastVisualKey) {
         lastVisualKey = visKey;
         hasVisualKey = true;
 #if HUD_TESTING_DISABLE_ERRORS
         uint32_t tDraw0 = micros();
 #endif
-        renderDisplayFrame(renderSnap, dispNote);
+        renderDisplayFrame(s_renderSnap, dispNote);
 #if HUD_TESTING_DISABLE_ERRORS
-        drawUs = micros() - tDraw0;
+        s_lastDrawUs = micros() - tDraw0;
 #endif
       }
     }
-    updateHardwareLeds(renderSnap);
+    updateHardwareLeds(s_renderSnap);
 
 #if HUD_TESTING_DISABLE_ERRORS
     static uint32_t s_lastBenchLogMs = 0;
@@ -8608,8 +8905,8 @@ void loop() {
       s_lastBenchLogMs = frameStartMs;
       Serial.printf(
           "[BENCH] up=%lus fps=%.1f drawUs=%lu cmpUs=%lu waitUs=%lu teWaitUs=%lu txUs=%lu dirty=%u/25 spi=%uM te=%.1fHz teCnt=%lu cal=%u rst=%d view=%u\n",
-          (unsigned long)(frameStartMs / 1000UL), (double)renderSnap.hudFps,
-          (unsigned long)drawUs,
+          (unsigned long)(frameStartMs / 1000UL), (double)s_renderSnap.hudFps,
+          (unsigned long)s_lastDrawUs,
           (unsigned long)DisplayFastEngine::instance().lastCmpUs(),
           (unsigned long)DisplayFastEngine::instance().lastWaitUs(),
           (unsigned long)DisplayFastEngine::instance().lastTeWaitUs(),
@@ -8619,7 +8916,7 @@ void loop() {
           (double)DisplayFastEngine::instance().teHz(),
           (unsigned long)DisplayFastEngine::instance().teBlankCount(),
           s_touchCal.valid ? 1U : 0U, (int)esp_reset_reason(),
-          (unsigned)renderSnap.activeView);
+          (unsigned)s_renderSnap.activeView);
     }
 #endif
   }

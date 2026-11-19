@@ -965,6 +965,18 @@ inline void showHudToast(const char* txt, uint16_t col = COLOR_EMERALD, uint32_t
     portEXIT_CRITICAL(&hudFastMux());
 }
 
+inline uint32_t& hudLogSeqRef() {
+    static uint32_t logSeq = 0;
+    return logSeq;
+}
+
+inline uint32_t hudGetLogSeq() {
+    portENTER_CRITICAL(&hudFastMux());
+    uint32_t v = hudLogSeqRef();
+    portEXIT_CRITICAL(&hudFastMux());
+    return v;
+}
+
 inline void appendLogRing(char lines[6][64], uint8_t& count, const char* line) {
     if (!line) return;
     portENTER_CRITICAL(&hudFastMux());
@@ -979,6 +991,7 @@ inline void appendLogRing(char lines[6][64], uint8_t& count, const char* line) {
         strncpy(lines[5], line, 63);
         lines[5][63] = '\0';
     }
+    hudLogSeqRef()++;
     portEXIT_CRITICAL(&hudFastMux());
 }
 

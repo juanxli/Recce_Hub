@@ -16,6 +16,13 @@ enum BleScanOwner : uint8_t {
     SCAN_CAM
 };
 
+enum BleDialOwner : uint8_t {
+    DIAL_OWNER_NONE  = 0,
+    DIAL_OWNER_OBD   = 1U << 0,
+    DIAL_OWNER_PHONE = 1U << 1,
+    DIAL_OWNER_CAM   = 1U << 2
+};
+
 struct PhoneCmdMsg {
     uint8_t opcode;
     uint8_t arg;
@@ -32,7 +39,7 @@ public:
     using ScanDoneCallback = void (*)(BleScanOwner owner);
     using ServerConnCallback = void (*)(uint16_t connHandle, const char* mac, bool connected);
     using ServerSubCallback = void (*)(uint16_t uuid16, uint16_t connHandle, const char* mac, uint16_t subVal);
-    using ServerWriteCallback = void (*)(uint16_t uuid16, uint16_t connHandle, const uint8_t* data, size_t len);
+    using ServerWriteCallback = void (*)(uint16_t uuid16, uint16_t connHandle, const char* mac, const uint8_t* data, size_t len);
 
     void registerCallbacks(
         ScanDevCallback onObdScan,
@@ -54,7 +61,6 @@ public:
 
     void begin() {
         if (initialized_) return;
-        queueMutex_ = xSemaphoreCreateMutex();
         notifyMutex_ = xSemaphoreCreateMutex();
         advMutex_ = xSemaphoreCreateMutex();
         dialMutex_ = xSemaphoreCreateMutex();
@@ -209,22 +215,49 @@ public:
         if (dialMutex_) xSemaphoreGive(dialMutex_);
     }
 
-    void setManualDialPending(bool v) {
+    void setManualDialPending(BleDialOwner owner, bool pending) {
         portENTER_CRITICAL(&scanStateMux_);
-        manualDialPending_ = v;
+        if (pending) manualDialMask_ |= (uint8_t)owner;
+        else         manualDialMask_ &= (uint8_t)(~(uint8_t)owner);
         portEXIT_CRITICAL(&scanStateMux_);
     }
 
     bool isManualDialPending() const {
         portENTER_CRITICAL(&scanStateMux_);
-        bool v = manualDialPending_;
+        bool v = (manualDialMask_ != 0);
         portEXIT_CRITICAL(&scanStateMux_);
         return v;
     }
 
+    bool isOtherManualDialPending(BleDialOwner self) const {
+        portENTER_CRITICAL(&scanStateMux_);
+        bool v = (manualDialMask_ & (uint8_t)(~(uint8_t)self)) != 0;
+        portEXIT_CRITICAL(&scanStateMux_);
+        return v;
+    }
+
+    void setObdAutoDialPending(bool v) {
+        portENTER_CRITICAL(&scanStateMux_);
+        obdAutoDialPending_ = v;
+        portEXIT_CRITICAL(&scanStateMux_);
+    }
+
+    bool isObdAutoDialPending() const {
+        portENTER_CRITICAL(&scanStateMux_);
+        bool v = obdAutoDialPending_;
+        portEXIT_CRITICAL(&scanStateMux_);
+        return v;
+    }
+
+    static uint32_t backoffMsForAttempt(uint8_t failCount) {
+        static const uint32_t kBackoffMs[4] = { 4000UL, 8000UL, 15000UL, 30000UL };
+        uint8_t idx = (failCount == 0U) ? 0U : ((failCount - 1U < 4U) ? (uint8_t)(failCount - 1U) : 3U);
+        return kBackoffMs[idx];
+    }
+
     void refreshAdvertising() {
         if (!initialized_ || !pServer_) return;
-        if (advMutex_ && xSemaphoreTake(advMutex_, pdMS_TO_TICKS(50)) != pdTRUE) return;
+        if (advMutex_ && xSemaphoreTake(advMutex_, pdMS_TO_TICKS(200)) != pdTRUE) return;
         NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
         if (S.powerPhase == PHASE_SLEEP) {
             adv->stop();
@@ -309,29 +342,26 @@ public:
     }
 
     void pushPhoneRemoteCmd(uint8_t opcode, uint8_t arg) {
-        if (!queueMutex_) return;
-        if (xSemaphoreTake(queueMutex_, pdMS_TO_TICKS(5)) == pdTRUE) {
-            if (cmdCount_ < 8) {
-                cmdQueue_[cmdTail_] = { opcode, arg };
-                cmdTail_ = (cmdTail_ + 1) % 8;
-                cmdCount_++;
-            }
-            xSemaphoreGive(queueMutex_);
+        portENTER_CRITICAL(&cmdQueueMux_);
+        if (cmdCount_ < 8) {
+            cmdQueue_[cmdTail_] = { opcode, arg };
+            cmdTail_ = (cmdTail_ + 1) % 8;
+            cmdCount_++;
         }
+        portEXIT_CRITICAL(&cmdQueueMux_);
     }
 
     bool popPhoneRemoteCmd(PhoneCmdMsg& out) {
-        if (!queueMutex_) return false;
-        if (xSemaphoreTake(queueMutex_, pdMS_TO_TICKS(5)) != pdTRUE) return false;
-        if (cmdCount_ == 0) {
-            xSemaphoreGive(queueMutex_);
-            return false;
+        bool ok = false;
+        portENTER_CRITICAL(&cmdQueueMux_);
+        if (cmdCount_ > 0) {
+            out = cmdQueue_[cmdHead_];
+            cmdHead_ = (cmdHead_ + 1) % 8;
+            cmdCount_--;
+            ok = true;
         }
-        out = cmdQueue_[cmdHead_];
-        cmdHead_ = (cmdHead_ + 1) % 8;
-        cmdCount_--;
-        xSemaphoreGive(queueMutex_);
-        return true;
+        portEXIT_CRITICAL(&cmdQueueMux_);
+        return ok;
     }
 
     NimBLEServer* getServer() { return pServer_; }
@@ -349,11 +379,11 @@ private:
     BleRadioCoordinator() = default;
 
     bool initialized_ = false;
-    SemaphoreHandle_t queueMutex_ = nullptr;
     SemaphoreHandle_t notifyMutex_ = nullptr;
     SemaphoreHandle_t advMutex_ = nullptr;
     SemaphoreHandle_t dialMutex_ = nullptr;
     mutable portMUX_TYPE scanStateMux_ = portMUX_INITIALIZER_UNLOCKED;
+    mutable portMUX_TYPE cmdQueueMux_ = portMUX_INITIALIZER_UNLOCKED;
     TaskHandle_t scanTaskHandle_ = nullptr;
 
     NimBLEServer* pServer_ = nullptr;
@@ -365,7 +395,8 @@ private:
     NimBLECharacteristic* pInstaMarkerChar_ = nullptr;
 
     volatile bool scanStartReq_ = false;
-    volatile bool manualDialPending_ = false;
+    uint8_t manualDialMask_ = 0;
+    bool obdAutoDialPending_ = false;
     volatile BleScanOwner pendingScanOwner_ = SCAN_NONE;
     volatile BleScanOwner activeScanOwner_ = SCAN_NONE;
     volatile uint32_t scanGen_ = 0;
@@ -404,14 +435,12 @@ private:
             std::string mac = NimBLEAddress(desc->peer_ota_addr).toString();
             auto& self = BleRadioCoordinator::instance();
             if (self.onSrvConn_) self.onSrvConn_(desc->conn_handle, mac.c_str(), true);
-            self.refreshAdvertising();
         }
         void onDisconnect(NimBLEServer* /*srv*/, ble_gap_conn_desc* desc) override {
             if (!desc) return;
             std::string mac = NimBLEAddress(desc->peer_ota_addr).toString();
             auto& self = BleRadioCoordinator::instance();
             if (self.onSrvConn_) self.onSrvConn_(desc->conn_handle, mac.c_str(), false);
-            self.refreshAdvertising();
         }
     };
 
@@ -419,9 +448,10 @@ private:
         void onWrite(NimBLECharacteristic* c, ble_gap_conn_desc* desc) override {
             std::string val = c->getValue();
             uint16_t ch = desc ? desc->conn_handle : 0xFFFF;
+            std::string mac = desc ? NimBLEAddress(desc->peer_ota_addr).toString() : "";
             uint16_t u16 = uuid16Of(c);
             auto& self = BleRadioCoordinator::instance();
-            if (self.onSrvWrite_) self.onSrvWrite_(u16, ch, (const uint8_t*)val.data(), val.size());
+            if (self.onSrvWrite_) self.onSrvWrite_(u16, ch, mac.c_str(), (const uint8_t*)val.data(), val.size());
         }
         void onSubscribe(NimBLECharacteristic* c, ble_gap_conn_desc* desc, uint16_t subValue) override {
             uint16_t ch = desc ? desc->conn_handle : 0xFFFF;

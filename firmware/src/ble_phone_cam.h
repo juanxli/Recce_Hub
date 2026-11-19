@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
+#include <atomic>
 #include <ctype.h>
 #include "hud_types.h"
 #include "codriver_soundbank.h"
@@ -294,7 +295,7 @@ public:
         }
         initialized_ = true;
         appendLogRing(S.phone.logLines, S.phone.logCount, "[0xFF10] Phone BLE Hub Ready");
-        xTaskCreatePinnedToCore(taskEntry, "PhoneBleTask", 5120, this, 1, &taskHandle_, 0);
+        xTaskCreatePinnedToCore(taskEntry, "PhoneBleTask", 6144, this, 1, &taskHandle_, 0);
     }
 
     static void savePrefsValues(const char* mac, const char* name, uint8_t atype, bool clientLink,
@@ -311,17 +312,47 @@ public:
     }
 
     void savePrefs() {
-        savePrefsValues(S.phone.bondedMac, S.phone.bondedName, S.phone.bondedAddrType,
-                        S.phone.clientLink, S.phone.routeMode, S.copilotAudioOut);
+        char macSnap[20] = "", nameSnap[36] = "";
+        uint8_t atSnap = 0;
+        bool cliSnap = false;
+        PhoneRouteMode rmodeSnap = PHONE_NAV_DUCK;
+        CopilotAudioOut outSnap = OUT_HUD_SPK;
+        withPhoneCamDataLock([&]() {
+            strncpy(macSnap, S.phone.bondedMac, sizeof(macSnap) - 1);
+            macSnap[sizeof(macSnap) - 1] = '\0';
+            strncpy(nameSnap, S.phone.bondedName, sizeof(nameSnap) - 1);
+            nameSnap[sizeof(nameSnap) - 1] = '\0';
+            atSnap = S.phone.bondedAddrType;
+            cliSnap = S.phone.clientLink;
+            rmodeSnap = S.phone.routeMode;
+            outSnap = wantPhoneOut_ ? OUT_PHONE_BRIDGE : OUT_HUD_SPK;
+        });
+        savePrefsValues(macSnap, nameSnap, atSnap, cliSnap, rmodeSnap, outSnap);
     }
 
     void disconnectClient() {
-        connectReq_ = false;
+        if (cmdMutex_ && xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
+            connectReq_ = false;
+            manualDial_ = false;
+            xSemaphoreGive(cmdMutex_);
+        } else {
+            connectReq_ = false;
+            manualDial_ = false;
+        }
         dropPending_ = false;
         abortPending_ = true;
-        BleRadioCoordinator::instance().setManualDialPending(false);
+        BleRadioCoordinator::instance().setManualDialPending(DIAL_OWNER_PHONE, false);
         if (pPhoneClient_ && pPhoneClient_->isConnected()) {
             pPhoneClient_->disconnect();
+        }
+        if (S.powerPhase == PHASE_SLEEP) {
+            uint16_t ch = connHandle_.exchange(0xFFFF, std::memory_order_acq_rel);
+            if (ch != 0xFFFF && BleRadioCoordinator::instance().getServer()) {
+                BleRadioCoordinator::instance().getServer()->disconnect(ch);
+            }
+            phoneLinked_.store(false, std::memory_order_release);
+        } else if (connHandle_.load(std::memory_order_acquire) == 0xFFFF) {
+            phoneLinked_.store(false, std::memory_order_release);
         }
     }
 
@@ -330,24 +361,40 @@ public:
         disconnectClient();
         BleRadioCoordinator::instance().cancelScan();
         if (xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
-            S.phone.candidateCount = 0;
-            S.phone.focusIdx = 0;
-            S.phone.failMsg[0] = '\0';
-            S.phone.state = PHN_SCANNING;
             connectReq_ = false;
+            manualDial_ = false;
             abortPending_ = false;
             xSemaphoreGive(cmdMutex_);
         }
+        portENTER_CRITICAL(&hudFastMux());
+        S.phone.candidateCount = 0;
+        portEXIT_CRITICAL(&hudFastMux());
+        withPhoneCamDataLock([&]() {
+            S.phone.focusIdx = 0;
+            S.phone.failMsg[0] = '\0';
+            S.phone.state = PHN_SCANNING;
+        });
+        phoneLinked_.store(false, std::memory_order_release);
         BleRadioCoordinator::instance().refreshAdvertising();
         BleRadioCoordinator::instance().requestScan(SCAN_PHONE, durSec);
         appendLogRing(S.phone.logLines, S.phone.logCount, "[GAP] Scanning Phones & BLE...");
     }
 
     void connectCandidate(int idx) {
-        if (!initialized_ || idx < 0 || idx >= S.phone.candidateCount) return;
-        const PhoneBleDevice& cand = S.phone.candidates[idx];
+        if (!initialized_) return;
+        PhoneBleDevice cand = {};
+        bool valid = false;
+        portENTER_CRITICAL(&hudFastMux());
+        if (idx >= 0 && idx < (int)S.phone.candidateCount) {
+            cand = S.phone.candidates[idx];
+            valid = true;
+        }
+        portEXIT_CRITICAL(&hudFastMux());
+        if (!valid) return;
+
         BleRadioCoordinator::instance().cancelScan();
         disconnectClient();
+        bool armed = false;
         if (xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(30)) == pdTRUE) {
             strncpy(targetMac_, cand.mac, sizeof(targetMac_) - 1);
             targetMac_[sizeof(targetMac_) - 1] = '\0';
@@ -357,35 +404,51 @@ public:
             targetKind_ = cand.devKind;
             strncpy(pendingPeerHint_, cand.name, sizeof(pendingPeerHint_) - 1);
             pendingPeerHint_[sizeof(pendingPeerHint_) - 1] = '\0';
+            reconnectFails_ = 0;
             abortPending_ = false;
+            manualDial_ = true;
             connectReq_ = true;
+            BleRadioCoordinator::instance().setManualDialPending(DIAL_OWNER_PHONE, true);
+            armed = true;
+            xSemaphoreGive(cmdMutex_);
+        }
+        if (!armed) return;
+        withPhoneCamDataLock([&]() {
             S.phone.failMsg[0] = '\0';
             S.phone.batteryPct = -1;
             S.phone.state = PHN_CONNECTING;
-            xSemaphoreGive(cmdMutex_);
-        }
-        BleRadioCoordinator::instance().setManualDialPending(true);
+        });
+        phoneLinked_.store(false, std::memory_order_release);
         BleRadioCoordinator::instance().refreshAdvertising();
+        wakeTask();
         char logLine[64];
-        snprintf(logLine, sizeof(logLine), "[GAP] Connecting %.24s...", targetName_);
+        snprintf(logLine, sizeof(logLine), "[GAP] Connecting %.24s...", cand.name);
         appendLogRing(S.phone.logLines, S.phone.logCount, logLine);
         Serial.printf("[PHN_BLE] Connecting target='%s' mac=%s type=%u kind=%u\n",
-                      targetName_, targetMac_, (unsigned)targetAddrType_, (unsigned)targetKind_);
+                      cand.name, cand.mac, (unsigned)cand.addrType, (unsigned)cand.devKind);
     }
 
     void armAdvertisingWait(bool focusIdxName = false) {
-        if (focusIdxName && S.phone.focusIdx >= 0 && S.phone.focusIdx < S.phone.candidateCount) {
-            strncpy(pendingPeerHint_, S.phone.candidates[S.phone.focusIdx].name, sizeof(pendingPeerHint_) - 1);
-            pendingPeerHint_[sizeof(pendingPeerHint_) - 1] = '\0';
+        if (focusIdxName) {
+            int8_t fIdx = 0;
+            withPhoneCamDataLock([&]() { fIdx = S.phone.focusIdx; });
+            portENTER_CRITICAL(&hudFastMux());
+            if (fIdx >= 0 && fIdx < (int8_t)S.phone.candidateCount) {
+                strncpy(pendingPeerHint_, S.phone.candidates[fIdx].name, sizeof(pendingPeerHint_) - 1);
+                pendingPeerHint_[sizeof(pendingPeerHint_) - 1] = '\0';
+            }
+            portEXIT_CRITICAL(&hudFastMux());
         }
-        if (S.phone.state != PHN_LINKED) {
-            S.phone.state = PHN_ADV_WAIT;
-        }
+        withPhoneCamDataLock([&]() {
+            if (S.phone.state != PHN_LINKED) {
+                S.phone.state = PHN_ADV_WAIT;
+            }
+        });
         BleRadioCoordinator::instance().refreshAdvertising();
         appendLogRing(S.phone.logLines, S.phone.logCount, "[ADV] T4S3_HUD 0xFF10 Open for Phone");
     }
 
-    void forgetBond(bool callerHoldsDataLock = false) {
+    void forgetBond() {
         char macBuf[20] = "";
         uint8_t aType = 0;
         bool hasClientId = false;
@@ -396,30 +459,33 @@ public:
             clientIdAddr = pPhoneClient_->getConnInfo().getIdAddress();
             hasClientId = true;
         }
-        if (connHandle_ != 0xFFFF && BleRadioCoordinator::instance().getServer()) {
-            srvIdAddr = BleRadioCoordinator::instance().getServer()->getPeerIDInfo(connHandle_).getIdAddress();
+        uint16_t curCh = connHandle_.load(std::memory_order_acquire);
+        if (curCh != 0xFFFF && BleRadioCoordinator::instance().getServer()) {
+            srvIdAddr = BleRadioCoordinator::instance().getServer()->getPeerIDInfo(curCh).getIdAddress();
             hasSrvId = true;
         }
-        auto readBonded = [&]() {
+        withPhoneCamDataLock([&]() {
             strncpy(macBuf, S.phone.bondedMac, sizeof(macBuf) - 1);
             macBuf[sizeof(macBuf) - 1] = '\0';
             aType = S.phone.bondedAddrType;
-        };
-        if (callerHoldsDataLock) readBonded();
-        else withPhoneCamDataLock(readBonded);
+        });
         disconnectClient();
-        if (connHandle_ != 0xFFFF && BleRadioCoordinator::instance().getServer()) {
-            BleRadioCoordinator::instance().getServer()->disconnect(connHandle_);
+        uint16_t dropCh = connHandle_.exchange(0xFFFF, std::memory_order_acq_rel);
+        if (dropCh != 0xFFFF && BleRadioCoordinator::instance().getServer()) {
+            BleRadioCoordinator::instance().getServer()->disconnect(dropCh);
         }
         if (hasClientId) NimBLEDevice::deleteBond(clientIdAddr);
         if (hasSrvId) NimBLEDevice::deleteBond(srvIdAddr);
         BleRadioCoordinator::deleteBondForMac(macBuf, aType);
-        connHandle_ = 0xFFFF;
+        lastSavedConnHandle_ = 0xFFFF;
+        lastSavedMac_[0] = '\0';
         hasBonded_ = false;
         wantPhoneOut_ = false;
         autoRetryLeft_ = 0;
+        reconnectFails_ = 0;
         pendingPeerHint_[0] = '\0';
-        auto clearBonded = [&]() {
+        phoneLinked_.store(false, std::memory_order_release);
+        withPhoneCamDataLock([&]() {
             S.phone.bondedMac[0] = '\0';
             S.phone.bondedName[0] = '\0';
             S.phone.bondedAddrType = 0;
@@ -428,9 +494,7 @@ public:
             S.phone.failMsg[0] = '\0';
             S.phone.state = PHN_UNPAIRED;
             S.copilotAudioOut = OUT_HUD_SPK;
-        };
-        if (callerHoldsDataLock) clearBonded();
-        else withPhoneCamDataLock(clearBonded);
+        });
         Preferences p;
         if (p.begin("phone_ble", false)) {
             p.clear();
@@ -440,37 +504,85 @@ public:
         appendLogRing(S.phone.logLines, S.phone.logCount, "[NVS] Forgot bonded Phone BLE");
     }
 
-    void setDesiredAudioOutLocked(bool usePhoneBridge) {
-        wantPhoneOut_ = usePhoneBridge;
-        S.copilotAudioOut = (usePhoneBridge && S.phone.state == PHN_LINKED)
-                                ? OUT_PHONE_BRIDGE
-                                : OUT_HUD_SPK;
-        savePrefsValues(S.phone.bondedMac, S.phone.bondedName, S.phone.bondedAddrType,
-                        S.phone.clientLink, S.phone.routeMode,
+    void setDesiredAudioOut(bool usePhoneBridge) {
+        char macSnap[20] = "", nameSnap[36] = "";
+        uint8_t atSnap = 0;
+        bool cliSnap = false;
+        PhoneRouteMode rmodeSnap = PHONE_NAV_DUCK;
+        withPhoneCamDataLock([&]() {
+            wantPhoneOut_ = usePhoneBridge;
+            S.copilotAudioOut = (usePhoneBridge && S.phone.state == PHN_LINKED)
+                                    ? OUT_PHONE_BRIDGE
+                                    : OUT_HUD_SPK;
+            strncpy(macSnap, S.phone.bondedMac, sizeof(macSnap) - 1);
+            macSnap[sizeof(macSnap) - 1] = '\0';
+            strncpy(nameSnap, S.phone.bondedName, sizeof(nameSnap) - 1);
+            nameSnap[sizeof(nameSnap) - 1] = '\0';
+            atSnap = S.phone.bondedAddrType;
+            cliSnap = S.phone.clientLink;
+            rmodeSnap = S.phone.routeMode;
+        });
+        savePrefsValues(macSnap, nameSnap, atSnap, cliSnap, rmodeSnap,
                         usePhoneBridge ? OUT_PHONE_BRIDGE : OUT_HUD_SPK);
     }
 
     void toggleRouteProfile() {
-        S.phone.routeMode = (S.phone.routeMode == PHONE_NAV_DUCK) ? PHONE_HFP_CALL : PHONE_NAV_DUCK;
-        savePrefs();
+        PhoneRouteMode nextRoute = PHONE_NAV_DUCK;
+        bool linkedNow = false;
+        char macSnap[20] = "", nameSnap[36] = "";
+        uint8_t atSnap = 0;
+        bool cliSnap = false;
+        CopilotAudioOut outSnap = OUT_HUD_SPK;
+        withPhoneCamDataLock([&]() {
+            S.phone.routeMode = (S.phone.routeMode == PHONE_NAV_DUCK) ? PHONE_HFP_CALL : PHONE_NAV_DUCK;
+            nextRoute = S.phone.routeMode;
+            linkedNow = (S.phone.state == PHN_LINKED);
+            strncpy(macSnap, S.phone.bondedMac, sizeof(macSnap) - 1);
+            macSnap[sizeof(macSnap) - 1] = '\0';
+            strncpy(nameSnap, S.phone.bondedName, sizeof(nameSnap) - 1);
+            nameSnap[sizeof(nameSnap) - 1] = '\0';
+            atSnap = S.phone.bondedAddrType;
+            cliSnap = S.phone.clientLink;
+            outSnap = wantPhoneOut_ ? OUT_PHONE_BRIDGE : OUT_HUD_SPK;
+        });
+        savePrefsValues(macSnap, nameSnap, atSnap, cliSnap, nextRoute, outSnap);
         appendLogRing(S.phone.logLines, S.phone.logCount,
-                      S.phone.routeMode == PHONE_HFP_CALL ? "[AUDIO] Route: HFP Call (FM Cut-In)" : "[AUDIO] Route: Nav Duck (AA / BT)");
-        if (S.phone.routeMode == PHONE_HFP_CALL && S.phone.state == PHN_LINKED) {
+                      nextRoute == PHONE_HFP_CALL ? "[AUDIO] Route: HFP Call (FM Cut-In)" : "[AUDIO] Route: Nav Duck (AA / BT)");
+        if (nextRoute == PHONE_HFP_CALL && linkedNow) {
             AudioEngine::instance().playCarHfpChime();
         }
-        showHudToast(S.phone.routeMode == PHONE_HFP_CALL ? "PHONE MODE: HFP CALL" : "PHONE MODE: NAV DUCK", COLOR_PURPLE, 1100);
+        showHudToast(nextRoute == PHONE_HFP_CALL ? "PHONE MODE: HFP CALL" : "PHONE MODE: NAV DUCK", COLOR_PURPLE, 1100);
     }
 
     void toggleCopilotOut() {
-        if (S.phone.state == PHN_LINKED) {
-            S.copilotAudioOut = (S.copilotAudioOut == OUT_PHONE_BRIDGE) ? OUT_HUD_SPK : OUT_PHONE_BRIDGE;
-            wantPhoneOut_ = (S.copilotAudioOut == OUT_PHONE_BRIDGE);
-            savePrefs();
-            if (S.copilotAudioOut == OUT_PHONE_BRIDGE && S.phone.routeMode == PHONE_HFP_CALL) {
+        bool wasLinked = false;
+        CopilotAudioOut nextOut = OUT_HUD_SPK;
+        PhoneRouteMode rmodeSnap = PHONE_NAV_DUCK;
+        char macSnap[20] = "", nameSnap[36] = "";
+        uint8_t atSnap = 0;
+        bool cliSnap = false;
+        withPhoneCamDataLock([&]() {
+            if (S.phone.state == PHN_LINKED) {
+                wasLinked = true;
+                S.copilotAudioOut = (S.copilotAudioOut == OUT_PHONE_BRIDGE) ? OUT_HUD_SPK : OUT_PHONE_BRIDGE;
+                wantPhoneOut_ = (S.copilotAudioOut == OUT_PHONE_BRIDGE);
+                nextOut = S.copilotAudioOut;
+                rmodeSnap = S.phone.routeMode;
+                strncpy(macSnap, S.phone.bondedMac, sizeof(macSnap) - 1);
+                macSnap[sizeof(macSnap) - 1] = '\0';
+                strncpy(nameSnap, S.phone.bondedName, sizeof(nameSnap) - 1);
+                nameSnap[sizeof(nameSnap) - 1] = '\0';
+                atSnap = S.phone.bondedAddrType;
+                cliSnap = S.phone.clientLink;
+            }
+        });
+        if (wasLinked) {
+            savePrefsValues(macSnap, nameSnap, atSnap, cliSnap, rmodeSnap, nextOut);
+            if (nextOut == OUT_PHONE_BRIDGE && rmodeSnap == PHONE_HFP_CALL) {
                 AudioEngine::instance().playCarHfpChime();
             }
-            showHudToast(S.copilotAudioOut == OUT_PHONE_BRIDGE ? "OUT: PHONE BRIDGE" : "OUT: HUD MAX98357A",
-                         S.copilotAudioOut == OUT_PHONE_BRIDGE ? COLOR_PURPLE : COLOR_EMERALD, 1200);
+            showHudToast(nextOut == OUT_PHONE_BRIDGE ? "OUT: PHONE BRIDGE" : "OUT: HUD MAX98357A",
+                         nextOut == OUT_PHONE_BRIDGE ? COLOR_PURPLE : COLOR_EMERALD, 1200);
         } else {
             armAdvertisingWait(false);
             showHudToast("ADV 0xFF10 FOR PHONE", COLOR_CYAN, 1100);
@@ -495,17 +607,18 @@ public:
 
     void sendCuePacket(uint8_t cmdType, uint8_t cueId, uint8_t flags, uint8_t extra) {
         if (!initialized_) return;
-        bool isLinked = false;
-        withPhoneCamDataLock([&]() { isLinked = (S.phone.state == PHN_LINKED); });
-        if (!isLinked) return;
+        if (!phoneLinked_.load(std::memory_order_acquire)) return;
         uint8_t pkt[4] = { cmdType, cueId, flags, extra };
         if (BleRadioCoordinator::instance().notifyPhoneCue(pkt, sizeof(pkt))) {
-            withPhoneCamDataLock([&]() { S.phone.txCuePkts++; });
+            portENTER_CRITICAL(&hudFastMux());
+            S.phone.txCuePkts++;
+            portEXIT_CRITICAL(&hudFastMux());
         }
     }
 
     void step10HzTelemetry() {
         if (!initialized_) return;
+        if (!phoneLinked_.load(std::memory_order_acquire)) return;
         uint8_t pkt[20];
         bool ready = false;
         withPhoneCamDataLock([&]() {
@@ -544,7 +657,9 @@ public:
         });
         if (!ready) return;
         if (BleRadioCoordinator::instance().notifyPhoneTelem(pkt, sizeof(pkt))) {
-            withPhoneCamDataLock([&]() { S.phone.txTelemPkts++; });
+            portENTER_CRITICAL(&hudFastMux());
+            S.phone.txTelemPkts++;
+            portEXIT_CRITICAL(&hudFastMux());
         }
     }
 
@@ -608,12 +723,15 @@ public:
 
     void onScanComplete() {
         if (BleRadioCoordinator::instance().isScanningOwner(SCAN_PHONE)) return;
+        portENTER_CRITICAL(&hudFastMux());
+        uint8_t candCount = S.phone.candidateCount;
+        portEXIT_CRITICAL(&hudFastMux());
         withPhoneCamDataLock([&]() {
             if (S.phone.state == PHN_SCANNING && !connectReq_) {
-                S.phone.state = (S.phone.candidateCount > 0) ? PHN_LIST : PHN_ADV_WAIT;
+                S.phone.state = (candCount > 0) ? PHN_LIST : PHN_ADV_WAIT;
                 char msg[56];
-                if (S.phone.candidateCount > 0) {
-                    snprintf(msg, sizeof(msg), "[GAP] Found %u BLE/Phone devs", (unsigned)S.phone.candidateCount);
+                if (candCount > 0) {
+                    snprintf(msg, sizeof(msg), "[GAP] Found %u BLE/Phone devs", (unsigned)candCount);
                 } else {
                     snprintf(msg, sizeof(msg), "[ADV] 0xFF10 Open for Phone");
                 }
@@ -622,136 +740,294 @@ public:
         });
     }
 
+    // Lightweight NimBLE Host callbacks: enqueue onto PhoneBleTask (NEVER lock xDataMutex / advMutex_ / NVS here)
     void handleServerConnect(uint16_t connHandle, const char* mac) {
-        if (S.cam.state == CAM_ADV_INSTA) return;
-        bool attached = false;
-        withPhoneCamDataLock([&]() {
-            connHandle_ = connHandle;
-            if (mac && mac[0]) {
-                strncpy(S.phone.bondedMac, mac, sizeof(S.phone.bondedMac) - 1);
-                S.phone.bondedMac[sizeof(S.phone.bondedMac) - 1] = '\0';
-            }
-            if (S.phone.state != PHN_LINKED) {
-                if (pendingPeerHint_[0] || !S.phone.bondedName[0]) {
-                    strncpy(S.phone.bondedName, pendingPeerHint_[0] ? pendingPeerHint_ : "Phone (BT)", sizeof(S.phone.bondedName) - 1);
-                    S.phone.bondedName[sizeof(S.phone.bondedName) - 1] = '\0';
-                }
-                hasBonded_ = true;
-                S.phone.clientLink = false;
-                S.phone.state = PHN_LINKED;
-                S.phone.failMsg[0] = '\0';
-                attached = true;
-            }
-        });
-        if (attached) {
-            char msg[56];
-            snprintf(msg, sizeof(msg), "[SRV] Phone Attached %.17s", mac ? mac : "");
-            appendLogRing(S.phone.logLines, S.phone.logCount, msg);
-            showHudToast("PHONE CONNECTED!", COLOR_PURPLE, 1100);
+        PhoneSrvEvt ev = {};
+        ev.kind = PHN_SRV_CONNECT;
+        ev.connHandle = connHandle;
+        if (mac) {
+            strncpy(ev.mac, mac, sizeof(ev.mac) - 1);
+            ev.mac[sizeof(ev.mac) - 1] = '\0';
         }
-    }
-
-    void yieldHandleIfInsta(uint16_t connHandle) {
-        if (connHandle == 0xFFFF || connHandle != connHandle_) return;
-        connHandle_ = 0xFFFF;
-        withPhoneCamDataLock([&]() {
-            if (S.phone.state == PHN_LINKED && (!pPhoneClient_ || !pPhoneClient_->isConnected())) {
-                S.phone.state = hasBonded_ ? PHN_ADV_WAIT : PHN_UNPAIRED;
-                S.phone.bondedName[0] = '\0';
-                S.phone.bondedMac[0] = '\0';
-            }
-        });
+        pushSrvEvt(ev);
     }
 
     void handleSubscribe(uint16_t uuid16, uint16_t connHandle, const char* mac, uint16_t subVal) {
         if (uuid16 != 0xFF11 && uuid16 != 0xFF12) return;
-        if (subVal > 0) {
-            char macSnap[20] = "", nameSnap[36] = "";
-            uint8_t atSnap = 0;
-            bool cliSnap = false;
-            PhoneRouteMode rmodeSnap = PHONE_NAV_DUCK;
-            CopilotAudioOut outSnap = OUT_HUD_SPK;
-            withPhoneCamDataLock([&]() {
-                connHandle_ = connHandle;
-                if (mac && mac[0]) {
-                    strncpy(S.phone.bondedMac, mac, sizeof(S.phone.bondedMac) - 1);
-                    S.phone.bondedMac[sizeof(S.phone.bondedMac) - 1] = '\0';
-                }
-                if (pendingPeerHint_[0] || !S.phone.bondedName[0] || strcmp(S.phone.bondedName, "Phone (BT)") == 0) {
-                    strncpy(S.phone.bondedName, pendingPeerHint_[0] ? pendingPeerHint_ : "Phone Bridge (0xFF10)", sizeof(S.phone.bondedName) - 1);
-                    S.phone.bondedName[sizeof(S.phone.bondedName) - 1] = '\0';
-                }
-                hasBonded_ = true;
-                S.phone.state = PHN_LINKED;
-                S.phone.failMsg[0] = '\0';
-                S.copilotAudioOut = wantPhoneOut_ ? OUT_PHONE_BRIDGE : OUT_HUD_SPK;
-                strncpy(macSnap, S.phone.bondedMac, sizeof(macSnap) - 1);
-                strncpy(nameSnap, S.phone.bondedName, sizeof(nameSnap) - 1);
-                atSnap = S.phone.bondedAddrType;
-                cliSnap = S.phone.clientLink;
-                rmodeSnap = S.phone.routeMode;
-                outSnap = S.copilotAudioOut;
-                appendLogRing(S.phone.logLines, S.phone.logCount, "[READY] Phone Subscribed 0xFF11/12");
-                showHudToast("PHONE BRIDGE LINKED!", COLOR_PURPLE, 1200);
-            });
-            if (macSnap[0]) {
-                savePrefsValues(macSnap, nameSnap, atSnap, cliSnap, rmodeSnap, outSnap);
-            }
-        } else if (connHandle == connHandle_ && BleRadioCoordinator::instance().getPhoneSubCount() == 0 &&
-                   (!pPhoneClient_ || !pPhoneClient_->isConnected())) {
-            withPhoneCamDataLock([&]() {
-                S.copilotAudioOut = OUT_HUD_SPK;
-                S.phone.state = hasBonded_ ? PHN_LOST : PHN_ADV_WAIT;
-                appendLogRing(S.phone.logLines, S.phone.logCount, "[CCCD] Phone Unsubscribed -> HUD Spk");
-            });
+        PhoneSrvEvt ev = {};
+        ev.kind = PHN_SRV_SUBSCRIBE;
+        ev.connHandle = connHandle;
+        ev.uuid16 = uuid16;
+        ev.subVal = subVal;
+        if (mac) {
+            strncpy(ev.mac, mac, sizeof(ev.mac) - 1);
+            ev.mac[sizeof(ev.mac) - 1] = '\0';
         }
+        pushSrvEvt(ev);
     }
 
     void handleDisconnect(uint16_t connHandle) {
-        if (connHandle == 0xFFFF || connHandle != connHandle_) return;
-        connHandle_ = 0xFFFF;
-        if (pPhoneClient_ && pPhoneClient_->isConnected()) return;
-        withPhoneCamDataLock([&]() {
-            S.copilotAudioOut = OUT_HUD_SPK;
-            if (S.phone.state == PHN_LINKED) {
-                S.phone.state = hasBonded_ ? PHN_LOST : PHN_ADV_WAIT;
-                appendLogRing(S.phone.logLines, S.phone.logCount, "[GAP] Phone Dropped -> MAX98357A Fallback");
-            }
-        });
+        if (connHandle == 0xFFFF) return;
+        PhoneSrvEvt ev = {};
+        ev.kind = PHN_SRV_DISCONNECT;
+        ev.connHandle = connHandle;
+        pushSrvEvt(ev);
     }
 
-    void handleRemoteWrite(uint16_t uuid16, uint16_t connHandle, const uint8_t* data, size_t len) {
+    void handleRemoteWrite(uint16_t uuid16, uint16_t connHandle, const char* mac, const uint8_t* data, size_t len) {
         if (uuid16 != 0xFF13 || !data || len == 0) return;
-        if (connHandle_ == 0xFFFF) connHandle_ = connHandle;
-        else if (connHandle != connHandle_) return;
         uint8_t op = data[0];
         uint8_t arg = (len > 1) ? data[1] : 0;
-        withPhoneCamDataLock([&]() { S.phone.lastRxOpcode = op; });
         BleRadioCoordinator::instance().pushPhoneRemoteCmd(op, arg);
+        PhoneSrvEvt ev = {};
+        ev.kind = PHN_SRV_WRITE;
+        ev.connHandle = connHandle;
+        ev.uuid16 = uuid16;
+        ev.opcode = op;
+        if (mac) {
+            strncpy(ev.mac, mac, sizeof(ev.mac) - 1);
+            ev.mac[sizeof(ev.mac) - 1] = '\0';
+        }
+        pushSrvEvt(ev);
     }
 
-    uint16_t connHandle() const { return connHandle_; }
+    uint16_t connHandle() const { return connHandle_.load(std::memory_order_acquire); }
 
 private:
     PhoneBridgeEngine() = default;
+    enum PhoneSrvEvtKind : uint8_t {
+        PHN_SRV_CONNECT = 1,
+        PHN_SRV_DISCONNECT = 2,
+        PHN_SRV_SUBSCRIBE = 3,
+        PHN_SRV_WRITE = 4
+    };
+    struct PhoneSrvEvt {
+        uint8_t kind;
+        uint16_t connHandle;
+        uint16_t uuid16;
+        uint16_t subVal;
+        uint8_t opcode;
+        char mac[20];
+    };
+    struct PendingPeer {
+        uint16_t handle = 0xFFFF;
+        char mac[20] = "";
+    };
+    static constexpr size_t SRV_EVT_CAP = 16;
+
     bool initialized_ = false;
     bool hasBonded_ = false;
     bool wantPhoneOut_ = true;
+    std::atomic<bool> phoneLinked_{false};
     TaskHandle_t taskHandle_ = nullptr;
     SemaphoreHandle_t cmdMutex_ = nullptr;
+    mutable portMUX_TYPE srvEvtMux_ = portMUX_INITIALIZER_UNLOCKED;
     NimBLEClient* pPhoneClient_ = nullptr;
-    uint16_t connHandle_ = 0xFFFF;
+    std::atomic<uint16_t> connHandle_{0xFFFF};
+    uint16_t lastSavedConnHandle_ = 0xFFFF;
+    char lastSavedMac_[20] = "";
     uint8_t telemSeq_ = 0;
     uint8_t targetAddrType_ = 0;
     uint8_t targetKind_ = 0;
     uint8_t autoRetryLeft_ = 0;
+    uint8_t reconnectFails_ = 0;
     uint32_t nextReconnectMs_ = 0;
+    uint32_t lastTelemPushMs_ = 0;
     volatile bool connectReq_ = false;
+    volatile bool manualDial_ = false;
     volatile bool dropPending_ = false;
     volatile bool abortPending_ = false;
     char targetMac_[20] = "";
     char targetName_[36] = "Phone";
     char pendingPeerHint_[36] = "";
+    PhoneSrvEvt srvEvtQ_[SRV_EVT_CAP] = {};
+    uint8_t srvEvtHead_ = 0;
+    uint8_t srvEvtTail_ = 0;
+    uint8_t srvEvtCount_ = 0;
+    PendingPeer pendingPeers_[6] = {};
+
+    void wakeTask() {
+        if (taskHandle_) xTaskNotifyGive(taskHandle_);
+    }
+
+    void pushSrvEvt(const PhoneSrvEvt& ev) {
+        // Reserve 4 queue slots for lifecycle events so bursty 0xFF13 writes never drop CONNECT/SUBSCRIBE/DISCONNECT
+        const size_t limit = (ev.kind == PHN_SRV_WRITE) ? (SRV_EVT_CAP - 4U) : SRV_EVT_CAP;
+        portENTER_CRITICAL(&srvEvtMux_);
+        if (srvEvtCount_ < limit) {
+            srvEvtQ_[srvEvtTail_] = ev;
+            srvEvtTail_ = (uint8_t)((srvEvtTail_ + 1U) % SRV_EVT_CAP);
+            srvEvtCount_++;
+        }
+        portEXIT_CRITICAL(&srvEvtMux_);
+        wakeTask();
+    }
+
+    bool popSrvEvt(PhoneSrvEvt& out) {
+        bool ok = false;
+        portENTER_CRITICAL(&srvEvtMux_);
+        if (srvEvtCount_ > 0) {
+            out = srvEvtQ_[srvEvtHead_];
+            srvEvtHead_ = (uint8_t)((srvEvtHead_ + 1U) % SRV_EVT_CAP);
+            srvEvtCount_--;
+            ok = true;
+        }
+        portEXIT_CRITICAL(&srvEvtMux_);
+        return ok;
+    }
+
+    void trackPendingPeer(uint16_t handle, const char* mac) {
+        if (handle == 0xFFFF) return;
+        for (auto& pp : pendingPeers_) {
+            if (pp.handle == handle) {
+                if (mac && mac[0]) {
+                    strncpy(pp.mac, mac, sizeof(pp.mac) - 1);
+                    pp.mac[sizeof(pp.mac) - 1] = '\0';
+                }
+                return;
+            }
+        }
+        for (auto& pp : pendingPeers_) {
+            if (pp.handle == 0xFFFF) {
+                pp.handle = handle;
+                if (mac && mac[0]) {
+                    strncpy(pp.mac, mac, sizeof(pp.mac) - 1);
+                    pp.mac[sizeof(pp.mac) - 1] = '\0';
+                } else {
+                    pp.mac[0] = '\0';
+                }
+                return;
+            }
+        }
+        pendingPeers_[0].handle = handle;
+        strncpy(pendingPeers_[0].mac, mac ? mac : "", sizeof(pendingPeers_[0].mac) - 1);
+        pendingPeers_[0].mac[sizeof(pendingPeers_[0].mac) - 1] = '\0';
+    }
+
+    const char* lookupPendingPeerMac(uint16_t handle) const {
+        for (const auto& pp : pendingPeers_) {
+            if (pp.handle == handle && pp.mac[0]) return pp.mac;
+        }
+        return "";
+    }
+
+    void clearPendingPeer(uint16_t handle) {
+        for (auto& pp : pendingPeers_) {
+            if (pp.handle == handle) {
+                pp.handle = 0xFFFF;
+                pp.mac[0] = '\0';
+            }
+        }
+    }
+
+    void promoteServerPhoneLinked(uint16_t handle, const char* mac, const char* readyLog) {
+        if (handle == 0xFFFF) return;
+        const bool alreadyThisHandle = (connHandle_.load(std::memory_order_acquire) == handle &&
+                                        phoneLinked_.load(std::memory_order_acquire));
+        char macSnap[20] = "", nameSnap[36] = "";
+        uint8_t atSnap = 0;
+        bool cliSnap = false;
+        PhoneRouteMode rmodeSnap = PHONE_NAV_DUCK;
+        CopilotAudioOut outSnap = OUT_HUD_SPK;
+        withPhoneCamDataLock([&]() {
+            connHandle_.store(handle, std::memory_order_release);
+            if (mac && mac[0]) {
+                strncpy(S.phone.bondedMac, mac, sizeof(S.phone.bondedMac) - 1);
+                S.phone.bondedMac[sizeof(S.phone.bondedMac) - 1] = '\0';
+            }
+            if (pendingPeerHint_[0] || !S.phone.bondedName[0] || strcmp(S.phone.bondedName, "Phone (BT)") == 0) {
+                strncpy(S.phone.bondedName, pendingPeerHint_[0] ? pendingPeerHint_ : "Phone Bridge (0xFF10)", sizeof(S.phone.bondedName) - 1);
+                S.phone.bondedName[sizeof(S.phone.bondedName) - 1] = '\0';
+            }
+            hasBonded_ = true;
+            S.phone.clientLink = false;
+            S.phone.state = PHN_LINKED;
+            S.phone.failMsg[0] = '\0';
+            S.copilotAudioOut = wantPhoneOut_ ? OUT_PHONE_BRIDGE : OUT_HUD_SPK;
+            strncpy(macSnap, S.phone.bondedMac, sizeof(macSnap) - 1);
+            macSnap[sizeof(macSnap) - 1] = '\0';
+            strncpy(nameSnap, S.phone.bondedName, sizeof(nameSnap) - 1);
+            nameSnap[sizeof(nameSnap) - 1] = '\0';
+            atSnap = S.phone.bondedAddrType;
+            cliSnap = S.phone.clientLink;
+            rmodeSnap = S.phone.routeMode;
+            outSnap = S.copilotAudioOut;
+        });
+        phoneLinked_.store(true, std::memory_order_release);
+        reconnectFails_ = 0;
+
+        // Deduplicate NVS flash writes when 0xFF11 and 0xFF12 subscribe back-to-back on the same handle
+        const bool needSave = macSnap[0] && (lastSavedConnHandle_ != handle || strcasecmp(lastSavedMac_, macSnap) != 0);
+        if (needSave) {
+            savePrefsValues(macSnap, nameSnap, atSnap, cliSnap, rmodeSnap, outSnap);
+            lastSavedConnHandle_ = handle;
+            strncpy(lastSavedMac_, macSnap, sizeof(lastSavedMac_) - 1);
+            lastSavedMac_[sizeof(lastSavedMac_) - 1] = '\0';
+        }
+        if (!alreadyThisHandle) {
+            appendLogRing(S.phone.logLines, S.phone.logCount, readyLog ? readyLog : "[READY] Phone Bridge Linked");
+            showHudToast("PHONE BRIDGE LINKED!", COLOR_PURPLE, 1200);
+        }
+    }
+
+    void drainSrvEvents() {
+        PhoneSrvEvt ev = {};
+        bool needAdvRefresh = false;
+        while (popSrvEvt(ev)) {
+            if (ev.kind == PHN_SRV_CONNECT) {
+                // Defer PHN_LINKED & bond update until peer subscribes 0xFF11/0xFF12 or writes 0xFF13
+                trackPendingPeer(ev.connHandle, ev.mac);
+                needAdvRefresh = true;
+            } else if (ev.kind == PHN_SRV_SUBSCRIBE) {
+                if (ev.subVal > 0) {
+                    const char* useMac = ev.mac[0] ? ev.mac : lookupPendingPeerMac(ev.connHandle);
+                    promoteServerPhoneLinked(ev.connHandle, useMac, "[READY] Phone Subscribed 0xFF11/12");
+                } else if (ev.connHandle == connHandle_.load(std::memory_order_acquire) &&
+                           BleRadioCoordinator::instance().getPhoneSubCount() == 0 &&
+                           (!pPhoneClient_ || !pPhoneClient_->isConnected())) {
+                    phoneLinked_.store(false, std::memory_order_release);
+                    lastSavedConnHandle_ = 0xFFFF;
+                    withPhoneCamDataLock([&]() {
+                        S.copilotAudioOut = OUT_HUD_SPK;
+                        S.phone.state = hasBonded_ ? PHN_LOST : PHN_ADV_WAIT;
+                    });
+                    appendLogRing(S.phone.logLines, S.phone.logCount, "[CCCD] Phone Unsubscribed -> HUD Spk");
+                }
+            } else if (ev.kind == PHN_SRV_WRITE) {
+                uint16_t curCh = connHandle_.load(std::memory_order_acquire);
+                if (curCh != 0xFFFF && ev.connHandle != curCh) continue;
+                withPhoneCamDataLock([&]() { S.phone.lastRxOpcode = ev.opcode; });
+                if (curCh == 0xFFFF || !phoneLinked_.load(std::memory_order_acquire)) {
+                    const char* useMac = ev.mac[0] ? ev.mac : lookupPendingPeerMac(ev.connHandle);
+                    promoteServerPhoneLinked(ev.connHandle, useMac, "[READY] Phone 0xFF13 Active");
+                }
+            } else if (ev.kind == PHN_SRV_DISCONNECT) {
+                clearPendingPeer(ev.connHandle);
+                uint16_t expectedCh = ev.connHandle;
+                if (connHandle_.compare_exchange_strong(expectedCh, 0xFFFF, std::memory_order_acq_rel)) {
+                    lastSavedConnHandle_ = 0xFFFF;
+                    if (!pPhoneClient_ || !pPhoneClient_->isConnected()) {
+                        phoneLinked_.store(false, std::memory_order_release);
+                        bool wasLinked = false;
+                        withPhoneCamDataLock([&]() {
+                            S.copilotAudioOut = OUT_HUD_SPK;
+                            if (S.phone.state == PHN_LINKED) {
+                                S.phone.state = hasBonded_ ? PHN_LOST : PHN_ADV_WAIT;
+                                wasLinked = true;
+                            }
+                        });
+                        if (wasLinked) {
+                            appendLogRing(S.phone.logLines, S.phone.logCount, "[GAP] Phone Dropped -> MAX98357A Fallback");
+                        }
+                    }
+                }
+                needAdvRefresh = true;
+            }
+        }
+        if (needAdvRefresh && S.powerPhase != PHASE_SLEEP) {
+            BleRadioCoordinator::instance().refreshAdvertising();
+        }
+    }
 
     class PhoneClientCb : public NimBLEClientCallbacks {
         void onConnect(NimBLEClient* /*c*/) override {}
@@ -763,38 +1039,71 @@ private:
 
     void onCentralNimbleDisconnect() {
         dropPending_ = true;
+        wakeTask();
     }
 
     void onCentralDropHandled() {
         if (abortPending_ || connectReq_) return;
         bool wasLinked = false;
         withPhoneCamDataLock([&]() {
-            if (connHandle_ != 0xFFFF) return;
+            if (connHandle_.load(std::memory_order_acquire) != 0xFFFF) return;
             if (S.phone.state == PHN_LINKED) {
                 wasLinked = true;
                 S.copilotAudioOut = OUT_HUD_SPK;
                 S.phone.batteryPct = -1;
                 S.phone.state = hasBonded_ ? PHN_LOST : PHN_ADV_WAIT;
-                nextReconnectMs_ = millis() + 4500;
             }
         });
         if (wasLinked) {
+            phoneLinked_.store(false, std::memory_order_release);
+            reconnectFails_ = 1;
+            nextReconnectMs_ = millis() + BleRadioCoordinator::backoffMsForAttempt(1);
             appendLogRing(S.phone.logLines, S.phone.logCount, "[GAP] Phone Link Dropped");
         }
     }
 
-    bool connectCentralPhone() {
-        bool dialLocked = BleRadioCoordinator::instance().takeDialLock(7500);
-        if (!dialLocked) {
-            BleRadioCoordinator::instance().setManualDialPending(false);
-            withPhoneCamDataLock([&]() { snprintf(S.phone.failMsg, sizeof(S.phone.failMsg), "BLE RADIO BUSY"); });
-            appendLogRing(S.phone.logLines, S.phone.logCount, "[ERR] Phone Dial Busy");
+    bool connectCentralPhone(bool isManual, bool& outRadioBusy) {
+        outRadioBusy = false;
+        auto& coord = BleRadioCoordinator::instance();
+        if (!isManual && (coord.isManualDialPending() || coord.isObdAutoDialPending())) {
+            outRadioBusy = true;
             return false;
         }
+        bool dialLocked = coord.takeDialLock(isManual ? 8000 : 2500);
+        if (!dialLocked) {
+            if (isManual) {
+                coord.setManualDialPending(DIAL_OWNER_PHONE, false);
+                withPhoneCamDataLock([&]() { snprintf(S.phone.failMsg, sizeof(S.phone.failMsg), "BLE RADIO BUSY"); });
+                appendLogRing(S.phone.logLines, S.phone.logCount, "[ERR] Phone Dial Busy");
+            } else {
+                outRadioBusy = true;
+            }
+            return false;
+        }
+        bool dialHeld = true;
         auto releaseDial = [&]() {
-            BleRadioCoordinator::instance().setManualDialPending(false);
-            BleRadioCoordinator::instance().giveDialLock();
+            if (dialHeld) {
+                dialHeld = false;
+                if (isManual) coord.setManualDialPending(DIAL_OWNER_PHONE, false);
+                coord.giveDialLock();
+            }
         };
+
+        char dialMac[20] = "";
+        char dialName[36] = "Phone";
+        uint8_t usedType = 0;
+        if (!cmdMutex_ || xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(30)) == pdTRUE) {
+            strncpy(dialMac, targetMac_, sizeof(dialMac) - 1);
+            dialMac[sizeof(dialMac) - 1] = '\0';
+            strncpy(dialName, targetName_, sizeof(dialName) - 1);
+            dialName[sizeof(dialName) - 1] = '\0';
+            usedType = targetAddrType_;
+            if (cmdMutex_) xSemaphoreGive(cmdMutex_);
+        }
+        if (!dialMac[0] || abortPending_ || S.powerPhase == PHASE_SLEEP) {
+            releaseDial();
+            return false;
+        }
 
         if (!pPhoneClient_) {
             pPhoneClient_ = NimBLEDevice::createClient();
@@ -811,16 +1120,15 @@ private:
 
         if (pPhoneClient_->isConnected()) pPhoneClient_->disconnect();
 
-        uint8_t usedType = targetAddrType_;
-        NimBLEAddress addr1(std::string(targetMac_), usedType);
-        Serial.printf("[PHN_BLE] Dialing %s (type=%u)...\n", targetMac_, (unsigned)usedType);
+        NimBLEAddress addr1(std::string(dialMac), usedType);
+        Serial.printf("[PHN_BLE] Dialing %s (type=%u)...\n", dialMac, (unsigned)usedType);
         bool ok = pPhoneClient_->connect(addr1, true);
         if (!ok && !abortPending_) {
             int err1 = pPhoneClient_->getLastError();
             uint8_t altType = (usedType == 0) ? 1 : 0;
             Serial.printf("[PHN_BLE] Attempt 1 failed rc=%d, trying type=%u...\n", err1, (unsigned)altType);
             vTaskDelay(pdMS_TO_TICKS(140));
-            NimBLEAddress addr2(std::string(targetMac_), altType);
+            NimBLEAddress addr2(std::string(dialMac), altType);
             ok = pPhoneClient_->connect(addr2, true);
             if (ok) usedType = altType;
         }
@@ -838,7 +1146,6 @@ private:
             return false;
         }
 
-        targetAddrType_ = usedType;
         appendLogRing(S.phone.logLines, S.phone.logCount, "[GAP] Connected · Discovering GATT...");
         std::vector<NimBLERemoteService*>* svcs = pPhoneClient_->getServices(true);
         bool hasBridge = false;
@@ -858,8 +1165,8 @@ private:
                                 if (ch < 0x20 || ch > 0x7E) { printable = false; break; }
                             }
                             if (printable) {
-                                strncpy(targetName_, devNm.c_str(), sizeof(targetName_) - 1);
-                                targetName_[sizeof(targetName_) - 1] = '\0';
+                                strncpy(dialName, devNm.c_str(), sizeof(dialName) - 1);
+                                dialName[sizeof(dialName) - 1] = '\0';
                             }
                         }
                     }
@@ -911,12 +1218,21 @@ private:
 
         releaseDial();
 
+        if (!cmdMutex_ || xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(30)) == pdTRUE) {
+            if (!connectReq_) {
+                strncpy(targetName_, dialName, sizeof(targetName_) - 1);
+                targetName_[sizeof(targetName_) - 1] = '\0';
+                targetAddrType_ = usedType;
+            }
+            if (cmdMutex_) xSemaphoreGive(cmdMutex_);
+        }
+
         PhoneRouteMode rmSnap = PHONE_NAV_DUCK;
         CopilotAudioOut outSnap = OUT_HUD_SPK;
         withPhoneCamDataLock([&]() {
-            strncpy(S.phone.bondedMac, targetMac_, sizeof(S.phone.bondedMac) - 1);
+            strncpy(S.phone.bondedMac, dialMac, sizeof(S.phone.bondedMac) - 1);
             S.phone.bondedMac[sizeof(S.phone.bondedMac) - 1] = '\0';
-            strncpy(S.phone.bondedName, targetName_, sizeof(S.phone.bondedName) - 1);
+            strncpy(S.phone.bondedName, dialName, sizeof(S.phone.bondedName) - 1);
             S.phone.bondedName[sizeof(S.phone.bondedName) - 1] = '\0';
             S.phone.bondedAddrType = usedType;
             S.phone.clientLink = true;
@@ -928,10 +1244,12 @@ private:
             rmSnap = S.phone.routeMode;
             outSnap = S.copilotAudioOut;
         });
-        autoRetryLeft_ = 2;
-        savePrefsValues(targetMac_, targetName_, usedType, true, rmSnap, outSnap);
+        phoneLinked_.store(true, std::memory_order_release);
+        autoRetryLeft_ = 4;
+        reconnectFails_ = 0;
+        savePrefsValues(dialMac, dialName, usedType, true, rmSnap, outSnap);
         char readyMsg[64];
-        snprintf(readyMsg, sizeof(readyMsg), "[READY] Linked %.26s", targetName_);
+        snprintf(readyMsg, sizeof(readyMsg), "[READY] Linked %.26s", dialName);
         appendLogRing(S.phone.logLines, S.phone.logCount, readyMsg);
         showHudToast("PHONE BLE LINKED!", COLOR_PURPLE, 1200);
         return true;
@@ -947,14 +1265,29 @@ private:
                 vTaskDelay(pdMS_TO_TICKS(100));
                 continue;
             }
+            drainSrvEvents();
             if (dropPending_) {
                 dropPending_ = false;
                 onCentralDropHandled();
             }
-            if (connectReq_ && !BleRadioCoordinator::instance().isScanning()) {
-                connectReq_ = false;
+
+            auto& coord = BleRadioCoordinator::instance();
+            bool startDial = false;
+            bool isManual = false;
+            if (!coord.isScanning() && (!cmdMutex_ || xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(15)) == pdTRUE)) {
+                if (connectReq_ && (manualDial_ || (!coord.isManualDialPending() && !coord.isObdAutoDialPending()))) {
+                    startDial = true;
+                    isManual = manualDial_;
+                    connectReq_ = false;
+                    manualDial_ = false;
+                }
+                if (cmdMutex_) xSemaphoreGive(cmdMutex_);
+            }
+            if (startDial) {
                 dropPending_ = false;
-                if (!connectCentralPhone()) {
+                bool radioBusy = false;
+                bool ok = connectCentralPhone(isManual, radioBusy);
+                if (!ok) {
                     if (!abortPending_) {
                         withPhoneCamDataLock([&]() {
                             if (S.phone.state == PHN_CONNECTING) {
@@ -970,18 +1303,63 @@ private:
                 pst = S.phone.state;
                 cli = S.phone.clientLink;
             });
-            if (pst == PHN_LINKED && cli && (!pPhoneClient_ || !pPhoneClient_->isConnected()) && connHandle_ == 0xFFFF) {
+            if (pst == PHN_LINKED && cli && (!pPhoneClient_ || !pPhoneClient_->isConnected()) &&
+                connHandle_.load(std::memory_order_acquire) == 0xFFFF) {
                 dropPending_ = false;
                 onCentralDropHandled();
             } else if (pst == PHN_LOST && cli && hasBonded_ && autoRetryLeft_ > 0 &&
-                       !BleRadioCoordinator::instance().isScanning() && millis() >= nextReconnectMs_) {
-                autoRetryLeft_--;
-                if (!connectCentralPhone()) {
-                    withPhoneCamDataLock([&]() { S.phone.state = PHN_LOST; });
-                    nextReconnectMs_ = millis() + 6000;
+                       !coord.isScanning() && !coord.isManualDialPending() &&
+                       !coord.isObdAutoDialPending() &&
+                       (int32_t)(millis() - nextReconnectMs_) >= 0) {
+                char bMac[20] = "";
+                char bName[36] = "";
+                uint8_t bAddrType = 0;
+                withPhoneCamDataLock([&]() {
+                    strncpy(bMac, S.phone.bondedMac, sizeof(bMac) - 1);
+                    bMac[sizeof(bMac) - 1] = '\0';
+                    strncpy(bName, S.phone.bondedName, sizeof(bName) - 1);
+                    bName[sizeof(bName) - 1] = '\0';
+                    bAddrType = S.phone.bondedAddrType;
+                });
+                bool restored = false;
+                if (bMac[0] && (!cmdMutex_ || xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(30)) == pdTRUE)) {
+                    if (!connectReq_) {
+                        strncpy(targetMac_, bMac, sizeof(targetMac_) - 1);
+                        targetMac_[sizeof(targetMac_) - 1] = '\0';
+                        strncpy(targetName_, bName[0] ? bName : bMac, sizeof(targetName_) - 1);
+                        targetName_[sizeof(targetName_) - 1] = '\0';
+                        targetAddrType_ = bAddrType;
+                        abortPending_ = false;
+                        restored = true;
+                    }
+                    if (cmdMutex_) xSemaphoreGive(cmdMutex_);
+                }
+                if (restored) {
+                    bool radioBusy = false;
+                    if (!connectCentralPhone(false, radioBusy)) {
+                        if (radioBusy) {
+                            nextReconnectMs_ = millis() + 1000UL;
+                        } else {
+                            autoRetryLeft_--;
+                            if (reconnectFails_ < 4U) reconnectFails_++;
+                            withPhoneCamDataLock([&]() {
+                                S.phone.state = (autoRetryLeft_ > 0) ? PHN_LOST : PHN_ADV_WAIT;
+                            });
+                            nextReconnectMs_ = millis() + BleRadioCoordinator::backoffMsForAttempt(reconnectFails_);
+                        }
+                    }
+                } else {
+                    nextReconnectMs_ = millis() + 500UL;
                 }
             }
-            vTaskDelay(pdMS_TO_TICKS(40));
+
+            uint32_t now = millis();
+            if ((now - lastTelemPushMs_) >= 100UL) {
+                lastTelemPushMs_ = now;
+                step10HzTelemetry();
+            }
+
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(25));
         }
     }
 };
@@ -1066,7 +1444,8 @@ public:
                     strncpy(targetName_, S.cam.bondedName, sizeof(targetName_) - 1);
                     targetAddrType_ = S.cam.bondedAddrType;
                     S.cam.state = CAM_LOST;
-                    connectReq_ = true;
+                    connectReq_ = false;
+                    nextReconnectMs_ = millis() + 1500UL;
                 }
             }
         }
@@ -1092,8 +1471,22 @@ public:
     }
 
     void savePrefs() {
-        savePrefsValues(S.cam.bondedProto, S.cam.bondedMac, S.cam.bondedName, S.cam.bondedAddrType,
-                        S.cam.autoRecOnLaunch, S.cam.hilightOnSync, S.cam.gpsPushOn, bondedInstaClientMode_);
+        CamProtoKind protoSnap = CAM_NONE;
+        char macSnap[20] = "", nameSnap[36] = "";
+        uint8_t atSnap = 0;
+        bool arSnap = true, hsSnap = true, gpSnap = true;
+        withPhoneCamDataLock([&]() {
+            protoSnap = S.cam.bondedProto;
+            strncpy(macSnap, S.cam.bondedMac, sizeof(macSnap) - 1);
+            macSnap[sizeof(macSnap) - 1] = '\0';
+            strncpy(nameSnap, S.cam.bondedName, sizeof(nameSnap) - 1);
+            nameSnap[sizeof(nameSnap) - 1] = '\0';
+            atSnap = S.cam.bondedAddrType;
+            arSnap = S.cam.autoRecOnLaunch;
+            hsSnap = S.cam.hilightOnSync;
+            gpSnap = S.cam.gpsPushOn;
+        });
+        savePrefsValues(protoSnap, macSnap, nameSnap, atSnap, arSnap, hsSnap, gpSnap, bondedInstaClientMode_);
     }
 
     void startScan(uint32_t durSec = 4) {
@@ -1101,26 +1494,31 @@ public:
         disconnectClient();
         BleRadioCoordinator::instance().cancelScan();
         if (xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
-            S.cam.candidateCount = 0;
+            connectReq_ = false;
+            manualDial_ = false;
+            xSemaphoreGive(cmdMutex_);
+        }
+        portENTER_CRITICAL(&hudFastMux());
+        S.cam.candidateCount = 0;
+        portEXIT_CRITICAL(&hudFastMux());
+        withPhoneCamDataLock([&]() {
             S.cam.focusIdx = 0;
             S.cam.failMsg[0] = '\0';
             S.cam.state = CAM_SCANNING;
-            connectReq_ = false;
-            xSemaphoreGive(cmdMutex_);
-        }
+        });
         BleRadioCoordinator::instance().refreshAdvertising();
         BleRadioCoordinator::instance().requestScan(SCAN_CAM, durSec);
         Serial.println("[CAM_BLE] GAP Scan started");
         appendLogRing(S.cam.logLines, S.cam.logCount, "[GAP] Scanning Insta360/DJI/GoPro...");
     }
 
-    void armInsta360RemoteAdv(bool callerHoldsDataLock = false) {
+    void armInsta360RemoteAdv() {
         if (!initialized_) return;
-        disconnectClient(callerHoldsDataLock);
+        disconnectClient();
         BleRadioCoordinator::instance().cancelScan();
         instaClientMode_ = false;
         bondedInstaClientMode_ = false;
-        auto applyState = [&]() {
+        withPhoneCamDataLock([&]() {
             S.cam.bondedProto = CAM_INSTA360;
             if (!S.cam.bondedName[0]) {
                 strncpy(S.cam.bondedName, "Insta360 Camera", sizeof(S.cam.bondedName) - 1);
@@ -1128,9 +1526,7 @@ public:
             }
             S.cam.failMsg[0] = '\0';
             S.cam.state = CAM_ADV_INSTA;
-        };
-        if (callerHoldsDataLock) applyState();
-        else withPhoneCamDataLock(applyState);
+        });
         BleRadioCoordinator::instance().refreshAdvertising();
         Serial.println("[CAM_BLE] Armed 0xCE80 Peripheral Adv: Insta360 GPS Remote");
         appendLogRing(S.cam.logLines, S.cam.logCount, "[ADV] 'Insta360 GPS Remote' (0xCE80)");
@@ -1138,13 +1534,26 @@ public:
     }
 
     void connectCandidate(int idx) {
-        if (!initialized_ || idx < 0 || idx >= S.cam.candidateCount) return;
-        const CamBleDevice& cand = S.cam.candidates[idx];
+        if (!initialized_) return;
+        CamBleDevice cand = {};
+        bool valid = false;
+        portENTER_CRITICAL(&hudFastMux());
+        if (idx >= 0 && idx < (int)S.cam.candidateCount) {
+            cand = S.cam.candidates[idx];
+            valid = true;
+        }
+        portEXIT_CRITICAL(&hudFastMux());
+        if (!valid) return;
+
         if (!cand.isCompat) {
-            snprintf(S.cam.failMsg, sizeof(S.cam.failMsg), "UNSUPPORTED CAM PROTOCOL");
-            S.cam.state = CAM_FAILED;
+            withPhoneCamDataLock([&]() {
+                snprintf(S.cam.failMsg, sizeof(S.cam.failMsg), "UNSUPPORTED CAM PROTOCOL");
+                S.cam.state = CAM_FAILED;
+            });
             return;
         }
+        BleRadioCoordinator::instance().cancelScan();
+        bool armed = false;
         if (xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
             targetProto_ = cand.proto;
             strncpy(targetMac_, cand.mac, sizeof(targetMac_) - 1);
@@ -1153,21 +1562,28 @@ public:
             targetName_[sizeof(targetName_) - 1] = '\0';
             targetAddrType_ = cand.addrType;
             instaClientMode_ = (cand.proto == CAM_INSTA360);
-            BleRadioCoordinator::instance().cancelScan();
+            reconnectFails_ = 0;
+            manualDial_ = true;
             connectReq_ = true;
-            S.cam.failMsg[0] = '\0';
-            S.cam.state = CAM_CONNECTING;
+            BleRadioCoordinator::instance().setManualDialPending(DIAL_OWNER_CAM, true);
+            armed = true;
             xSemaphoreGive(cmdMutex_);
         }
+        if (!armed) return;
+        withPhoneCamDataLock([&]() {
+            S.cam.failMsg[0] = '\0';
+            S.cam.state = CAM_CONNECTING;
+        });
         BleRadioCoordinator::instance().refreshAdvertising();
+        wakeTask();
         Serial.printf("[CAM_BLE] Connecting target='%s' mac=%s type=%u proto=%d\n",
-                      targetName_, targetMac_, (unsigned)targetAddrType_, (int)targetProto_);
+                      cand.name, cand.mac, (unsigned)cand.addrType, (int)cand.proto);
         appendLogRing(S.cam.logLines, S.cam.logCount,
                       cand.proto == CAM_INSTA360 ? "[GAP] Connecting Insta360 (0xBE80)..."
                                                  : "[GAP] Connecting Central Cam...");
     }
 
-    void forgetBond(bool callerHoldsDataLock = false) {
+    void forgetBond() {
         bool wasLinkedRec = false;
         char macBuf[20] = "";
         uint8_t aType = 0;
@@ -1179,33 +1595,35 @@ public:
             clientIdAddr = pCamClient_->getConnInfo().getIdAddress();
             hasClientId = true;
         }
-        if (instaConnHandle_ != 0xFFFF && BleRadioCoordinator::instance().getServer()) {
-            srvIdAddr = BleRadioCoordinator::instance().getServer()->getPeerIDInfo(instaConnHandle_).getIdAddress();
+        uint16_t curIch = instaConnHandle_.load(std::memory_order_acquire);
+        if (curIch != 0xFFFF && BleRadioCoordinator::instance().getServer()) {
+            srvIdAddr = BleRadioCoordinator::instance().getServer()->getPeerIDInfo(curIch).getIdAddress();
             hasSrvId = true;
         }
-        auto readBonded = [&]() {
+        withPhoneCamDataLock([&]() {
             wasLinkedRec = (S.cam.state == CAM_LINKED && S.cam.recording);
             strncpy(macBuf, S.cam.bondedMac, sizeof(macBuf) - 1);
             macBuf[sizeof(macBuf) - 1] = '\0';
             aType = S.cam.bondedAddrType;
-        };
-        if (callerHoldsDataLock) readBonded();
-        else withPhoneCamDataLock(readBonded);
+        });
         if (wasLinkedRec) {
-            execShutterCmd(false, "UNPAIR", true, callerHoldsDataLock);
+            execShutterCmd(false, "UNPAIR", true);
         }
-        disconnectClient(callerHoldsDataLock);
-        if (instaConnHandle_ != 0xFFFF && BleRadioCoordinator::instance().getServer()) {
-            BleRadioCoordinator::instance().getServer()->disconnect(instaConnHandle_);
+        disconnectClient();
+        uint16_t dropIch = instaConnHandle_.exchange(0xFFFF, std::memory_order_acq_rel);
+        if (dropIch != 0xFFFF && BleRadioCoordinator::instance().getServer()) {
+            BleRadioCoordinator::instance().getServer()->disconnect(dropIch);
         }
         if (hasClientId) NimBLEDevice::deleteBond(clientIdAddr);
         if (hasSrvId) NimBLEDevice::deleteBond(srvIdAddr);
         BleRadioCoordinator::deleteBondForMac(macBuf, aType);
-        instaConnHandle_ = 0xFFFF;
+        lastSavedInstaHandle_ = 0xFFFF;
+        lastSavedInstaMac_[0] = '\0';
         instaClientMode_ = false;
         bondedInstaClientMode_ = false;
         hasBonded_ = false;
-        auto clearBonded = [&]() {
+        reconnectFails_ = 0;
+        withPhoneCamDataLock([&]() {
             S.cam.bondedProto = CAM_NONE;
             S.cam.bondedMac[0] = '\0';
             S.cam.bondedName[0] = '\0';
@@ -1219,9 +1637,7 @@ public:
             strncpy(S.cam.lastCmdLabel, "IDLE", sizeof(S.cam.lastCmdLabel) - 1);
             S.cam.lastCmdLabel[sizeof(S.cam.lastCmdLabel) - 1] = '\0';
             S.cam.state = CAM_UNPAIRED;
-        };
-        if (callerHoldsDataLock) clearBonded();
-        else withPhoneCamDataLock(clearBonded);
+        });
         Preferences p;
         if (p.begin("cam_ble", false)) {
             p.clear();
@@ -1231,11 +1647,26 @@ public:
         appendLogRing(S.cam.logLines, S.cam.logCount, "[NVS] Forgot bonded camera");
     }
 
-    void disconnectClient(bool callerHoldsDataLock = false) {
-        connectReq_ = false;
+    void disconnectClient() {
+        if (cmdMutex_ && xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
+            connectReq_ = false;
+            manualDial_ = false;
+            xSemaphoreGive(cmdMutex_);
+        } else {
+            connectReq_ = false;
+            manualDial_ = false;
+        }
         dropPending_ = false;
+        stopAckPending_.store(false, std::memory_order_release);
+        BleRadioCoordinator::instance().setManualDialPending(DIAL_OWNER_CAM, false);
         if (pCamClient_ && pCamClient_->isConnected()) {
             pCamClient_->disconnect();
+        }
+        if (S.powerPhase == PHASE_SLEEP) {
+            uint16_t ich = instaConnHandle_.exchange(0xFFFF, std::memory_order_acq_rel);
+            if (ich != 0xFFFF && BleRadioCoordinator::instance().getServer()) {
+                BleRadioCoordinator::instance().getServer()->disconnect(ich);
+            }
         }
         if (charMutex_ && xSemaphoreTake(charMutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
             pWriteChar_ = nullptr;
@@ -1245,30 +1676,38 @@ public:
             pWriteChar_ = nullptr;
             pNotifyChar_ = nullptr;
         }
-        if (callerHoldsDataLock) {
-            S.cam.recording = false;
-        } else {
-            withPhoneCamDataLock([&]() { S.cam.recording = false; });
-        }
+        withPhoneCamDataLock([&]() { S.cam.recording = false; });
     }
 
     void toggleAutoRec() {
-        S.cam.autoRecOnLaunch = !S.cam.autoRecOnLaunch;
-        S.cam.autoStopOnFinish = S.cam.autoRecOnLaunch;
+        bool nextVal = true;
+        withPhoneCamDataLock([&]() {
+            S.cam.autoRecOnLaunch = !S.cam.autoRecOnLaunch;
+            S.cam.autoStopOnFinish = S.cam.autoRecOnLaunch;
+            nextVal = S.cam.autoRecOnLaunch;
+        });
         savePrefs();
-        showHudToast(S.cam.autoRecOnLaunch ? "CAM AUTO REC: ON" : "CAM AUTO REC: OFF", COLOR_CYAN, 1000);
+        showHudToast(nextVal ? "CAM AUTO REC: ON" : "CAM AUTO REC: OFF", COLOR_CYAN, 1000);
     }
 
     void toggleHilightSync() {
-        S.cam.hilightOnSync = !S.cam.hilightOnSync;
+        bool nextVal = true;
+        withPhoneCamDataLock([&]() {
+            S.cam.hilightOnSync = !S.cam.hilightOnSync;
+            nextVal = S.cam.hilightOnSync;
+        });
         savePrefs();
-        showHudToast(S.cam.hilightOnSync ? "CLAP/LAP TAG: ON" : "CLAP/LAP TAG: OFF", COLOR_CYAN, 1000);
+        showHudToast(nextVal ? "CLAP/LAP TAG: ON" : "CLAP/LAP TAG: OFF", COLOR_CYAN, 1000);
     }
 
     void toggleGpsPush() {
-        S.cam.gpsPushOn = !S.cam.gpsPushOn;
+        bool nextVal = true;
+        withPhoneCamDataLock([&]() {
+            S.cam.gpsPushOn = !S.cam.gpsPushOn;
+            nextVal = S.cam.gpsPushOn;
+        });
         savePrefs();
-        showHudToast(S.cam.gpsPushOn ? "10Hz GPS PUSH: ON" : "10Hz GPS PUSH: OFF", COLOR_EMERALD, 1000);
+        showHudToast(nextVal ? "10Hz GPS PUSH: ON" : "10Hz GPS PUSH: OFF", COLOR_EMERALD, 1000);
     }
 
     bool startRecording(const char* reason = "MANUAL") {
@@ -1278,17 +1717,24 @@ public:
         strncpy(pendingReason_, reason ? reason : "MANUAL", sizeof(pendingReason_) - 1);
         pendingReason_[sizeof(pendingReason_) - 1] = '\0';
         portEXIT_CRITICAL(&camActionMux_);
+        wakeTask();
         return true;
     }
 
     bool stopRecording(const char* reason = "STOP") {
         if (!initialized_ || S.cam.state != CAM_LINKED || !S.cam.recording) return false;
         portENTER_CRITICAL(&camActionMux_);
-        pendingAction_ |= ACT_STOP_REC;
+        pendingAction_ = (uint8_t)((pendingAction_ & (uint8_t)(~ACT_START_REC)) | ACT_STOP_REC);
         strncpy(pendingReason_, reason ? reason : "STOP", sizeof(pendingReason_) - 1);
         pendingReason_[sizeof(pendingReason_) - 1] = '\0';
+        stopAckPending_.store(true, std::memory_order_release);
         portEXIT_CRITICAL(&camActionMux_);
+        wakeTask();
         return true;
+    }
+
+    bool isStopPending() const {
+        return stopAckPending_.load(std::memory_order_acquire);
     }
 
     bool triggerHiLight(const char* reason = "MARK") {
@@ -1298,6 +1744,7 @@ public:
         strncpy(pendingReason_, reason ? reason : "MARK", sizeof(pendingReason_) - 1);
         pendingReason_[sizeof(pendingReason_) - 1] = '\0';
         portEXIT_CRITICAL(&camActionMux_);
+        wakeTask();
         return true;
     }
 
@@ -1306,6 +1753,7 @@ public:
         portENTER_CRITICAL(&camActionMux_);
         pendingEvtMask_ |= (1U << (uint8_t)evt);
         portEXIT_CRITICAL(&camActionMux_);
+        wakeTask();
     }
 
     // Callbacks from BleRadioCoordinator
@@ -1375,107 +1823,86 @@ public:
 
     void onScanComplete() {
         if (BleRadioCoordinator::instance().isScanningOwner(SCAN_CAM)) return;
+        portENTER_CRITICAL(&hudFastMux());
+        uint8_t candCount = S.cam.candidateCount;
+        portEXIT_CRITICAL(&hudFastMux());
         withPhoneCamDataLock([&]() {
             if (S.cam.state == CAM_SCANNING && !connectReq_) {
-                S.cam.state = (S.cam.candidateCount > 0) ? CAM_LIST : CAM_UNPAIRED;
+                S.cam.state = (candCount > 0) ? CAM_LIST : CAM_UNPAIRED;
                 appendLogRing(S.cam.logLines, S.cam.logCount,
-                              S.cam.candidateCount ? "[GAP] Camera scan complete" : "[GAP] No BLE cameras found");
+                              candCount ? "[GAP] Camera scan complete" : "[GAP] No BLE cameras found");
             }
         });
         BleRadioCoordinator::instance().refreshAdvertising();
-        Serial.printf("[CAM_BLE] Scan complete (%u candidates)\n", (unsigned)S.cam.candidateCount);
+        Serial.printf("[CAM_BLE] Scan complete (%u candidates)\n", (unsigned)candCount);
     }
 
+    // Lightweight NimBLE Host callbacks: enqueue onto CamBleTask (NEVER lock xDataMutex / advMutex_ / NVS here)
     void handleServerConnect(uint16_t connHandle, const char* mac) {
-        Serial.printf("[CAM_BLE] GAP Server connect handle=%u mac=%s (camState=%d)\n",
-                      (unsigned)connHandle, mac ? mac : "", (int)S.cam.state);
-        bool inAdv = false;
-        withPhoneCamDataLock([&]() { inAdv = (S.cam.state == CAM_ADV_INSTA); });
-        if (inAdv) {
-            char msg[48];
-            snprintf(msg, sizeof(msg), "[SRV] Peer %.17s attached", mac ? mac : "?");
-            appendLogRing(S.cam.logLines, S.cam.logCount, msg);
+        CamSrvEvt ev = {};
+        ev.kind = CAM_SRV_CONNECT;
+        ev.connHandle = connHandle;
+        if (mac) {
+            strncpy(ev.mac, mac, sizeof(ev.mac) - 1);
+            ev.mac[sizeof(ev.mac) - 1] = '\0';
         }
+        pushSrvEvt(ev);
     }
 
     void handleInstaSubscribe(uint16_t uuid16, uint16_t connHandle, const char* mac, uint16_t subVal) {
         if (uuid16 != 0xCE82 && uuid16 != 0xCE83 && uuid16 != 0xD001) return;
-        Serial.printf("[CAM_BLE] Insta Server Sub uuid=0x%04X handle=%u mac=%s sub=%u\n",
-                      (unsigned)uuid16, (unsigned)connHandle, mac ? mac : "", (unsigned)subVal);
-        if (subVal > 0) {
-            PhoneBridgeEngine::instance().yieldHandleIfInsta(connHandle);
-            char macSnap[20] = "", nameSnap[36] = "";
-            uint8_t atSnap = 0;
-            bool arSnap = true, hsSnap = true, gpSnap = true;
-            withPhoneCamDataLock([&]() {
-                instaConnHandle_ = connHandle;
-                instaClientMode_ = false;
-                bondedInstaClientMode_ = false;
-                S.cam.bondedProto = CAM_INSTA360;
-                if (mac && mac[0]) {
-                    strncpy(S.cam.bondedMac, mac, sizeof(S.cam.bondedMac) - 1);
-                    S.cam.bondedMac[sizeof(S.cam.bondedMac) - 1] = '\0';
-                }
-                if (!S.cam.bondedName[0]) {
-                    strncpy(S.cam.bondedName, "Insta360 Camera", sizeof(S.cam.bondedName) - 1);
-                    S.cam.bondedName[sizeof(S.cam.bondedName) - 1] = '\0';
-                }
-                hasBonded_ = true;
-                S.cam.state = CAM_LINKED;
-                S.cam.failMsg[0] = '\0';
-                strncpy(macSnap, S.cam.bondedMac, sizeof(macSnap) - 1);
-                strncpy(nameSnap, S.cam.bondedName, sizeof(nameSnap) - 1);
-                atSnap = S.cam.bondedAddrType;
-                arSnap = S.cam.autoRecOnLaunch;
-                hsSnap = S.cam.hilightOnSync;
-                gpSnap = S.cam.gpsPushOn;
-            });
-            if (macSnap[0]) {
-                savePrefsValues(CAM_INSTA360, macSnap, nameSnap, atSnap, arSnap, hsSnap, gpSnap, false);
-            }
-            BleRadioCoordinator::instance().refreshAdvertising();
-            appendLogRing(S.cam.logLines, S.cam.logCount, "[READY] Insta360 Subscribed 0xCE82");
-            showHudToast("INSTA360 BLE LINKED!", COLOR_YELLOW, 1200);
-        } else if (connHandle == instaConnHandle_ && BleRadioCoordinator::instance().getInstaSubCount() == 0) {
-            withPhoneCamDataLock([&]() {
-                S.cam.recording = false;
-                S.cam.state = (S.cam.bondedProto == CAM_INSTA360) ? CAM_ADV_INSTA : CAM_UNPAIRED;
-            });
-            BleRadioCoordinator::instance().refreshAdvertising();
-            appendLogRing(S.cam.logLines, S.cam.logCount, "[GAP] Insta360 Unsubscribed");
+        CamSrvEvt ev = {};
+        ev.kind = CAM_SRV_SUBSCRIBE;
+        ev.connHandle = connHandle;
+        ev.uuid16 = uuid16;
+        ev.subVal = subVal;
+        if (mac) {
+            strncpy(ev.mac, mac, sizeof(ev.mac) - 1);
+            ev.mac[sizeof(ev.mac) - 1] = '\0';
         }
+        pushSrvEvt(ev);
     }
 
-    void handleInstaWrite(uint16_t uuid16, uint16_t connHandle, const uint8_t* data, size_t len) {
+    void handleInstaWrite(uint16_t uuid16, uint16_t connHandle, const char* /*mac*/, const uint8_t* data, size_t len) {
         if (uuid16 != 0xCE81) return;
-        instaConnHandle_ = connHandle;
-        Serial.printf("[CAM_BLE] CE81 RX (%uB): ", (unsigned)len);
-        for (size_t i = 0; i < min(len, (size_t)24); i++) Serial.printf("%02X ", data[i]);
-        Serial.println();
-        char msg[48];
-        snprintf(msg, sizeof(msg), "[CE81] RX %uB from Insta360", (unsigned)len);
-        appendLogRing(S.cam.logLines, S.cam.logCount, msg);
+        CamSrvEvt ev = {};
+        ev.kind = CAM_SRV_WRITE;
+        ev.connHandle = connHandle;
+        ev.uuid16 = uuid16;
+        ev.dataLen = (uint8_t)min(len, sizeof(ev.data));
+        if (data && ev.dataLen > 0) {
+            memcpy(ev.data, data, ev.dataLen);
+        }
+        pushSrvEvt(ev);
     }
 
     void handleServerDisconnect(uint16_t connHandle) {
-        if (connHandle == 0xFFFF || connHandle != instaConnHandle_) return;
-        instaConnHandle_ = 0xFFFF;
-        bool lostAdv = false;
-        withPhoneCamDataLock([&]() {
-            S.cam.recording = false;
-            if (S.cam.state == CAM_LINKED && S.cam.bondedProto == CAM_INSTA360) {
-                S.cam.state = CAM_ADV_INSTA;
-                lostAdv = true;
-            }
-        });
-        if (lostAdv) {
-            appendLogRing(S.cam.logLines, S.cam.logCount, "[GAP] Insta360 Lost - Adv Re-armed");
-        }
+        if (connHandle == 0xFFFF) return;
+        CamSrvEvt ev = {};
+        ev.kind = CAM_SRV_DISCONNECT;
+        ev.connHandle = connHandle;
+        pushSrvEvt(ev);
     }
 
 private:
     CamBleEngine() = default;
     enum PendingActBits : uint8_t { ACT_START_REC = 0x01, ACT_STOP_REC = 0x02, ACT_HILIGHT = 0x04 };
+    enum CamSrvEvtKind : uint8_t {
+        CAM_SRV_CONNECT = 1,
+        CAM_SRV_DISCONNECT = 2,
+        CAM_SRV_SUBSCRIBE = 3,
+        CAM_SRV_WRITE = 4
+    };
+    struct CamSrvEvt {
+        uint8_t kind;
+        uint16_t connHandle;
+        uint16_t uuid16;
+        uint16_t subVal;
+        char mac[20];
+        uint8_t data[24];
+        uint8_t dataLen;
+    };
+    static constexpr size_t CAM_SRV_EVT_CAP = 16;
 
     bool initialized_ = false;
     bool hasBonded_ = false;
@@ -1483,17 +1910,22 @@ private:
     SemaphoreHandle_t cmdMutex_ = nullptr;
     SemaphoreHandle_t charMutex_ = nullptr;
     mutable portMUX_TYPE camActionMux_ = portMUX_INITIALIZER_UNLOCKED;
+    mutable portMUX_TYPE srvEvtMux_ = portMUX_INITIALIZER_UNLOCKED;
+    std::atomic<bool> stopAckPending_{false};
 
     NimBLEClient* pCamClient_ = nullptr;
     NimBLERemoteCharacteristic* pWriteChar_ = nullptr;
     NimBLERemoteCharacteristic* pNotifyChar_ = nullptr;
-    uint16_t instaConnHandle_ = 0xFFFF;
+    std::atomic<uint16_t> instaConnHandle_{0xFFFF};
+    uint16_t lastSavedInstaHandle_ = 0xFFFF;
+    char lastSavedInstaMac_[20] = "";
     bool instaClientMode_ = false;
     bool bondedInstaClientMode_ = false;
     bool instaUsingCe80_ = false;
     uint32_t instaSeq_ = 1;
 
     volatile bool connectReq_ = false;
+    volatile bool manualDial_ = false;
     volatile bool dropPending_ = false;
     volatile uint8_t pendingAction_ = 0;
     volatile uint32_t pendingEvtMask_ = 0;
@@ -1503,11 +1935,151 @@ private:
     char targetMac_[20] = "";
     char targetName_[36] = "Camera";
     uint8_t targetAddrType_ = 0;
+    uint8_t reconnectFails_ = 0;
     uint32_t nextReconnectMs_ = 0;
     uint32_t lastGpsPushMs_ = 0;
     uint32_t lastKeepAliveMs_ = 0;
     uint32_t lastRecStepMs_ = 0;
     uint16_t djiSeq_ = 1;
+    CamSrvEvt srvEvtQ_[CAM_SRV_EVT_CAP] = {};
+    uint8_t srvEvtHead_ = 0;
+    uint8_t srvEvtTail_ = 0;
+    uint8_t srvEvtCount_ = 0;
+
+    void wakeTask() {
+        if (taskHandle_) xTaskNotifyGive(taskHandle_);
+    }
+
+    void pushSrvEvt(const CamSrvEvt& ev) {
+        // Reserve 4 queue slots for lifecycle events so bursty 0xCE81 writes never drop CONNECT/SUBSCRIBE/DISCONNECT
+        const size_t limit = (ev.kind == CAM_SRV_WRITE) ? (CAM_SRV_EVT_CAP - 4U) : CAM_SRV_EVT_CAP;
+        portENTER_CRITICAL(&srvEvtMux_);
+        if (srvEvtCount_ < limit) {
+            srvEvtQ_[srvEvtTail_] = ev;
+            srvEvtTail_ = (uint8_t)((srvEvtTail_ + 1U) % CAM_SRV_EVT_CAP);
+            srvEvtCount_++;
+        }
+        portEXIT_CRITICAL(&srvEvtMux_);
+        wakeTask();
+    }
+
+    bool popSrvEvt(CamSrvEvt& out) {
+        bool ok = false;
+        portENTER_CRITICAL(&srvEvtMux_);
+        if (srvEvtCount_ > 0) {
+            out = srvEvtQ_[srvEvtHead_];
+            srvEvtHead_ = (uint8_t)((srvEvtHead_ + 1U) % CAM_SRV_EVT_CAP);
+            srvEvtCount_--;
+            ok = true;
+        }
+        portEXIT_CRITICAL(&srvEvtMux_);
+        return ok;
+    }
+
+    void drainSrvEvents() {
+        CamSrvEvt ev = {};
+        bool needAdvRefresh = false;
+        while (popSrvEvt(ev)) {
+            if (ev.kind == CAM_SRV_CONNECT) {
+                bool inAdv = false;
+                withPhoneCamDataLock([&]() { inAdv = (S.cam.state == CAM_ADV_INSTA); });
+                Serial.printf("[CAM_BLE] GAP Server connect handle=%u mac=%s (inAdv=%d)\n",
+                              (unsigned)ev.connHandle, ev.mac, inAdv ? 1 : 0);
+                if (inAdv) {
+                    char msg[48];
+                    snprintf(msg, sizeof(msg), "[SRV] Peer %.17s attached", ev.mac[0] ? ev.mac : "?");
+                    appendLogRing(S.cam.logLines, S.cam.logCount, msg);
+                }
+            } else if (ev.kind == CAM_SRV_SUBSCRIBE) {
+                Serial.printf("[CAM_BLE] Insta Server Sub uuid=0x%04X handle=%u mac=%s sub=%u\n",
+                              (unsigned)ev.uuid16, (unsigned)ev.connHandle, ev.mac, (unsigned)ev.subVal);
+                if (ev.subVal > 0) {
+                    bool alreadyLinkedThisHandle = false;
+                    char macSnap[20] = "", nameSnap[36] = "";
+                    uint8_t atSnap = 0;
+                    bool arSnap = true, hsSnap = true, gpSnap = true;
+                    withPhoneCamDataLock([&]() {
+                        alreadyLinkedThisHandle = (instaConnHandle_.load(std::memory_order_acquire) == ev.connHandle &&
+                                                   !instaClientMode_ && S.cam.state == CAM_LINKED);
+                        instaConnHandle_.store(ev.connHandle, std::memory_order_release);
+                        instaClientMode_ = false;
+                        bondedInstaClientMode_ = false;
+                        S.cam.bondedProto = CAM_INSTA360;
+                        if (ev.mac[0]) {
+                            strncpy(S.cam.bondedMac, ev.mac, sizeof(S.cam.bondedMac) - 1);
+                            S.cam.bondedMac[sizeof(S.cam.bondedMac) - 1] = '\0';
+                        }
+                        if (!S.cam.bondedName[0]) {
+                            strncpy(S.cam.bondedName, "Insta360 Camera", sizeof(S.cam.bondedName) - 1);
+                            S.cam.bondedName[sizeof(S.cam.bondedName) - 1] = '\0';
+                        }
+                        hasBonded_ = true;
+                        S.cam.state = CAM_LINKED;
+                        S.cam.failMsg[0] = '\0';
+                        strncpy(macSnap, S.cam.bondedMac, sizeof(macSnap) - 1);
+                        macSnap[sizeof(macSnap) - 1] = '\0';
+                        strncpy(nameSnap, S.cam.bondedName, sizeof(nameSnap) - 1);
+                        nameSnap[sizeof(nameSnap) - 1] = '\0';
+                        atSnap = S.cam.bondedAddrType;
+                        arSnap = S.cam.autoRecOnLaunch;
+                        hsSnap = S.cam.hilightOnSync;
+                        gpSnap = S.cam.gpsPushOn;
+                    });
+                    reconnectFails_ = 0;
+                    const bool needSave = macSnap[0] &&
+                                          (lastSavedInstaHandle_ != ev.connHandle || strcasecmp(lastSavedInstaMac_, macSnap) != 0);
+                    if (needSave) {
+                        savePrefsValues(CAM_INSTA360, macSnap, nameSnap, atSnap, arSnap, hsSnap, gpSnap, false);
+                        lastSavedInstaHandle_ = ev.connHandle;
+                        strncpy(lastSavedInstaMac_, macSnap, sizeof(lastSavedInstaMac_) - 1);
+                        lastSavedInstaMac_[sizeof(lastSavedInstaMac_) - 1] = '\0';
+                    }
+                    if (!alreadyLinkedThisHandle) {
+                        needAdvRefresh = true;
+                        appendLogRing(S.cam.logLines, S.cam.logCount, "[READY] Insta360 Subscribed 0xCE82");
+                        showHudToast("INSTA360 BLE LINKED!", COLOR_YELLOW, 1200);
+                    }
+                } else if (ev.connHandle == instaConnHandle_.load(std::memory_order_acquire) &&
+                           BleRadioCoordinator::instance().getInstaSubCount() == 0) {
+                    lastSavedInstaHandle_ = 0xFFFF;
+                    withPhoneCamDataLock([&]() {
+                        S.cam.recording = false;
+                        S.cam.state = (S.cam.bondedProto == CAM_INSTA360) ? CAM_ADV_INSTA : CAM_UNPAIRED;
+                    });
+                    needAdvRefresh = true;
+                    appendLogRing(S.cam.logLines, S.cam.logCount, "[GAP] Insta360 Unsubscribed");
+                }
+            } else if (ev.kind == CAM_SRV_WRITE) {
+                instaConnHandle_.store(ev.connHandle, std::memory_order_release);
+                Serial.printf("[CAM_BLE] CE81 RX (%uB): ", (unsigned)ev.dataLen);
+                for (size_t i = 0; i < (size_t)ev.dataLen; i++) Serial.printf("%02X ", (unsigned)ev.data[i]);
+                Serial.println();
+                char msg[48];
+                snprintf(msg, sizeof(msg), "[CE81] RX %uB from Insta360", (unsigned)ev.dataLen);
+                appendLogRing(S.cam.logLines, S.cam.logCount, msg);
+            } else if (ev.kind == CAM_SRV_DISCONNECT) {
+                uint16_t expectedIch = ev.connHandle;
+                if (instaConnHandle_.compare_exchange_strong(expectedIch, 0xFFFF, std::memory_order_acq_rel)) {
+                    lastSavedInstaHandle_ = 0xFFFF;
+                    bool lostAdv = false;
+                    withPhoneCamDataLock([&]() {
+                        S.cam.recording = false;
+                        if (S.cam.state == CAM_LINKED && S.cam.bondedProto == CAM_INSTA360) {
+                            S.cam.state = CAM_ADV_INSTA;
+                            lostAdv = true;
+                        }
+                    });
+                    if (lostAdv) {
+                        needAdvRefresh = true;
+                        appendLogRing(S.cam.logLines, S.cam.logCount, "[GAP] Insta360 Lost - Adv Re-armed");
+                    }
+                }
+            }
+        }
+        if (needAdvRefresh && S.powerPhase != PHASE_SLEEP) {
+            BleRadioCoordinator::instance().refreshAdvertising();
+        }
+    }
 
     class CamClientCb : public NimBLEClientCallbacks {
         void onConnect(NimBLEClient* /*c*/) override {}
@@ -1525,6 +2097,7 @@ private:
             xSemaphoreGive(charMutex_);
         }
         dropPending_ = true;
+        wakeTask();
     }
 
     void onCentralDisconnect() {
@@ -1536,16 +2109,18 @@ private:
             pWriteChar_ = nullptr;
             pNotifyChar_ = nullptr;
         }
+        stopAckPending_.store(false, std::memory_order_release);
         bool wasActive = false;
         withPhoneCamDataLock([&]() {
             S.cam.recording = false;
             if (S.cam.state == CAM_LINKED || S.cam.state == CAM_CONNECTING) {
                 S.cam.state = CAM_LOST;
-                nextReconnectMs_ = millis() + 4000;
                 wasActive = true;
             }
         });
         if (wasActive) {
+            reconnectFails_ = 1;
+            nextReconnectMs_ = millis() + BleRadioCoordinator::backoffMsForAttempt(1);
             appendLogRing(S.cam.logLines, S.cam.logCount, "[GAP] Camera Link Dropped");
         }
     }
@@ -1588,19 +2163,46 @@ private:
         return c;
     }
 
-    bool connectCentralCamera() {
-        if (!BleRadioCoordinator::instance().takeDialLock(7500)) {
-            withPhoneCamDataLock([&]() {
-                snprintf(S.cam.failMsg, sizeof(S.cam.failMsg), "BLE RADIO BUSY");
-            });
+    bool connectCentralCamera(bool isManual, bool& outRadioBusy) {
+        outRadioBusy = false;
+        auto& coord = BleRadioCoordinator::instance();
+        if (!isManual && (coord.isManualDialPending() || coord.isObdAutoDialPending())) {
+            outRadioBusy = true;
+            return false;
+        }
+        if (!coord.takeDialLock(isManual ? 8000 : 2500)) {
+            if (isManual) {
+                coord.setManualDialPending(DIAL_OWNER_CAM, false);
+                withPhoneCamDataLock([&]() {
+                    snprintf(S.cam.failMsg, sizeof(S.cam.failMsg), "BLE RADIO BUSY");
+                });
+            } else {
+                outRadioBusy = true;
+            }
             return false;
         }
         bool ok = connectCentralCameraLocked();
-        BleRadioCoordinator::instance().giveDialLock();
+        if (isManual) coord.setManualDialPending(DIAL_OWNER_CAM, false);
+        coord.giveDialLock();
         return ok;
     }
 
     bool connectCentralCameraLocked() {
+        CamProtoKind dialProto = CAM_NONE;
+        char dialMac[20] = "";
+        char dialName[36] = "Camera";
+        uint8_t dialAddrType = 0;
+        if (!cmdMutex_ || xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(30)) == pdTRUE) {
+            dialProto = targetProto_;
+            strncpy(dialMac, targetMac_, sizeof(dialMac) - 1);
+            dialMac[sizeof(dialMac) - 1] = '\0';
+            strncpy(dialName, targetName_, sizeof(dialName) - 1);
+            dialName[sizeof(dialName) - 1] = '\0';
+            dialAddrType = targetAddrType_;
+            if (cmdMutex_) xSemaphoreGive(cmdMutex_);
+        }
+        if (!dialMac[0] || dialProto == CAM_NONE || S.powerPhase == PHASE_SLEEP) return false;
+
         withPhoneCamDataLock([&]() { S.cam.state = CAM_CONNECTING; });
         if (!pCamClient_) {
             pCamClient_ = NimBLEDevice::createClient();
@@ -1629,8 +2231,8 @@ private:
         clearCharsLocked();
         if (pCamClient_->isConnected()) pCamClient_->disconnect();
 
-        NimBLEAddress addr(std::string(targetMac_), targetAddrType_);
-        Serial.printf("[CAM_BLE] Dialing %s (type=%u)...\n", targetMac_, (unsigned)targetAddrType_);
+        NimBLEAddress addr(std::string(dialMac), dialAddrType);
+        Serial.printf("[CAM_BLE] Dialing %s (type=%u)...\n", dialMac, (unsigned)dialAddrType);
         if (!pCamClient_->connect(addr, true)) {
             int err1 = pCamClient_->getLastError();
             Serial.printf("[CAM_BLE] Connect attempt 1 failed rc=%d, retrying...\n", err1);
@@ -1662,7 +2264,7 @@ private:
             return false;
         };
 
-        if (targetProto_ == CAM_INSTA360) {
+        if (dialProto == CAM_INSTA360) {
             std::vector<NimBLERemoteService*>* svcs = pCamClient_->getServices(true);
             NimBLERemoteService* beSvc = nullptr;
             NimBLERemoteService* ceSvc = nullptr;
@@ -1704,14 +2306,15 @@ private:
                 Serial.println("[CAM_BLE] No BE80/CE80 server chars -> fallback to 0xCE80 Peripheral Adv");
                 pCamClient_->disconnect();
                 withPhoneCamDataLock([&]() {
-                    strncpy(S.cam.bondedMac, targetMac_, sizeof(S.cam.bondedMac) - 1);
+                    strncpy(S.cam.bondedMac, dialMac, sizeof(S.cam.bondedMac) - 1);
                     S.cam.bondedMac[sizeof(S.cam.bondedMac) - 1] = '\0';
-                    strncpy(S.cam.bondedName, targetName_, sizeof(S.cam.bondedName) - 1);
+                    strncpy(S.cam.bondedName, dialName, sizeof(S.cam.bondedName) - 1);
                     S.cam.bondedName[sizeof(S.cam.bondedName) - 1] = '\0';
-                    S.cam.bondedAddrType = targetAddrType_;
+                    S.cam.bondedAddrType = dialAddrType;
                 });
                 appendLogRing(S.cam.logLines, S.cam.logCount, "[I360] No BE80 -> Using 0xCE80 Adv");
                 armInsta360RemoteAdv();
+                reconnectFails_ = 0;
                 return true;
             }
 
@@ -1742,7 +2345,7 @@ private:
             }
             appendLogRing(S.cam.logLines, S.cam.logCount,
                           instaUsingCe80_ ? "[I360] Linked 0xCE80 Client" : "[I360] Linked 0xBE80 + Sync OK");
-        } else if (targetProto_ == CAM_OPEN_GOPRO) {
+        } else if (dialProto == CAM_OPEN_GOPRO) {
             if (!pCamClient_->getConnInfo().isEncrypted()) {
                 pCamClient_->secureConnection();
             }
@@ -1774,7 +2377,7 @@ private:
             const uint8_t keepAlive[4] = { 0x03, 0x5B, 0x01, 0x42 };
             writeCamBytes(keepAlive, sizeof(keepAlive));
             appendLogRing(S.cam.logLines, S.cam.logCount, "[GOPRO] 0xFEA6 Command Ready");
-        } else if (targetProto_ == CAM_DJI_OSMO) {
+        } else if (dialProto == CAM_DJI_OSMO) {
             NimBLERemoteCharacteristic* wc = nullptr;
             NimBLERemoteCharacteristic* nc = nullptr;
             NimBLERemoteService* svc = pCamClient_->getService(NimBLEUUID((uint16_t)0xFFF0));
@@ -1815,13 +2418,13 @@ private:
 
         bool arSnap = true, hsSnap = true, gpSnap = true;
         withPhoneCamDataLock([&]() {
-            S.cam.bondedProto = targetProto_;
-            strncpy(S.cam.bondedMac, targetMac_, sizeof(S.cam.bondedMac) - 1);
+            S.cam.bondedProto = dialProto;
+            strncpy(S.cam.bondedMac, dialMac, sizeof(S.cam.bondedMac) - 1);
             S.cam.bondedMac[sizeof(S.cam.bondedMac) - 1] = '\0';
-            strncpy(S.cam.bondedName, targetName_, sizeof(S.cam.bondedName) - 1);
+            strncpy(S.cam.bondedName, dialName, sizeof(S.cam.bondedName) - 1);
             S.cam.bondedName[sizeof(S.cam.bondedName) - 1] = '\0';
-            S.cam.bondedAddrType = targetAddrType_;
-            bondedInstaClientMode_ = (targetProto_ == CAM_INSTA360) && instaClientMode_;
+            S.cam.bondedAddrType = dialAddrType;
+            bondedInstaClientMode_ = (dialProto == CAM_INSTA360) && instaClientMode_;
             hasBonded_ = true;
             S.cam.state = CAM_LINKED;
             S.cam.failMsg[0] = '\0';
@@ -1829,7 +2432,8 @@ private:
             hsSnap = S.cam.hilightOnSync;
             gpSnap = S.cam.gpsPushOn;
         });
-        savePrefsValues(targetProto_, targetMac_, targetName_, targetAddrType_, arSnap, hsSnap, gpSnap, instaClientMode_);
+        savePrefsValues(dialProto, dialMac, dialName, dialAddrType, arSnap, hsSnap, gpSnap, instaClientMode_);
+        reconnectFails_ = 0;
 
         lastKeepAliveMs_ = millis();
         lastGpsPushMs_ = millis();
@@ -1837,15 +2441,13 @@ private:
         return true;
     }
 
-    void execShutterCmd(bool start, const char* reason, bool allowDuringSleep = false, bool callerHoldsDataLock = false) {
+    void execShutterCmd(bool start, const char* reason, bool allowDuringSleep = false) {
         CamProtoKind proto = CAM_NONE;
         bool linked = false;
-        auto readLinked = [&]() {
+        withPhoneCamDataLock([&]() {
             linked = (S.cam.state == CAM_LINKED);
             proto = S.cam.bondedProto;
-        };
-        if (callerHoldsDataLock) readLinked();
-        else withPhoneCamDataLock(readLinked);
+        });
         if (!linked) return;
 
         bool ok = false;
@@ -1892,7 +2494,7 @@ private:
             char lblBuf[16];
             strncpy(lblBuf, reason ? reason : (start ? "START" : "STOP"), sizeof(lblBuf) - 1);
             lblBuf[sizeof(lblBuf) - 1] = '\0';
-            auto updateRecState = [&]() {
+            withPhoneCamDataLock([&]() {
                 if (cmdHex) {
                     strncpy(S.cam.lastCmdHex, cmdHex, sizeof(S.cam.lastCmdHex) - 1);
                     S.cam.lastCmdHex[sizeof(S.cam.lastCmdHex) - 1] = '\0';
@@ -1906,10 +2508,8 @@ private:
                 strncpy(S.cam.lastCmdLabel, lblBuf, sizeof(S.cam.lastCmdLabel) - 1);
                 S.cam.lastCmdLabel[sizeof(S.cam.lastCmdLabel) - 1] = '\0';
                 pPhase = S.powerPhase;
-            };
-            if (callerHoldsDataLock) updateRecState();
-            else withPhoneCamDataLock(updateRecState);
-            if (pPhase != PHASE_SLEEP) {
+            });
+            if (pPhase != PHASE_SLEEP && strcmp(lblBuf, "SLEEP") != 0) {
                 AudioEngine::instance().playCamShutterBeep(start);
                 showHudToast(start ? "● CAM REC START" : "■ CAM REC SAVED", start ? COLOR_RED : COLOR_EMERALD, 1100);
             }
@@ -2095,21 +2695,45 @@ private:
             });
 
             if (pPhase == PHASE_SLEEP) {
+                stopAckPending_.store(false, std::memory_order_release);
                 vTaskDelay(pdMS_TO_TICKS(100));
                 continue;
             }
+
+            drainSrvEvents();
 
             if (dropPending_) {
                 dropPending_ = false;
                 onCentralDisconnect();
             }
 
-            if (connectReq_ && !BleRadioCoordinator::instance().isScanning()) {
-                connectReq_ = false;
+            auto& coord = BleRadioCoordinator::instance();
+            bool startDial = false;
+            bool isManual = false;
+            if (!coord.isScanning() && (!cmdMutex_ || xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(15)) == pdTRUE)) {
+                if (connectReq_ && (manualDial_ || (!coord.isManualDialPending() && !coord.isObdAutoDialPending()))) {
+                    startDial = true;
+                    isManual = manualDial_;
+                    connectReq_ = false;
+                    manualDial_ = false;
+                }
+                if (cmdMutex_) xSemaphoreGive(cmdMutex_);
+            }
+            if (startDial) {
                 dropPending_ = false;
-                if (!connectCentralCamera()) {
-                    withPhoneCamDataLock([&]() { S.cam.state = hasBonded_ ? CAM_LOST : CAM_FAILED; });
-                    nextReconnectMs_ = millis() + 4500;
+                bool radioBusy = false;
+                bool ok = connectCentralCamera(isManual, radioBusy);
+                if (!ok) {
+                    if (radioBusy && !isManual) {
+                        if (hasBonded_) {
+                            withPhoneCamDataLock([&]() { S.cam.state = CAM_LOST; });
+                        }
+                        nextReconnectMs_ = millis() + 1000UL;
+                    } else {
+                        if (reconnectFails_ < 4U) reconnectFails_++;
+                        withPhoneCamDataLock([&]() { S.cam.state = hasBonded_ ? CAM_LOST : CAM_FAILED; });
+                        nextReconnectMs_ = millis() + BleRadioCoordinator::backoffMsForAttempt(reconnectFails_);
+                    }
                 }
             }
 
@@ -2119,9 +2743,10 @@ private:
             });
 
             if (cst == CAM_LOST && hasBonded_ && (proto != CAM_INSTA360 || bondedInstaClientMode_) &&
-                !BleRadioCoordinator::instance().isScanning() &&
-                !BleRadioCoordinator::instance().isManualDialPending() &&
-                millis() >= nextReconnectMs_) {
+                !coord.isScanning() &&
+                !coord.isManualDialPending() &&
+                !coord.isObdAutoDialPending() &&
+                (int32_t)(millis() - nextReconnectMs_) >= 0) {
                 dropPending_ = false;
                 CamProtoKind bProto = CAM_NONE;
                 char bMac[20] = "";
@@ -2151,15 +2776,22 @@ private:
                         if (cmdMutex_) xSemaphoreGive(cmdMutex_);
                     }
                     if (restored) {
-                        if (!connectCentralCamera()) {
+                        bool radioBusy = false;
+                        if (!connectCentralCamera(false, radioBusy)) {
                             withPhoneCamDataLock([&]() { S.cam.state = CAM_LOST; });
-                            nextReconnectMs_ = millis() + 8000;
+                            if (radioBusy) {
+                                nextReconnectMs_ = millis() + 1000UL;
+                            } else {
+                                if (reconnectFails_ < 4U) reconnectFails_++;
+                                nextReconnectMs_ = millis() + BleRadioCoordinator::backoffMsForAttempt(reconnectFails_);
+                            }
                         }
                     } else {
-                        nextReconnectMs_ = millis() + 500;
+                        nextReconnectMs_ = millis() + 500UL;
                     }
                 } else {
-                    nextReconnectMs_ = millis() + 8000;
+                    if (reconnectFails_ < 4U) reconnectFails_++;
+                    nextReconnectMs_ = millis() + BleRadioCoordinator::backoffMsForAttempt(reconnectFails_);
                 }
             }
 
@@ -2177,7 +2809,10 @@ private:
 
             if (act) {
                 if (act & ACT_START_REC) execShutterCmd(true, reasonBuf);
-                if (act & ACT_STOP_REC)  execShutterCmd(false, reasonBuf);
+                if (act & ACT_STOP_REC) {
+                    execShutterCmd(false, reasonBuf, true);
+                    stopAckPending_.store(false, std::memory_order_release);
+                }
                 if (act & ACT_HILIGHT)   execHiLightCmd(reasonBuf);
             }
 
@@ -2224,17 +2859,13 @@ private:
                     const uint8_t kaPkt[7] = { 0x07, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00 };
                     writeCamBytes(kaPkt, sizeof(kaPkt));
                 }
+            } else {
+                stopAckPending_.store(false, std::memory_order_release);
             }
 
-            if ((now - lastTelemPushMs_) >= 100) {
-                lastTelemPushMs_ = now;
-                PhoneBridgeEngine::instance().step10HzTelemetry();
-            }
-
-            vTaskDelay(pdMS_TO_TICKS(25));
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(25));
         }
     }
-    uint32_t lastTelemPushMs_ = 0;
 };
 
 // ============================================================================
@@ -2263,9 +2894,9 @@ inline void registerAllBleCallbacks() {
             PhoneBridgeEngine::instance().handleSubscribe(uuid16, connHandle, mac, subVal);
             CamBleEngine::instance().handleInstaSubscribe(uuid16, connHandle, mac, subVal);
         },
-        [](uint16_t uuid16, uint16_t connHandle, const uint8_t* data, size_t len) {
-            PhoneBridgeEngine::instance().handleRemoteWrite(uuid16, connHandle, data, len);
-            CamBleEngine::instance().handleInstaWrite(uuid16, connHandle, data, len);
+        [](uint16_t uuid16, uint16_t connHandle, const char* mac, const uint8_t* data, size_t len) {
+            PhoneBridgeEngine::instance().handleRemoteWrite(uuid16, connHandle, mac, data, len);
+            CamBleEngine::instance().handleInstaWrite(uuid16, connHandle, mac, data, len);
         }
     );
 }

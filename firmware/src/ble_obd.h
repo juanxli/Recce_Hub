@@ -74,40 +74,66 @@ public:
         disconnectClient();
         BleRadioCoordinator::instance().cancelScan();
         if (xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
-            S.bleCandidateCount = 0;
+            connectReq_ = false;
+            manualDial_ = false;
+            xSemaphoreGive(cmdMutex_);
+        }
+        portENTER_CRITICAL(&hudFastMux());
+        S.bleCandidateCount = 0;
+        portEXIT_CRITICAL(&hudFastMux());
+        withDataLock([&]() {
             S.bleFocusIdx = 0;
             S.bleFailMsg[0] = '\0';
             S.bleState = BLE_SCANNING;
-            connectReq_ = false;
-            xSemaphoreGive(cmdMutex_);
-        }
+        });
         BleRadioCoordinator::instance().requestScan(SCAN_OBD, durationSec);
         pushLog("[GAP] Scanning BLE 4.2/5.0 OBD adapters...");
     }
 
     void stopScan() {
         BleRadioCoordinator::instance().cancelScan();
+        portENTER_CRITICAL(&hudFastMux());
+        uint8_t candCount = S.bleCandidateCount;
+        portEXIT_CRITICAL(&hudFastMux());
         withDataLock([&]() {
             if (S.bleState == BLE_SCANNING) {
-                S.bleState = (S.bleCandidateCount > 0) ? BLE_LIST : BLE_UNPAIRED;
+                S.bleState = (candCount > 0) ? BLE_LIST : BLE_UNPAIRED;
             }
         });
     }
 
     void connectCandidate(int idx) {
-        if (!initialized_ || idx < 0 || idx >= S.bleCandidateCount) return;
+        if (!initialized_) return;
+        BleDeviceCandidate cand = {};
+        bool valid = false;
+        portENTER_CRITICAL(&hudFastMux());
+        if (idx >= 0 && idx < (int)S.bleCandidateCount) {
+            cand = S.bleCandidates[idx];
+            valid = true;
+        }
+        portEXIT_CRITICAL(&hudFastMux());
+        if (!valid) return;
+
+        BleRadioCoordinator::instance().cancelScan();
+        bool armed = false;
         if (xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
-            strncpy(targetMac_, S.bleCandidates[idx].mac, sizeof(targetMac_) - 1);
+            strncpy(targetMac_, cand.mac, sizeof(targetMac_) - 1);
             targetMac_[sizeof(targetMac_) - 1] = '\0';
-            strncpy(targetName_, S.bleCandidates[idx].name, sizeof(targetName_) - 1);
+            strncpy(targetName_, cand.name, sizeof(targetName_) - 1);
             targetName_[sizeof(targetName_) - 1] = '\0';
-            targetAddrType_ = S.bleCandidates[idx].addrType;
-            BleRadioCoordinator::instance().cancelScan();
+            targetAddrType_ = cand.addrType;
+            reconnectFails_ = 0;
+            manualDial_ = true;
             connectReq_ = true;
-            S.bleFailMsg[0] = '\0';
-            S.bleState = BLE_CONNECTING;
+            BleRadioCoordinator::instance().setManualDialPending(DIAL_OWNER_OBD, true);
+            armed = true;
             xSemaphoreGive(cmdMutex_);
         }
+        if (!armed) return;
+        withDataLock([&]() {
+            S.bleFailMsg[0] = '\0';
+            S.bleState = BLE_CONNECTING;
+        });
         pushLog("[GAP] Connecting target OBD...");
     }
 
@@ -116,17 +142,37 @@ public:
             startScan(4);
             return;
         }
+        char macBuf[20] = "";
+        char nameBuf[36] = "";
+        withDataLock([&]() {
+            strncpy(macBuf, S.bleBondedMac, sizeof(macBuf) - 1);
+            macBuf[sizeof(macBuf) - 1] = '\0';
+            strncpy(nameBuf, S.bleBondedName, sizeof(nameBuf) - 1);
+            nameBuf[sizeof(nameBuf) - 1] = '\0';
+        });
+        if (!macBuf[0]) {
+            startScan(4);
+            return;
+        }
+        bool armed = false;
         if (xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
-            strncpy(targetMac_, S.bleBondedMac, sizeof(targetMac_) - 1);
-            strncpy(targetName_, S.bleBondedName, sizeof(targetName_) - 1);
+            strncpy(targetMac_, macBuf, sizeof(targetMac_) - 1);
+            targetMac_[sizeof(targetMac_) - 1] = '\0';
+            strncpy(targetName_, nameBuf[0] ? nameBuf : macBuf, sizeof(targetName_) - 1);
+            targetName_[sizeof(targetName_) - 1] = '\0';
             targetAddrType_ = bondedAddrType_;
+            reconnectFails_ = 0;
+            manualDial_ = true;
             connectReq_ = true;
-            S.bleState = BLE_CONNECTING;
+            BleRadioCoordinator::instance().setManualDialPending(DIAL_OWNER_OBD, true);
+            armed = true;
             xSemaphoreGive(cmdMutex_);
         }
+        if (!armed) return;
+        withDataLock([&]() { S.bleState = BLE_CONNECTING; });
     }
 
-    void forgetBond(bool callerHoldsDataLock = false) {
+    void forgetBond() {
         char macBuf[20] = "";
         uint8_t aType = bondedAddrType_;
         bool hasPeerId = false;
@@ -136,13 +182,11 @@ public:
             peerIdAddr = ci.getIdAddress();
             hasPeerId = true;
         }
-        auto readBonded = [&]() {
+        withDataLock([&]() {
             strncpy(macBuf, S.bleBondedMac, sizeof(macBuf) - 1);
             macBuf[sizeof(macBuf) - 1] = '\0';
-        };
-        if (callerHoldsDataLock) readBonded();
-        else withDataLock(readBonded);
-        disconnectClient(callerHoldsDataLock);
+        });
+        disconnectClient();
         if (hasPeerId) NimBLEDevice::deleteBond(peerIdAddr);
         BleRadioCoordinator::deleteBondForMac(macBuf, aType);
         Preferences p;
@@ -152,20 +196,28 @@ public:
         }
         hasBonded_ = false;
         bondedAddrType_ = 0;
-        auto clearBonded = [&]() {
+        reconnectFails_ = 0;
+        withDataLock([&]() {
             S.bleBondedMac[0] = '\0';
             S.bleBondedName[0] = '\0';
             S.bleState = BLE_UNPAIRED;
             S.obdOk = false;
-        };
-        if (callerHoldsDataLock) clearBonded();
-        else withDataLock(clearBonded);
+        });
         pushLog("[NVS] Forgot bonded OBD adapter");
     }
 
-    void disconnectClient(bool callerHoldsDataLock = false) {
-        connectReq_ = false;
+    void disconnectClient() {
+        if (cmdMutex_ && xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
+            connectReq_ = false;
+            manualDial_ = false;
+            xSemaphoreGive(cmdMutex_);
+        } else {
+            connectReq_ = false;
+            manualDial_ = false;
+        }
         dropPending_ = false;
+        BleRadioCoordinator::instance().setManualDialPending(DIAL_OWNER_OBD, false);
+        BleRadioCoordinator::instance().setObdAutoDialPending(false);
         if (pClient_ && pClient_->isConnected()) {
             pClient_->disconnect();
         }
@@ -180,7 +232,7 @@ public:
         confirmedDtcCount_ = 0;
         pendingDtcCount_ = 0;
         udsMissCount_ = 0;
-        auto resetTelem = [&]() {
+        withDataLock([&]() {
             S.obdOk = false;
             S.rpm = 0;
             S.obdSpeedKph = 0.0f;
@@ -197,9 +249,7 @@ public:
             S.evPowerKw = 0.0f;
             S.evRegenKw = 0.0f;
             S.dtcCount = 0;
-        };
-        if (callerHoldsDataLock) resetTelem();
-        else withDataLock(resetTelem);
+        });
     }
 
     static bool isLikelyObdName(const char* name) {
@@ -227,6 +277,7 @@ private:
     NimBLERemoteCharacteristic* pNotifyChar_ = nullptr;
 
     volatile bool connectReq_ = false;
+    volatile bool manualDial_ = false;
     volatile bool promptReady_ = false;
     volatile bool dropPending_ = false;
 
@@ -240,6 +291,7 @@ private:
     size_t rxLen_ = 0;
     char lastLine_[512] = "";
     uint32_t nextReconnectMs_ = 0;
+    uint8_t reconnectFails_ = 0;
     uint8_t pidCycle_ = 0;
     uint8_t slowDivider_ = 0;
     uint32_t lastDtcPollMs_ = 0;
@@ -333,7 +385,8 @@ private:
             S.dtcCount = 0;
             if (S.bleState == BLE_LINKED || S.bleState == BLE_AT_INIT) {
                 S.bleState = BLE_LOST;
-                nextReconnectMs_ = millis() + 3500;
+                reconnectFails_ = 1;
+                nextReconnectMs_ = millis() + BleRadioCoordinator::backoffMsForAttempt(1);
             }
         });
         pushLog("[GAP] OBD Disconnected - Watchdog Armed");
@@ -924,7 +977,35 @@ private:
         return false;
     }
 
-    bool performConnectAndHandshake() {
+    bool performConnectAndHandshake(bool isManual, bool& outRadioBusy) {
+        outRadioBusy = false;
+        auto& coord = BleRadioCoordinator::instance();
+        if (!isManual && coord.isManualDialPending()) {
+            outRadioBusy = true;
+            return false;
+        }
+        if (!coord.takeDialLock(isManual ? 8000 : 2500)) {
+            if (isManual) {
+                coord.setManualDialPending(DIAL_OWNER_OBD, false);
+                withDataLock([&]() {
+                    strncpy(S.bleFailMsg, "BLE RADIO BUSY", sizeof(S.bleFailMsg) - 1);
+                    S.bleFailMsg[sizeof(S.bleFailMsg) - 1] = '\0';
+                });
+                pushLog("[ERR] OBD Dial Busy");
+            } else {
+                outRadioBusy = true;
+            }
+            return false;
+        }
+        bool dialHeld = true;
+        auto releaseDial = [&]() {
+            if (dialHeld) {
+                dialHeld = false;
+                if (isManual) coord.setManualDialPending(DIAL_OWNER_OBD, false);
+                coord.giveDialLock();
+            }
+        };
+
         auto clearChars = [&]() {
             if (charMutex_ && xSemaphoreTake(charMutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
                 pWriteChar_ = nullptr;
@@ -935,6 +1016,22 @@ private:
                 pNotifyChar_ = nullptr;
             }
         };
+
+        char dialMac[20] = "";
+        char dialName[36] = "ELM327 OBD";
+        uint8_t dialAddrType = 0;
+        if (!cmdMutex_ || xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(30)) == pdTRUE) {
+            strncpy(dialMac, targetMac_, sizeof(dialMac) - 1);
+            dialMac[sizeof(dialMac) - 1] = '\0';
+            strncpy(dialName, targetName_, sizeof(dialName) - 1);
+            dialName[sizeof(dialName) - 1] = '\0';
+            dialAddrType = targetAddrType_;
+            if (cmdMutex_) xSemaphoreGive(cmdMutex_);
+        }
+        if (!dialMac[0] || S.powerPhase == PHASE_SLEEP) {
+            releaseDial();
+            return false;
+        }
 
         clearChars();
         confirmedDtcCount_ = 0;
@@ -956,6 +1053,7 @@ private:
                     S.bleFailMsg[sizeof(S.bleFailMsg) - 1] = '\0';
                 });
                 pushLog("[ERR] NimBLE createClient() failed");
+                releaseDial();
                 return false;
             }
             pClient_->setClientCallbacks(&clientCb_, false);
@@ -964,13 +1062,14 @@ private:
         }
         if (pClient_->isConnected()) pClient_->disconnect();
 
-        NimBLEAddress addr(std::string(targetMac_), targetAddrType_);
+        NimBLEAddress addr(std::string(dialMac), dialAddrType);
         if (!pClient_->connect(addr, true)) {
             withDataLock([&]() {
                 strncpy(S.bleFailMsg, "GATT CONNECT TIMEOUT", sizeof(S.bleFailMsg) - 1);
                 S.bleFailMsg[sizeof(S.bleFailMsg) - 1] = '\0';
             });
             pushLog("[ERR] Connect failed / adapter busy");
+            releaseDial();
             return false;
         }
         pushLog("[GATT] Connected · Discovering 0xFFF0/0xFFE0");
@@ -998,6 +1097,7 @@ private:
             });
             pushLog("[ERR] Missing ELM327 GATT chars");
             pClient_->disconnect();
+            releaseDial();
             return false;
         }
 
@@ -1013,9 +1113,13 @@ private:
                 });
                 pushLog("[ERR] Subscribe CCCD failed");
                 pClient_->disconnect();
+                releaseDial();
                 return false;
             }
         }
+
+        // GAP connect + GATT discovery + CCCD subscribe complete: release shared dial lock before ELM327 AT init
+        releaseDial();
 
         if (charMutex_ && xSemaphoreTake(charMutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
             pNotifyChar_ = nc;
@@ -1098,17 +1202,17 @@ private:
         // Persist bonded adapter in NVS
         Preferences p;
         if (p.begin("ble_obd", false)) {
-            p.putString("mac", targetMac_);
-            p.putString("name", targetName_);
-            p.putUChar("atype", targetAddrType_);
+            p.putString("mac", dialMac);
+            p.putString("name", dialName);
+            p.putUChar("atype", dialAddrType);
             p.end();
         }
         withDataLock([&]() {
-            strncpy(S.bleBondedMac, targetMac_, sizeof(S.bleBondedMac) - 1);
+            strncpy(S.bleBondedMac, dialMac, sizeof(S.bleBondedMac) - 1);
             S.bleBondedMac[sizeof(S.bleBondedMac) - 1] = '\0';
-            strncpy(S.bleBondedName, targetName_, sizeof(S.bleBondedName) - 1);
+            strncpy(S.bleBondedName, dialName, sizeof(S.bleBondedName) - 1);
             S.bleBondedName[sizeof(S.bleBondedName) - 1] = '\0';
-            bondedAddrType_ = targetAddrType_;
+            bondedAddrType_ = dialAddrType;
             hasBonded_ = true;
 
             S.bleFailMsg[0] = '\0';
@@ -1116,6 +1220,7 @@ private:
             S.obdOk = true;
             S.obdLastRxMs = millis();
         });
+        reconnectFails_ = 0;
         pushLog("[NVS] OBD LINKED · FAST PID STREAM");
         showHudToast("BLE OBD-II LINKED", COLOR_EMERALD, 1400);
         return true;
@@ -1150,16 +1255,41 @@ private:
                 handleDisconnect();
             }
 
-            // 1. Handle explicit connect request or lost-connection watchdog (defer while scanning)
-            if (connectReq_ && !BleRadioCoordinator::instance().isScanning()) {
-                connectReq_ = false;
+            auto& coord = BleRadioCoordinator::instance();
+
+            // 1. Handle explicit connect request (manual dial has top priority; boot auto-connect defers to manual dial)
+            bool startDial = false;
+            bool isManual = false;
+            if (!coord.isScanning() && (!cmdMutex_ || xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(15)) == pdTRUE)) {
+                if (connectReq_ && (manualDial_ || !coord.isManualDialPending())) {
+                    startDial = true;
+                    isManual = manualDial_;
+                    connectReq_ = false;
+                    manualDial_ = false;
+                }
+                if (cmdMutex_) xSemaphoreGive(cmdMutex_);
+            }
+            if (startDial) {
                 dropPending_ = false;
-                if (!performConnectAndHandshake()) {
-                    withDataLock([&]() {
-                        S.obdOk = false;
-                        S.bleState = hasBonded_ ? BLE_LOST : BLE_FAILED;
-                    });
-                    nextReconnectMs_ = millis() + 4000;
+                if (!isManual) coord.setObdAutoDialPending(true);
+                bool radioBusy = false;
+                bool ok = performConnectAndHandshake(isManual, radioBusy);
+                if (!isManual) coord.setObdAutoDialPending(false);
+                if (!ok) {
+                    if (radioBusy && !isManual) {
+                        withDataLock([&]() {
+                            S.obdOk = false;
+                            if (hasBonded_) S.bleState = BLE_LOST;
+                        });
+                        nextReconnectMs_ = millis() + 1000UL;
+                    } else {
+                        if (reconnectFails_ < 4U) reconnectFails_++;
+                        withDataLock([&]() {
+                            S.obdOk = false;
+                            S.bleState = hasBonded_ ? BLE_LOST : BLE_FAILED;
+                        });
+                        nextReconnectMs_ = millis() + BleRadioCoordinator::backoffMsForAttempt(reconnectFails_);
+                    }
                 }
             }
 
@@ -1171,8 +1301,8 @@ private:
             });
 
             if ((bst == BLE_LOST) && hasBonded_ && dataSrc == SRC_OBD_GPS &&
-                !demoOn && !BleRadioCoordinator::instance().isScanning() &&
-                millis() >= nextReconnectMs_) {
+                !demoOn && !coord.isScanning() && !coord.isManualDialPending() &&
+                (int32_t)(millis() - nextReconnectMs_) >= 0) {
                 dropPending_ = false;
                 char bMac[20] = "";
                 char bName[36] = "";
@@ -1196,16 +1326,26 @@ private:
                         if (cmdMutex_) xSemaphoreGive(cmdMutex_);
                     }
                     if (restored) {
+                        coord.setObdAutoDialPending(true);
                         pushLog("[GAP] Auto-reconnect OBD watchdog...");
-                        if (!performConnectAndHandshake()) {
+                        bool radioBusy = false;
+                        bool ok = performConnectAndHandshake(false, radioBusy);
+                        coord.setObdAutoDialPending(false);
+                        if (!ok) {
                             withDataLock([&]() { S.bleState = BLE_LOST; });
-                            nextReconnectMs_ = millis() + 4500;
+                            if (radioBusy) {
+                                nextReconnectMs_ = millis() + 1000UL;
+                            } else {
+                                if (reconnectFails_ < 4U) reconnectFails_++;
+                                nextReconnectMs_ = millis() + BleRadioCoordinator::backoffMsForAttempt(reconnectFails_);
+                            }
                         }
                     } else {
-                        nextReconnectMs_ = millis() + 500;
+                        nextReconnectMs_ = millis() + 500UL;
                     }
                 } else {
-                    nextReconnectMs_ = millis() + 4500;
+                    if (reconnectFails_ < 4U) reconnectFails_++;
+                    nextReconnectMs_ = millis() + BleRadioCoordinator::backoffMsForAttempt(reconnectFails_);
                 }
             }
 

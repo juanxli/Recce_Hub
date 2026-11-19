@@ -4,8 +4,10 @@
 #include <FS.h>
 #include <LittleFS.h>
 #include <SD.h>
+#include <atomic>
 #include <driver/gpio.h>
 #include <driver/i2s.h>
+#include <esp_heap_caps.h>
 #include <math.h>
 #include "hud_types.h"
 #include "codriver_soundbank.h"
@@ -128,19 +130,15 @@ public:
             S.audioQueueDepth = 0;
             xSemaphoreGive(qMutex_);
         }
-        if (isPhoneBridgeRouted()) {
-            hudNotifyPhoneCue(3, CUE_COUNT, 0, 0); // Stop active speech on Pixel/Phone bridge
+        if (S.powerPhase != PHASE_SLEEP && isPhoneBridgeRouted()) {
+            phoneStopFlags_.store(0, std::memory_order_relaxed);
+            phoneStopPending_.store(true, std::memory_order_release);
         }
     }
 
     bool enqueueCue(RallyCueId cue, bool urgent = false) {
         if (!initialized_ || isMutedOrSleeping() || cue >= CUE_COUNT) return false;
         if (S.audioMode == AUDIO_BEEP_ONLY && !urgent) return false;
-
-        if (isPhoneBridgeRouted()) {
-            hudNotifyPhoneCue(1, (uint8_t)cue, buildBridgeFlags(urgent, false), 0);
-            return true;
-        }
 
         AudioQueueItem item = {};
         item.kind = AUDIO_ITEM_WAV;
@@ -292,12 +290,11 @@ public:
         }
         if (S.audioMode != AUDIO_BEEP_ONLY) {
             if (routed) {
-                hudNotifyPhoneCue(3, CUE_COUNT, 0x01, 0);
-                hudNotifyPhoneCue(1, CUE_DANGER, buildBridgeFlags(true, false), 0);
-            } else {
-                AudioQueueItem v = { AUDIO_ITEM_WAV, CUE_DANGER, 0, 0, 1, 0, 0.95f, true, false };
-                pushItem(v, !preemptedTone);
+                phoneStopFlags_.store(0x01, std::memory_order_relaxed);
+                phoneStopPending_.store(true, std::memory_order_release);
             }
+            AudioQueueItem v = { AUDIO_ITEM_WAV, CUE_DANGER, 0, 0, 1, 0, 0.95f, true, true };
+            pushItem(v, !preemptedTone);
         }
     }
 
@@ -317,16 +314,17 @@ public:
         }
         if (S.audioMode != AUDIO_BEEP_ONLY) {
             if (routed) {
-                hudNotifyPhoneCue(3, CUE_COUNT, 0x01, 0);
-                hudNotifyPhoneCue(1, CUE_DANGER, buildBridgeFlags(true, false), 0);
-            } else {
-                AudioQueueItem v = { AUDIO_ITEM_WAV, CUE_DANGER, 0, 0, 1, 0, 0.90f, true, false };
-                pushItem(v, !preemptedTone);
+                phoneStopFlags_.store(0x01, std::memory_order_relaxed);
+                phoneStopPending_.store(true, std::memory_order_release);
             }
+            AudioQueueItem v = { AUDIO_ITEM_WAV, CUE_DANGER, 0, 0, 1, 0, 0.90f, true, true };
+            pushItem(v, !preemptedTone);
         }
     }
 
     bool isPlaying() const { return activePlaying_; }
+    bool isInitialized() const { return initialized_; }
+    bool isSleepParked() const { return sleepParked_.load(std::memory_order_acquire); }
 
 private:
     struct WavHeaderInfo {
@@ -357,6 +355,9 @@ private:
     volatile bool preemptReq_ = false;
     volatile bool activePlaying_ = false;
     volatile bool currentUrgent_ = false;
+    std::atomic<bool> sleepParked_{false};
+    std::atomic<bool> phoneStopPending_{false};
+    std::atomic<uint8_t> phoneStopFlags_{0};
 
     uint8_t* fileBuf_ = nullptr;
     int16_t* rxBuf_ = nullptr;
@@ -523,12 +524,13 @@ private:
 
     void closeCueFile(File& f, bool fromSd) {
         if (!f) return;
-        if (fromSd) {
-            if (takeSdLockRetry()) {
-                f.close();
-                xSemaphoreGive(xSdMutex);
+        if (fromSd && xSdMutex) {
+            while (xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+                vTaskDelay(1);
             }
-            return; // Never touch SD SPI bus without xSdMutex
+            f.close();
+            xSemaphoreGive(xSdMutex);
+            return;
         }
         f.close();
     }
@@ -639,35 +641,20 @@ private:
     }
 
     void preloadSoundbankToPsram() {
-        if (psramAttempted_) return;
+        if (psramAttempted_ || S.powerPhase == PHASE_SLEEP) return;
         psramAttempted_ = true;
         if (!psramFound()) return;
 
-        uint32_t cueBytes[CUE_COUNT] = {};
-        uint64_t totalBytes = 0;
-        for (size_t i = 0; i < CUE_COUNT; i++) {
-            vTaskDelay(pdMS_TO_TICKS(8));
-            File f;
-            bool fromSd = false;
-            if (!openCueFile((RallyCueId)i, f, fromSd)) continue;
-            WavHeaderInfo hdr;
-            if (parseWavHeader(f, fromSd, hdr) &&
-                hdr.numChannels == 1 && hdr.sampleRate == I2S_SHARED_SAMPLE_RATE && hdr.bitsPerSample == 16) {
-                cueBytes[i] = hdr.dataSize & ~1U;
-                totalBytes += cueBytes[i];
-            }
-            closeCueFile(f, fromSd);
-        }
-
         const size_t reservePsram = 512 * 1024;
-        size_t freePs = ESP.getFreePsram();
-        if (totalBytes == 0 || totalBytes + reservePsram > freePs) {
-            Serial.printf("[AudioEngine] PSRAM bank skipped (need %lu B, free %lu B)\n",
-                          (unsigned long)totalBytes, (unsigned long)freePs);
+        const size_t freePs = ESP.getFreePsram();
+        if (freePs <= reservePsram + (64 * 1024)) {
+            Serial.printf("[AudioEngine] PSRAM bank skipped (free %lu B)\n",
+                          (unsigned long)freePs);
             return;
         }
+        const size_t maxSlabBytes = min((size_t)(2 * 1024 * 1024), freePs - reservePsram);
 
-        psramSlab_ = (int16_t*)ps_malloc((size_t)totalBytes);
+        psramSlab_ = (int16_t*)ps_malloc(maxSlabBytes);
         if (!psramSlab_) return;
 
         uint32_t sampleCursor = 0;
@@ -675,30 +662,55 @@ private:
         size_t cachedCues = 0;
 
         for (size_t i = 0; i < CUE_COUNT; i++) {
-            if (cueBytes[i] == 0) continue;
-            vTaskDelay(pdMS_TO_TICKS(8));
+            if (S.powerPhase == PHASE_SLEEP) {
+                if (cachedCues == 0) {
+                    free(psramSlab_);
+                    psramSlab_ = nullptr;
+                }
+                return;
+            }
+            if ((i & 7U) == 7U) {
+                vTaskDelay(1);
+            }
             File f;
             bool fromSd = false;
             if (!openCueFile((RallyCueId)i, f, fromSd)) continue;
             WavHeaderInfo hdr;
             if (parseWavHeader(f, fromSd, hdr) &&
                 hdr.numChannels == 1 && hdr.sampleRate == I2S_SHARED_SAMPLE_RATE && hdr.bitsPerSample == 16) {
-                uint32_t bytesToRead = min(cueBytes[i], hdr.dataSize & ~1U);
-                int gotSigned = readCueFileExact(f, fromSd, slabBytes + ((size_t)sampleCursor * sizeof(int16_t)), bytesToRead);
-                uint32_t got = (gotSigned > 0) ? ((uint32_t)gotSigned & ~1U) : 0;
-                if (got >= 2) {
-                    psramOffSamples_[i] = sampleCursor;
-                    psramSampleCount_[i] = got / sizeof(int16_t);
-                    sampleCursor += psramSampleCount_[i];
-                    cachedCues++;
+                uint32_t bytesWant = hdr.dataSize & ~1U;
+                size_t usedBytes = (size_t)sampleCursor * sizeof(int16_t);
+                if (bytesWant >= 2 && usedBytes <= maxSlabBytes && bytesWant <= (maxSlabBytes - usedBytes)) {
+                    int gotSigned = readCueFileExact(f, fromSd, slabBytes + usedBytes, bytesWant);
+                    uint32_t got = (gotSigned > 0) ? ((uint32_t)gotSigned & ~1U) : 0;
+                    if (got >= 2) {
+                        psramOffSamples_[i] = sampleCursor;
+                        psramSampleCount_[i] = got / sizeof(int16_t);
+                        sampleCursor += psramSampleCount_[i];
+                        cachedCues++;
+                    }
                 }
             }
             closeCueFile(f, fromSd);
         }
 
+        if (cachedCues == 0 || sampleCursor == 0) {
+            free(psramSlab_);
+            psramSlab_ = nullptr;
+            return;
+        }
+
+        size_t finalBytes = (size_t)sampleCursor * sizeof(int16_t);
+        if (finalBytes < maxSlabBytes) {
+            int16_t* shrunk = (int16_t*)heap_caps_realloc(psramSlab_, finalBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (shrunk) {
+                psramSlab_ = shrunk;
+            }
+        }
+
         Serial.printf("[AudioEngine] PSRAM WAV bank cached %u/%u clips (%lu KB, free PSRAM %lu KB)\n",
                       (unsigned)cachedCues, (unsigned)CUE_COUNT,
-                      (unsigned long)((sampleCursor * sizeof(int16_t)) / 1024),
+                      (unsigned long)(finalBytes / 1024),
                       (unsigned long)(ESP.getFreePsram() / 1024));
     }
 
@@ -727,7 +739,7 @@ private:
                 }
             }
             size_t written = 0;
-            i2s_write(I2S_NUM_0, txChunk_, n * 2 * sizeof(int16_t), &written, portMAX_DELAY);
+            i2s_write(I2S_NUM_0, txChunk_, n * 2 * sizeof(int16_t), &written, pdMS_TO_TICKS(60));
             idx += n;
             pollMicRx();
         }
@@ -759,10 +771,10 @@ private:
                 writeStereoBlockQ15(monoChunk, n, 32768);
                 done += n;
             }
-            if (rep + 1 < item.repeats && gapSamples > 0 && !stopReq_ && !(preemptReq_ && !currentUrgent_)) {
+            if (rep + 1 < item.repeats && gapSamples > 0 && !stopReq_ && !isMutedOrSleeping() && !(preemptReq_ && !currentUrgent_)) {
                 int16_t silence[TX_CHUNK_SAMPLES] = {0};
                 size_t rem = gapSamples;
-                while (rem > 0) {
+                while (rem > 0 && !stopReq_ && !isMutedOrSleeping() && !(preemptReq_ && !currentUrgent_)) {
                     size_t n = min((size_t)TX_CHUNK_SAMPLES, rem);
                     writeStereoBlockQ15(silence, n, 32768);
                     rem -= n;
@@ -952,22 +964,37 @@ private:
         static_cast<AudioEngine*>(arg)->taskLoop();
     }
 
+    void flushPendingPhoneStop() {
+        if (phoneStopPending_.exchange(false, std::memory_order_acq_rel)) {
+            uint8_t fl = phoneStopFlags_.load(std::memory_order_relaxed);
+            if (S.powerPhase != PHASE_SLEEP) {
+                hudNotifyPhoneCue(3, CUE_COUNT, fl, 0);
+            }
+        }
+    }
+
     void taskLoop() {
         // Yield briefly on boot before preloading LittleFS/SD audio so display init and Core 0 IDLE settle cleanly.
-        vTaskDelay(pdMS_TO_TICKS(200));
+        for (int i = 0; i < 10 && S.powerPhase != PHASE_SLEEP; i++) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
         preloadSoundbankToPsram();
         for (;;) {
             if (S.powerPhase == PHASE_SLEEP) {
                 if (activePlaying_ || getQueueDepthLocked() > 0) {
                     stopAll();
-                    i2s_zero_dma_buffer(I2S_NUM_0);
                     activePlaying_ = false;
                     currentUrgent_ = false;
                 }
-                vTaskDelay(pdMS_TO_TICKS(25));
-                continue;
+                i2s_zero_dma_buffer(I2S_NUM_0);
+                phoneStopPending_.store(false, std::memory_order_relaxed);
+                sleepParked_.store(true, std::memory_order_release);
+                for (;;) {
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                }
             }
             pollMicRx();
+            flushPendingPhoneStop();
 
             if (S.audioMode == AUDIO_MUTED || S.audioVolumePct == 0) {
                 if (activePlaying_ || getQueueDepthLocked() > 0) {
@@ -976,6 +1003,7 @@ private:
                     activePlaying_ = false;
                     currentUrgent_ = false;
                 }
+                flushPendingPhoneStop();
                 vTaskDelay(pdMS_TO_TICKS(25));
                 continue;
             }
