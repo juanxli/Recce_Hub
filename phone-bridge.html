@@ -1,0 +1,602 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark light" />
+  <title>RECCE HUD · Phone Bridge Companion (0xFF10)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070a0f;
+      --panel: #101622;
+      --panel-2: #172031;
+      --border: #28354d;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --cyan: #22d3ee;
+      --emerald: #34d399;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+      --purple: #c084fc;
+      --focus: #22d3ee;
+      --radius: 12px;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.4;
+      min-block-size: 100dvh;
+    }
+
+    header, main {
+      max-inline-size: 820px;
+      margin-inline: auto;
+      padding-inline: 14px;
+    }
+
+    header {
+      padding-block: 14px 10px;
+      border-block-end: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    h2 {
+      margin: 0 0 10px 0;
+      font-size: 0.85rem;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    main {
+      padding-block: 12px 28px;
+      display: grid;
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+    }
+
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    @media (min-width: 600px) {
+      .grid-4 {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
+    }
+
+    button {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      font: inherit;
+      font-weight: 700;
+      font-size: 0.88rem;
+      border-radius: 10px;
+      min-block-size: 46px;
+      padding: 8px 12px;
+      cursor: pointer;
+      transition: transform 0.06s ease, filter 0.12s ease;
+      text-align: center;
+    }
+
+    button:active:not(:disabled) {
+      transform: scale(0.98);
+    }
+
+    button:hover:not(:disabled) {
+      filter: brightness(1.12);
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    :where(button, input, a):focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    .btn-primary {
+      background: var(--purple);
+      color: #090d16;
+      border-color: #e9d5ff;
+    }
+
+    .btn-cyan {
+      background: #083344;
+      color: var(--cyan);
+      border-color: var(--cyan);
+    }
+
+    .btn-emerald {
+      background: #052e23;
+      color: var(--emerald);
+      border-color: var(--emerald);
+    }
+
+    .btn-amber {
+      background: #3b2604;
+      color: var(--amber);
+      border-color: var(--amber);
+    }
+
+    .btn-rose {
+      background: #3f0d1c;
+      color: var(--rose);
+      border-color: var(--rose);
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 800;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+    }
+
+    .stat-box {
+      background: #0b1019;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+    }
+
+    .stat-lbl {
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--muted);
+      letter-spacing: 0.06em;
+    }
+
+    .stat-val {
+      font-size: 1.55rem;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      margin-block-start: 2px;
+    }
+
+    .banner {
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--amber);
+      background: #271b05;
+      color: #fde68a;
+      font-size: 0.85rem;
+    }
+
+    .log-box {
+      background: #06090e;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.76rem;
+      max-block-size: 165px;
+      overflow-y: auto;
+      color: #a7f3d0;
+      white-space: pre-wrap;
+    }
+
+    .toggle-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+
+    .toggle-wrap input {
+      inline-size: 18px;
+      block-size: 18px;
+      accent-color: var(--purple);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>RECCE HUD · PHONE BRIDGE (0xFF10)</h1>
+      <div id="subInfo" style="font-size:0.8rem;color:var(--muted)">Web Bluetooth Co-Driver Audio + Remote HUD Control</div>
+    </div>
+    <div id="connPill" class="pill" aria-live="polite">DISCONNECTED</div>
+  </header>
+
+  <main>
+    <div id="btWarn" class="banner" hidden></div>
+
+    <section class="card">
+      <h2>1. Bluetooth Link &amp; Co-Driver Soundbank</h2>
+      <div class="row">
+        <button id="btnConnect" type="button" class="btn-primary" style="flex:1 1 200px">CONNECT T4S3_HUD (0xFF10)</button>
+        <button id="btnDisconnect" type="button" class="btn-rose" disabled>DISCONNECT</button>
+        <button id="btnTestAudio" type="button" class="btn-cyan">TEST VOICE CUE</button>
+      </div>
+      <div class="row" style="margin-block-start:10px;justify-content:space-between">
+        <label class="toggle-wrap" for="chkAllBle">
+          <input id="chkAllBle" type="checkbox" />
+          Show all nearby BLE devices (fallback)
+        </label>
+        <label class="toggle-wrap" for="chkPhoneOut">
+          <input id="chkPhoneOut" type="checkbox" checked />
+          Route HUD Co-Pilot audio to Phone
+        </label>
+        <span id="bankBadge" class="pill">WAV BANK: CHECKING...</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Live 10Hz Telemetry (0xFF12)</h2>
+      <div class="grid-4">
+        <div class="stat-box">
+          <div class="stat-lbl">SPEED</div>
+          <div id="tSpeed" class="stat-val">-- <span style="font-size:0.8rem;color:var(--muted)">KM/H</span></div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-lbl">RPM · GEAR</div>
+          <div id="tRpmGear" class="stat-val">-- · N</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-lbl">DELTA</div>
+          <div id="tDelta" class="stat-val">0.00s</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-lbl">STAGE · DIST</div>
+          <div id="tStageDist" class="stat-val" style="font-size:1.1rem">--</div>
+        </div>
+      </div>
+      <div class="row" style="margin-block-start:8px">
+        <span id="pRun" class="pill">STATE: --</span>
+        <span id="pGps" class="pill">GPS: --</span>
+        <span id="pObd" class="pill">OBD: --</span>
+        <span id="pCam" class="pill">CAM: --</span>
+        <span id="pEct" class="pill">ECT: --</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Start Procedures &amp; GPS Start / Finish Flags (0xFF13)</h2>
+      <div class="grid-2">
+        <button type="button" class="btn-emerald" data-cmd="2" data-arg="0">▶ START / COUNTDOWN</button>
+        <button type="button" class="btn-rose" data-cmd="12" data-arg="0">■ STOP / ABORT</button>
+        <button type="button" class="btn-amber" id="btnLockStart" data-cmd="9" data-arg="0">⚑ SET / CLR START (S/F)</button>
+        <button type="button" class="btn-cyan" data-cmd="10" data-arg="0">🏁 SET / CLR FINISH FLAG</button>
+      </div>
+      <div class="grid-2" id="freeCtrlRow" style="margin-block-start:8px">
+        <button type="button" class="btn-cyan" id="btnFreeType" data-cmd="13" data-arg="0">FREE MODE: RALLY</button>
+        <button type="button" class="btn-amber" id="btnFreeGate" data-cmd="14" data-arg="0">GATES: SEP ST+FIN</button>
+      </div>
+      <div class="grid-3" style="margin-block-start:8px">
+        <button type="button" data-cmd="11" data-arg="0">NEXT STAGE</button>
+        <button type="button" data-cmd="1" data-arg="0">CYCLE VIEW</button>
+        <button type="button" data-cmd="3" data-arg="0">MENU / EXIT</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. Audio Routing &amp; Action Camera Control</h2>
+      <div class="grid-2">
+        <button type="button" data-cmd="5" data-arg="0">ROUTE: NAV DUCK</button>
+        <button type="button" data-cmd="5" data-arg="1">ROUTE: HFP CALL</button>
+        <button type="button" class="btn-amber" data-cmd="6" data-arg="0">● CAM REC TOGGLE</button>
+        <button type="button" class="btn-cyan" data-cmd="7" data-arg="0">★ CAM HILIGHT TAG</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>5. Co-Driver Cue &amp; BLE Log (0xFF11)</h2>
+      <div id="logBox" class="log-box" aria-live="off"></div>
+    </section>
+  </main>
+
+  <script src="./codriver_soundbank_69.js"></script>
+  <script>
+    (() => {
+      const UUID_SVC = 0xFF10;
+      const UUID_CUE = 0xFF11;
+      const UUID_TEL = 0xFF12;
+      const UUID_CMD = 0xFF13;
+
+      const CUE_NAMES = [
+        'R1','R2','R3','R4','R5','R6','L1','L2','L3','L4','L5','L6',
+        'HP_R','HP_L','SQR_R','SQR_L','CHICANE','FLAT','INTO','AND',
+        'IMMEDIATE','IMMEDIATELY','THEN','ONTO','KEEP_IN','KEEP_OUT',
+        'KEEP_L','KEEP_R','STAY_L','STAY_R','TIGHTENS','OPENS',
+        'LONG','HALF_LONG','NARROWS','OVER_CREST','OVER_JUMP','CREST',
+        'JUMP','BUMP','DIP','CAUTION','DANGER','DONT_CUT','CUT',
+        'BAD_CAMB','GOOD_CAMB','SLIPPERY','WATER','SURF_CHG',
+        'D_30','D_40','D_50','D_60','D_70','D_80','D_90','D_100',
+        'D_120','D_150','D_200','C_5','C_4','C_3','C_2','C_1',
+        'GO','FLYING_FINISH','FINISH'
+      ];
+
+      const STAGES = ['FREE STAGE','1/4 DRAG','1/2 DRAG'];
+      const STAGE_TYPES = ['RALLY','TRACK','DRAG'];
+      const RUN_STATES = ['IDLE','COUNTDOWN','RUNNING','FINISHED'];
+
+      let bleDev = null, chCue = null, chTel = null, chCmd = null;
+      let audioCtx = null, audioCache = new Map();
+      let cueQueue = [], isPlayingCue = false, activeSrc = null, wakeLock = null;
+
+      const $ = (id) => document.getElementById(id);
+
+      function log(msg) {
+        const box = $('logBox');
+        const ts = new Date().toLocaleTimeString();
+        box.textContent = `[${ts}] ${msg}\n` + box.textContent.slice(0, 6000);
+      }
+
+      function setConnectedUi(ok, name = '') {
+        $('connPill').textContent = ok ? `LINKED · ${name || 'T4S3_HUD'}` : 'DISCONNECTED';
+        $('connPill').style.borderColor = ok ? 'var(--emerald)' : 'var(--border)';
+        $('connPill').style.color = ok ? 'var(--emerald)' : 'var(--muted)';
+        $('btnConnect').disabled = ok;
+        $('btnDisconnect').disabled = !ok;
+        document.querySelectorAll('[data-cmd]').forEach((b) => { b.disabled = !ok; });
+      }
+
+      function checkSupport() {
+        const hasBank = Boolean(window.CODRIVER_69_WAV_B64);
+        $('bankBadge').textContent = hasBank ? 'WAV BANK: 69 CLIPS READY' : 'WAV BANK: TTS FALLBACK';
+        $('bankBadge').style.color = hasBank ? 'var(--emerald)' : 'var(--amber)';
+        if (!navigator.bluetooth) {
+          const warn = $('btWarn');
+          warn.hidden = false;
+          warn.textContent = 'Web Bluetooth requires HTTPS or http://localhost on Chrome (Android/Desktop). Serve this folder over HTTPS or use "adb reverse tcp:8080 tcp:8080" and open http://localhost:8080/phone-bridge.html.';
+          $('btnConnect').disabled = true;
+        }
+      }
+
+      async function ensureAudio() {
+        if (!audioCtx) {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (Ctx) audioCtx = new Ctx();
+        }
+        if (audioCtx && audioCtx.state === 'suspended') {
+          await audioCtx.resume();
+        }
+      }
+
+      async function getCueBuffer(key) {
+        if (audioCache.has(key)) return audioCache.get(key);
+        const bank = window.CODRIVER_69_WAV_B64;
+        if (!bank || !bank[key] || !audioCtx) return null;
+        const bin = atob(bank[key]);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const decoded = await audioCtx.decodeAudioData(bytes.buffer.slice(0));
+        audioCache.set(key, decoded);
+        return decoded;
+      }
+
+      function stopAllAudio() {
+        cueQueue = [];
+        if (activeSrc) {
+          try { activeSrc.stop(); } catch (_) {}
+          activeSrc = null;
+        }
+        isPlayingCue = false;
+        if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+      }
+
+      function playNextInQueue() {
+        if (isPlayingCue || cueQueue.length === 0) return;
+        const item = cueQueue.shift();
+        const key = CUE_NAMES[item.cueId];
+        if (!key) { playNextInQueue(); return; }
+        isPlayingCue = true;
+        getCueBuffer(key).then((buf) => {
+          if (buf && audioCtx) {
+            const src = audioCtx.createBufferSource();
+            src.buffer = buf;
+            src.connect(audioCtx.destination);
+            activeSrc = src;
+            src.onended = () => {
+              activeSrc = null;
+              isPlayingCue = false;
+              const gap = (item.flags & 0x04) ? 20 : 85;
+              setTimeout(playNextInQueue, gap);
+            };
+            src.start();
+          } else if ('speechSynthesis' in window) {
+            const u = new SpeechSynthesisUtterance(key.replace(/_/g, ' '));
+            u.rate = 1.15;
+            u.onend = () => { isPlayingCue = false; setTimeout(playNextInQueue, 60); };
+            window.speechSynthesis.speak(u);
+          } else {
+            isPlayingCue = false;
+            playNextInQueue();
+          }
+        }).catch(() => {
+          isPlayingCue = false;
+          playNextInQueue();
+        });
+      }
+
+      function handleCuePacket(ev) {
+        const dv = ev.target.value;
+        if (!dv || dv.byteLength < 4) return;
+        const cmdType = dv.getUint8(0);
+        const cueId = dv.getUint8(1);
+        const flags = dv.getUint8(2);
+        if (cmdType === 3) {
+          stopAllAudio();
+          log('RX 0xFF11 STOP/PREEMPT');
+          return;
+        }
+        if (cmdType === 1) {
+          if (flags & 0x01) stopAllAudio();
+          cueQueue.push({ cueId, flags });
+          log(`RX CUE #${cueId} (${CUE_NAMES[cueId] || '?'}) flags=0x${flags.toString(16)}`);
+          playNextInQueue();
+        }
+      }
+
+      function handleTelemPacket(ev) {
+        const dv = ev.target.value;
+        if (!dv || dv.byteLength < 20) return;
+        if (dv.getUint8(0) !== 0x54 || dv.getUint8(1) !== 0x34) return;
+        const speedKph = dv.getUint16(2, true) / 10;
+        const rpm = dv.getUint16(4, true);
+        const gear = dv.getUint8(6);
+        const stByte = dv.getUint8(7);
+        const stIdx = stByte & 0x0F;
+        const runSt = (stByte >> 4) & 0x03;
+        const gpsOk = (stByte & 0x40) !== 0;
+        const obdOk = (stByte & 0x80) !== 0;
+        const deltaSec = dv.getInt16(8, true) / 100;
+        const ectC = dv.getInt8(15);
+        const distM = dv.getUint16(16, true) / 10;
+        const camByte = dv.getUint8(18);
+        const camLink = (camByte & 0x01) !== 0;
+        const camRec = (camByte & 0x02) !== 0;
+        const freeType = STAGE_TYPES[(camByte >> 5) & 0x03] || 'RALLY';
+        const freeSep = (camByte & 0x80) !== 0;
+
+        $('tSpeed').innerHTML = `${speedKph.toFixed(0)} <span style="font-size:0.8rem;color:var(--muted)">KM/H</span>`;
+        $('tRpmGear').textContent = `${rpm} · ${gear === 0 ? 'N' : 'G' + gear}`;
+        $('tDelta').textContent = `${deltaSec > 0 ? '+' : ''}${deltaSec.toFixed(2)}s`;
+        $('tDelta').style.color = deltaSec <= 0 ? 'var(--emerald)' : 'var(--rose)';
+        const stLbl = stIdx === 0 ? `FREE (${freeType})` : (STAGES[stIdx] || 'ST');
+        $('tStageDist').textContent = `${stLbl} · ${distM.toFixed(0)}m`;
+        $('freeCtrlRow').style.display = stIdx === 0 ? '' : 'none';
+        $('btnFreeType').textContent = `FREE MODE: ${freeType}`;
+        $('btnFreeGate').textContent = freeSep ? 'GATES: SEP ST+FIN' : 'GATES: S/F LOOP';
+        const unifiedSf = stIdx === 0 ? !freeSep : false;
+        $('btnLockStart').textContent = unifiedSf ? '⚑ SET / CLR S/F GATE' : '⚑ SET / CLR START FLAG';
+        $('pRun').textContent = `STATE: ${RUN_STATES[runSt] || runSt}`;
+        $('pGps').textContent = `GPS: ${gpsOk ? '3D LOCK' : 'WAIT'}`;
+        $('pObd').textContent = `OBD: ${obdOk ? 'LINKED' : 'OFF'}`;
+        $('pCam').textContent = `CAM: ${camRec ? '● REC' : (camLink ? 'LINKED' : 'OFF')}`;
+        $('pEct').textContent = `ECT: ${ectC}°C`;
+      }
+
+      async function sendCmd(opcode, arg = 0) {
+        if (!chCmd) return;
+        const pkt = new Uint8Array([opcode & 0xFF, arg & 0xFF]);
+        try {
+          if (chCmd.properties.writeWithoutResponse && chCmd.writeValueWithoutResponse) {
+            await chCmd.writeValueWithoutResponse(pkt);
+          } else {
+            await chCmd.writeValue(pkt);
+          }
+          log(`TX 0xFF13 OP=${opcode} ARG=${arg}`);
+        } catch (err) {
+          log(`ERR Write 0xFF13: ${err.message || err}`);
+        }
+      }
+
+      async function connectHud() {
+        await ensureAudio();
+        const showAll = $('chkAllBle').checked;
+        const opts = showAll
+          ? { acceptAllDevices: true, optionalServices: [UUID_SVC] }
+          : { filters: [{ services: [UUID_SVC] }, { namePrefix: 'T4S3' }], optionalServices: [UUID_SVC] };
+        try {
+          log('Requesting T4S3_HUD BLE device...');
+          bleDev = await navigator.bluetooth.requestDevice(opts);
+          bleDev.addEventListener('gattserverdisconnected', () => {
+            log('BLE disconnected');
+            chCue = chTel = chCmd = null;
+            setConnectedUi(false);
+          });
+          const srv = await bleDev.gatt.connect();
+          const svc = await srv.getPrimaryService(UUID_SVC);
+          chCue = await svc.getCharacteristic(UUID_CUE);
+          chTel = await svc.getCharacteristic(UUID_TEL);
+          chCmd = await svc.getCharacteristic(UUID_CMD);
+          await chCue.startNotifications();
+          chCue.addEventListener('characteristicvaluechanged', handleCuePacket);
+          await chTel.startNotifications();
+          chTel.addEventListener('characteristicvaluechanged', handleTelemPacket);
+          setConnectedUi(true, bleDev.name || 'T4S3_HUD');
+          log(`Subscribed to 0xFF11 + 0xFF12 on ${bleDev.name || bleDev.id}`);
+          if ($('chkPhoneOut').checked) await sendCmd(8, 1);
+          if ('wakeLock' in navigator) {
+            try { wakeLock = await navigator.wakeLock.request('screen'); } catch (_) {}
+          }
+        } catch (err) {
+          log(`ERR Connect: ${err.message || err}`);
+        }
+      }
+
+      function disconnectHud() {
+        stopAllAudio();
+        if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
+        if (bleDev && bleDev.gatt && bleDev.gatt.connected) {
+          bleDev.gatt.disconnect();
+        }
+        setConnectedUi(false);
+      }
+
+      $('btnConnect').addEventListener('click', connectHud);
+      $('btnDisconnect').addEventListener('click', disconnectHud);
+      $('btnTestAudio').addEventListener('click', async () => {
+        await ensureAudio();
+        cueQueue.push({ cueId: 57, flags: 0 }, { cueId: 2, flags: 4 }, { cueId: 41, flags: 0 });
+        playNextInQueue();
+        log('Local test: 100m Right 3 Caution');
+      });
+      $('chkPhoneOut').addEventListener('change', (e) => {
+        sendCmd(8, e.target.checked ? 1 : 0);
+      });
+      document.querySelectorAll('[data-cmd]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          sendCmd(Number(btn.dataset.cmd), Number(btn.dataset.arg || 0));
+        });
+      });
+
+      setConnectedUi(false);
+      checkSupport();
+    })();
+  </script>
+</body>
+</html>

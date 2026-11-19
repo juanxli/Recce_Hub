@@ -1,0 +1,8 @@
+# ESP32-S3 16MB Flash Partition Table for LILYGO T4-S3
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x5000
+otadata,  data, ota,     0xe000,   0x2000
+# 6 MB Application Firmware
+app0,     app,  ota_0,   0x10000,  0x600000
+# 9.93 MB LittleFS Audio & Assets (full 16MB flash boundary)
+spiffs,   data, spiffs,  0x610000, 0x9F0000

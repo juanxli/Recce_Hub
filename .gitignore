@@ -1,0 +1,9 @@
+.pio/
+.gradle/
+.gradle-local-tmp/
+.kotlin/
+build/
+*.log
+*.zip
+.cache/
+RECCE-HUD-Companion.apk
