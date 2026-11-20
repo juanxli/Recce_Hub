@@ -5,6 +5,7 @@
 #include <Preferences.h>
 #include <ctype.h>
 #include "hud_types.h"
+#include "hud_logic_pure.h"
 #include "ble_radio.h"
 
 class BleObdEngine {
@@ -476,79 +477,20 @@ private:
     }
 
     static bool hexByte(const char* p, uint8_t& val) {
-        auto h = [](char c) -> int {
-            if (c >= '0' && c <= '9') return c - '0';
-            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-            return -1;
-        };
-        int hi = h(p[0]), lo = h(p[1]);
-        if (hi < 0 || lo < 0) return false;
-        val = (uint8_t)((hi << 4) | lo);
-        return true;
+        return hud_pure::hexByte(p, val);
     }
 
     static bool isHexLine(const char* s, size_t len) {
-        if (len == 0) return false;
-        for (size_t i = 0; i < len; i++) {
-            char c = s[i];
-            if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return false;
-        }
-        return true;
+        return hud_pure::isHexLine(s, len);
     }
 
     // Reassembles single-frame OBD or ISO-TP multi-frame (0: / 1: / 2:) ELM327 replies into bytes
     static size_t reassembleIsoTpPayload(const char* raw, uint8_t* outBytes, size_t maxBytes) {
-        if (!raw || !outBytes || maxBytes == 0) return 0;
-        char hexBuf[512];
-        size_t hexLen = 0;
-        bool hasMultiFrame = (strchr(raw, ':') != nullptr);
-
-        size_t pos = 0;
-        size_t rawLen = strlen(raw);
-        while (pos < rawLen) {
-            while (pos < rawLen && (raw[pos] == '\r' || raw[pos] == '\n')) pos++;
-            size_t lineStart = pos;
-            while (pos < rawLen && raw[pos] != '\r' && raw[pos] != '\n') pos++;
-
-            char cleanLine[160];
-            size_t cl = 0;
-            for (size_t i = lineStart; i < pos && cl < sizeof(cleanLine) - 1; i++) {
-                char c = raw[i];
-                if (c == ' ' || c == '\t') continue;
-                cleanLine[cl++] = (char)toupper((unsigned char)c);
-            }
-            cleanLine[cl] = '\0';
-            if (cl < 2) continue;
-
-            const char* colon = strchr(cleanLine, ':');
-            const char* hexPart = colon ? (colon + 1) : cleanLine;
-            size_t hLen = strlen(hexPart);
-            if (!colon && hasMultiFrame && hLen <= 3 && isHexLine(hexPart, hLen)) {
-                continue; // Skip ISO-TP total-length prefix line (e.g. "03D")
-            }
-            if (!isHexLine(hexPart, hLen)) continue;
-
-            for (size_t i = 0; i < hLen && hexLen < sizeof(hexBuf) - 1; i++) {
-                hexBuf[hexLen++] = hexPart[i];
-            }
-        }
-        hexBuf[hexLen] = '\0';
-
-        size_t count = 0;
-        for (size_t i = 0; i + 1 < hexLen && count < maxBytes; i += 2) {
-            uint8_t b = 0;
-            if (!hexByte(&hexBuf[i], b)) break;
-            outBytes[count++] = b;
-        }
-        return count;
+        return hud_pure::reassembleIsoTpPayload(raw, outBytes, maxBytes);
     }
 
     static bool isPidSupportedInMap(uint8_t pid, uint32_t m01, uint32_t m21, uint32_t m41) {
-        if (pid >= 0x01 && pid <= 0x20) return (m01 & (1UL << (32 - pid))) != 0;
-        if (pid >= 0x21 && pid <= 0x40) return (m21 & (1UL << (32 - (pid - 0x20)))) != 0;
-        if (pid >= 0x41 && pid <= 0x60) return (m41 & (1UL << (32 - (pid - 0x40)))) != 0;
-        return false;
+        return hud_pure::isPidSupportedInMap(pid, m01, m21, m41);
     }
 
     static void lookupDtcMeta(const char* code, SensorAlertLevel& lvl, char* title, size_t tLen, char* act, size_t aLen) {
@@ -583,51 +525,20 @@ private:
     static void appendDtcPairsFromBytes(const uint8_t* bytes, size_t len, uint8_t serviceResp,
                                         VehicleDtc* parsed, uint8_t& found, bool& sawResp,
                                         bool isIsoTpCan = false) {
-        if (!bytes || len < 2) return;
-        size_t startIdx = 0;
-        size_t effLen = len;
-        if (bytes[0] <= 0x07 && len >= (size_t)(1 + bytes[0]) && bytes[1] == serviceResp) {
-            startIdx = 1;
-            effLen = min(len, (size_t)(1 + bytes[0]));
-        } else if (bytes[0] != serviceResp) {
-            return;
+        if (!parsed) return;
+        char codes[MAX_ACTIVE_DTCS][8] = {};
+        size_t count = min((uint8_t)MAX_ACTIVE_DTCS, found);
+        for (size_t i = 0; i < count; i++) {
+            strncpy(codes[i], parsed[i].code, sizeof(codes[i]) - 1);
+            codes[i][sizeof(codes[i]) - 1] = '\0';
         }
-        sawResp = true;
-        if (startIdx + 1 >= effLen) return;
-
-        size_t offset = startIdx + 1;
-        size_t rem = effLen - offset;
-        size_t dtcBytesOffset = offset;
-        size_t numPairs = 0;
-
-        // ISO 15765 CAN Mode 03/07 inserts a 1-byte DTC count before the 2-byte pairs
-        if (bytes[offset] == 0x00 && (rem <= 2 || bytes[offset + 1] == 0x00)) {
-            numPairs = 0;
-        } else if (bytes[offset] <= 16 && rem >= (size_t)(1 + bytes[offset] * 2) &&
-                   (isIsoTpCan || ((rem - 1) % 2 == 0))) {
-            numPairs = bytes[offset];
-            dtcBytesOffset = offset + 1;
-        } else {
-            numPairs = rem / 2;
-        }
-
-        static const char SYS_CH[4] = { 'P', 'C', 'B', 'U' };
-        for (size_t k = 0; k < numPairs && (dtcBytesOffset + k * 2 + 1) < effLen && found < MAX_ACTIVE_DTCS; k++) {
-            uint8_t hi = bytes[dtcBytesOffset + k * 2];
-            uint8_t lo = bytes[dtcBytesOffset + k * 2 + 1];
-            if (hi == 0x00 && lo == 0x00) continue;
-
+        size_t prevCount = count;
+        hud_pure::decodeDtcCodesFromBytes(bytes, len, serviceResp, codes, MAX_ACTIVE_DTCS,
+                                          count, sawResp, isIsoTpCan);
+        for (size_t i = prevCount; i < count; i++) {
             VehicleDtc d = {};
-            snprintf(d.code, sizeof(d.code), "%c%u%X%02X",
-                     SYS_CH[(hi >> 6) & 0x03],
-                     (unsigned)((hi >> 4) & 0x03),
-                     (unsigned)(hi & 0x0F),
-                     (unsigned)lo);
-            bool dup = false;
-            for (uint8_t e = 0; e < found; e++) {
-                if (strcmp(parsed[e].code, d.code) == 0) { dup = true; break; }
-            }
-            if (dup) continue;
+            strncpy(d.code, codes[i], sizeof(d.code) - 1);
+            d.code[sizeof(d.code) - 1] = '\0';
             lookupDtcMeta(d.code, d.level, d.title, sizeof(d.title), d.action, sizeof(d.action));
             parsed[found++] = d;
         }
@@ -853,43 +764,28 @@ private:
             if (sendAtWait("220101", 450, rsp, sizeof(rsp)) && !strstr(rsp, "NO DATA") && !strstr(rsp, "7F22")) {
                 uint8_t b[96];
                 size_t n = reassembleIsoTpPayload(rsp, b, sizeof(b));
-                if (n >= 33 && b[0] == 0x62 && b[1] == 0x01 && b[2] == 0x01) {
-                    const uint8_t* d = b + 3; // UDS payload after 62 01 01
-                    float socBms = d[4] * 0.5f;
-                    int16_t currDeciA = (int16_t)(((uint16_t)d[10] << 8) | d[11]);
-                    uint16_t hvDeciV = ((uint16_t)d[12] << 8) | d[13];
-                    float hvV = hvDeciV * 0.1f;
-                    float currA = currDeciA * 0.1f;
-                    int16_t maxCellC = (int8_t)d[14];
-                    uint16_t maxCvMv = (uint16_t)d[23] * 20U;
-                    uint16_t minCvMv = (uint16_t)d[25] * 20U;
-                    uint16_t deltaMv = (maxCvMv >= minCvMv && minCvMv > 1500) ? (maxCvMv - minCvMv) : 0;
-                    float aux12 = d[29] * 0.1f;
-
-                    if (hvV >= 180.0f && hvV <= 950.0f && socBms >= 0.0f && socBms <= 100.0f &&
-                        maxCellC >= -35 && maxCellC <= 95) {
-                        float packKw = (hvV * currA) / 1000.0f;
-                        withDataLock([&]() {
-                            S.evSocPct = socBms;
-                            S.evHvPackV = (int16_t)lroundf(hvV);
-                            S.evCellTempC = maxCellC;
-                            if (deltaMv < 1000) S.evCellDeltaMv = deltaMv;
-                            if (aux12 >= 8.0f && aux12 <= 16.5f) {
-                                S.evAux12vV = aux12;
-                                S.car12vV = aux12;
-                                S.sensorValidMask |= VALID_CAR_12V;
-                            }
-                            S.evPowerKw = packKw;
-                            S.evRegenKw = (packKw < 0.0f) ? (-packKw) : 0.0f;
-                            S.evInvTempC = (S.sensorValidMask & VALID_ECT) ? S.ectC : (maxCellC + 6);
-                            S.evMotTempC = (S.sensorValidMask & VALID_ECT) ? (S.ectC + 6) : (maxCellC + 12);
-                            S.evCanPowerRxMs = millis();
-                            S.obdLastRxMs = millis();
-                            S.sensorValidMask |= (VALID_EV_BMS | VALID_EV_SOC);
-                            S.detectedEvProfile = EV_PROF_HYUNDAI_EGMP;
-                        });
-                        parsedOk = true;
-                    }
+                hud_pure::HyundaiEvMetrics m = {};
+                if (hud_pure::decodeHyundai220101(b, n, m)) {
+                    withDataLock([&]() {
+                        S.evSocPct = m.socPct;
+                        S.evHvPackV = (int16_t)lroundf(m.hvV);
+                        S.evCellTempC = m.maxCellC;
+                        if (m.deltaMv < 1000) S.evCellDeltaMv = m.deltaMv;
+                        if (m.aux12Valid) {
+                            S.evAux12vV = m.aux12v;
+                            S.car12vV = m.aux12v;
+                            S.sensorValidMask |= VALID_CAR_12V;
+                        }
+                        S.evPowerKw = m.packKw;
+                        S.evRegenKw = (m.packKw < 0.0f) ? (-m.packKw) : 0.0f;
+                        S.evInvTempC = (S.sensorValidMask & VALID_ECT) ? S.ectC : (m.maxCellC + 6);
+                        S.evMotTempC = (S.sensorValidMask & VALID_ECT) ? (S.ectC + 6) : (m.maxCellC + 12);
+                        S.evCanPowerRxMs = millis();
+                        S.obdLastRxMs = millis();
+                        S.sensorValidMask |= (VALID_EV_BMS | VALID_EV_SOC);
+                        S.detectedEvProfile = EV_PROF_HYUNDAI_EGMP;
+                    });
+                    parsedOk = true;
                 }
             }
         };
@@ -900,17 +796,15 @@ private:
             if (sendAtWait("22028C", 400, rsp, sizeof(rsp)) && !strstr(rsp, "NO DATA") && !strstr(rsp, "7F22")) {
                 uint8_t b[48];
                 size_t n = reassembleIsoTpPayload(rsp, b, sizeof(b));
-                if (n >= 5 && b[0] == 0x62 && b[1] == 0x02 && b[2] == 0x8C) {
-                    float soc = b[3] * 0.4f;
-                    if (soc >= 0.0f && soc <= 100.0f) {
-                        withDataLock([&]() {
-                            S.evSocPct = soc;
-                            S.obdLastRxMs = millis();
-                            S.sensorValidMask |= VALID_EV_SOC;
-                            S.detectedEvProfile = EV_PROF_VW_MEB;
-                        });
-                        parsedOk = true;
-                    }
+                float soc = 0.0f;
+                if (hud_pure::decodeVwMeb22028C(b, n, soc)) {
+                    withDataLock([&]() {
+                        S.evSocPct = soc;
+                        S.obdLastRxMs = millis();
+                        S.sensorValidMask |= VALID_EV_SOC;
+                        S.detectedEvProfile = EV_PROF_VW_MEB;
+                    });
+                    parsedOk = true;
                 }
             }
         };

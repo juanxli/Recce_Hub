@@ -4,6 +4,7 @@
 #include <NimBLEDevice.h>
 #include <vector>
 #include "hud_types.h"
+#include "hud_logic_pure.h"
 
 // ============================================================================
 // SHARED NIMBLE HOST, GATT SERVER (0xFF10 PHONE + 0xCE80 INSTA360) & SCANNER
@@ -250,9 +251,7 @@ public:
     }
 
     static uint32_t backoffMsForAttempt(uint8_t failCount) {
-        static const uint32_t kBackoffMs[4] = { 4000UL, 8000UL, 15000UL, 30000UL };
-        uint8_t idx = (failCount == 0U) ? 0U : ((failCount - 1U < 4U) ? (uint8_t)(failCount - 1U) : 3U);
-        return kBackoffMs[idx];
+        return hud_pure::bleBackoffMs(failCount);
     }
 
     void refreshAdvertising() {

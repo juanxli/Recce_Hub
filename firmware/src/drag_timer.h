@@ -6,6 +6,7 @@
 #include <esp_timer.h>
 #include <math.h>
 #include "hud_types.h"
+#include "hud_logic_pure.h"
 #include "hud_fonts.h"
 #include "audio_engine.h"
 // clang-format on
@@ -254,21 +255,15 @@ public:
     }
 
     auto interpTimeAtDist = [&](float d) -> float {
-      float spanD = max(0.001f, S.distMeters - prevDistM_);
-      float frac = constrain((d - prevDistM_) / spanD, 0.0f, 1.0f);
-      return prevElapsed_ + frac * (S.elapsedSec - prevElapsed_);
+      return hud_pure::interpLinearClamped(prevElapsed_, S.elapsedSec, prevDistM_, S.distMeters, d, 0.001f);
     };
 
     auto interpSpeedAtDist = [&](float d) -> float {
-      float spanD = max(0.001f, S.distMeters - prevDistM_);
-      float frac = constrain((d - prevDistM_) / spanD, 0.0f, 1.0f);
-      return prevSpeedKph_ + frac * (S.speedKph - prevSpeedKph_);
+      return hud_pure::interpLinearClamped(prevSpeedKph_, S.speedKph, prevDistM_, S.distMeters, d, 0.001f);
     };
 
     auto interpTimeAtSpeed = [&](float targetKph) -> float {
-      float dv = max(0.01f, S.speedKph - prevSpeedKph_);
-      float frac = constrain((targetKph - prevSpeedKph_) / dv, 0.0f, 1.0f);
-      return prevElapsed_ + frac * (S.elapsedSec - prevElapsed_);
+      return hud_pure::interpLinearClamped(prevElapsed_, S.elapsedSec, prevSpeedKph_, S.speedKph, targetKph, 0.01f);
     };
 
     if (S.drag.t0_60kph <= 0.0f && S.speedKph >= 60.0f) {

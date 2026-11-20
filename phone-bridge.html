@@ -278,7 +278,7 @@
       <div class="grid-4">
         <div class="stat-box">
           <div class="stat-lbl">SPEED</div>
-          <div id="tSpeed" class="stat-val">-- <span style="font-size:0.8rem;color:var(--muted)">KM/H</span></div>
+          <div id="tSpeed" class="stat-val"><span id="tSpeedVal">--</span> <span style="font-size:0.8rem;color:var(--muted)">KM/H</span></div>
         </div>
         <div class="stat-box">
           <div class="stat-lbl">RPM · GEAR</div>
@@ -326,6 +326,7 @@
       <div class="grid-2">
         <button type="button" data-cmd="5" data-arg="0">ROUTE: NAV DUCK</button>
         <button type="button" data-cmd="5" data-arg="1">ROUTE: HFP CALL</button>
+        <button type="button" data-cmd="4" data-arg="0" style="grid-column:span 2">🔊 HUD AUDIO MODE</button>
         <button type="button" class="btn-amber" data-cmd="6" data-arg="0">● CAM REC TOGGLE</button>
         <button type="button" class="btn-cyan" data-cmd="7" data-arg="0">★ CAM HILIGHT TAG</button>
       </div>
@@ -365,6 +366,7 @@
       let bleDev = null, chCue = null, chTel = null, chCmd = null;
       let audioCtx = null, audioCache = new Map();
       let cueQueue = [], isPlayingCue = false, activeSrc = null, wakeLock = null;
+      let playGen = 0, gapTimer = null, cmdChain = Promise.resolve();
 
       const $ = (id) => document.getElementById(id);
 
@@ -418,8 +420,11 @@
       }
 
       function stopAllAudio() {
+        playGen++;
+        if (gapTimer) { clearTimeout(gapTimer); gapTimer = null; }
         cueQueue = [];
         if (activeSrc) {
+          activeSrc.onended = null;
           try { activeSrc.stop(); } catch (_) {}
           activeSrc = null;
         }
@@ -428,34 +433,45 @@
       }
 
       function playNextInQueue() {
+        if (gapTimer) { clearTimeout(gapTimer); gapTimer = null; }
         if (isPlayingCue || cueQueue.length === 0) return;
         const item = cueQueue.shift();
         const key = CUE_NAMES[item.cueId];
         if (!key) { playNextInQueue(); return; }
+        const gen = playGen;
         isPlayingCue = true;
         getCueBuffer(key).then((buf) => {
+          if (gen !== playGen) return;
           if (buf && audioCtx) {
             const src = audioCtx.createBufferSource();
             src.buffer = buf;
             src.connect(audioCtx.destination);
             activeSrc = src;
             src.onended = () => {
-              activeSrc = null;
+              if (activeSrc === src) activeSrc = null;
+              if (gen !== playGen) return;
               isPlayingCue = false;
               const gap = (item.flags & 0x04) ? 20 : 85;
-              setTimeout(playNextInQueue, gap);
+              gapTimer = setTimeout(() => { gapTimer = null; playNextInQueue(); }, gap);
             };
             src.start();
           } else if ('speechSynthesis' in window) {
             const u = new SpeechSynthesisUtterance(key.replace(/_/g, ' '));
             u.rate = 1.15;
-            u.onend = () => { isPlayingCue = false; setTimeout(playNextInQueue, 60); };
+            const onDone = () => {
+              if (gen !== playGen) return;
+              isPlayingCue = false;
+              gapTimer = setTimeout(() => { gapTimer = null; playNextInQueue(); }, 60);
+            };
+            u.onend = onDone;
+            u.onerror = onDone;
             window.speechSynthesis.speak(u);
           } else {
             isPlayingCue = false;
             playNextInQueue();
           }
         }).catch(() => {
+          if (gen !== playGen) return;
           isPlayingCue = false;
           playNextInQueue();
         });
@@ -503,7 +519,7 @@
         const freeType = STAGE_TYPES[(camByte >> 5) & 0x03] || 'RALLY';
         const freeSep = (camByte & 0x80) !== 0;
 
-        $('tSpeed').innerHTML = `${speedKph.toFixed(0)} <span style="font-size:0.8rem;color:var(--muted)">KM/H</span>`;
+        $('tSpeedVal').textContent = speedKph.toFixed(0);
         $('tRpmGear').textContent = `${rpm} · ${gear === 0 ? 'N' : 'G' + gear}`;
         $('tDelta').textContent = `${deltaSec > 0 ? '+' : ''}${deltaSec.toFixed(2)}s`;
         $('tDelta').style.color = deltaSec <= 0 ? 'var(--emerald)' : 'var(--rose)';
@@ -521,23 +537,62 @@
         $('pEct').textContent = `ECT: ${ectC}°C`;
       }
 
-      async function sendCmd(opcode, arg = 0) {
-        if (!chCmd) return;
-        const pkt = new Uint8Array([opcode & 0xFF, arg & 0xFF]);
-        try {
-          if (chCmd.properties.writeWithoutResponse && chCmd.writeValueWithoutResponse) {
-            await chCmd.writeValueWithoutResponse(pkt);
-          } else {
-            await chCmd.writeValue(pkt);
+      function sendCmd(opcode, arg = 0) {
+        cmdChain = cmdChain.then(async () => {
+          if (!chCmd) return;
+          const pkt = new Uint8Array([opcode & 0xFF, arg & 0xFF]);
+          try {
+            if (chCmd.properties.writeWithoutResponse && chCmd.writeValueWithoutResponse) {
+              await chCmd.writeValueWithoutResponse(pkt);
+            } else {
+              await chCmd.writeValue(pkt);
+            }
+            log(`TX 0xFF13 OP=${opcode} ARG=${arg}`);
+          } catch (err) {
+            log(`ERR Write 0xFF13: ${err.message || err}`);
           }
-          log(`TX 0xFF13 OP=${opcode} ARG=${arg}`);
-        } catch (err) {
-          log(`ERR Write 0xFF13: ${err.message || err}`);
-        }
+        });
+        return cmdChain;
       }
+
+      async function acquireWakeLock() {
+        if (!('wakeLock' in navigator) || wakeLock) return;
+        try {
+          wakeLock = await navigator.wakeLock.request('screen');
+          wakeLock.addEventListener('release', () => { wakeLock = null; }, { once: true });
+        } catch (_) {}
+      }
+
+      function onGattDisconnected() {
+        log('BLE disconnected');
+        cleanupBleConnection();
+      }
+
+      function cleanupBleConnection() {
+        if (chCue) {
+          try { chCue.removeEventListener('characteristicvaluechanged', handleCuePacket); } catch (_) {}
+        }
+        if (chTel) {
+          try { chTel.removeEventListener('characteristicvaluechanged', handleTelemPacket); } catch (_) {}
+        }
+        if (bleDev) {
+          try { bleDev.removeEventListener('gattserverdisconnected', onGattDisconnected); } catch (_) {}
+        }
+        chCue = chTel = chCmd = null;
+        stopAllAudio();
+        if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
+        setConnectedUi(false);
+      }
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && chCmd) {
+          acquireWakeLock();
+        }
+      });
 
       async function connectHud() {
         await ensureAudio();
+        disconnectHud();
         const showAll = $('chkAllBle').checked;
         const opts = showAll
           ? { acceptAllDevices: true, optionalServices: [UUID_SVC] }
@@ -545,11 +600,7 @@
         try {
           log('Requesting T4S3_HUD BLE device...');
           bleDev = await navigator.bluetooth.requestDevice(opts);
-          bleDev.addEventListener('gattserverdisconnected', () => {
-            log('BLE disconnected');
-            chCue = chTel = chCmd = null;
-            setConnectedUi(false);
-          });
+          bleDev.addEventListener('gattserverdisconnected', onGattDisconnected);
           const srv = await bleDev.gatt.connect();
           const svc = await srv.getPrimaryService(UUID_SVC);
           chCue = await svc.getCharacteristic(UUID_CUE);
@@ -561,22 +612,25 @@
           chTel.addEventListener('characteristicvaluechanged', handleTelemPacket);
           setConnectedUi(true, bleDev.name || 'T4S3_HUD');
           log(`Subscribed to 0xFF11 + 0xFF12 on ${bleDev.name || bleDev.id}`);
-          if ($('chkPhoneOut').checked) await sendCmd(8, 1);
-          if ('wakeLock' in navigator) {
-            try { wakeLock = await navigator.wakeLock.request('screen'); } catch (_) {}
-          }
+          await sendCmd(8, $('chkPhoneOut').checked ? 1 : 0);
+          await acquireWakeLock();
         } catch (err) {
           log(`ERR Connect: ${err.message || err}`);
+          if (bleDev && bleDev.gatt && bleDev.gatt.connected) {
+            try { bleDev.gatt.disconnect(); } catch (_) {}
+          }
+          cleanupBleConnection();
+          bleDev = null;
         }
       }
 
       function disconnectHud() {
-        stopAllAudio();
-        if (wakeLock) { try { wakeLock.release(); } catch (_) {} wakeLock = null; }
-        if (bleDev && bleDev.gatt && bleDev.gatt.connected) {
-          bleDev.gatt.disconnect();
+        const dev = bleDev;
+        cleanupBleConnection();
+        if (dev && dev.gatt && dev.gatt.connected) {
+          try { dev.gatt.disconnect(); } catch (_) {}
         }
-        setConnectedUi(false);
+        bleDev = null;
       }
 
       $('btnConnect').addEventListener('click', connectHud);

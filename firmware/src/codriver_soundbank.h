@@ -2,10 +2,30 @@
 #ifndef CODRIVER_SOUNDBANK_H
 #define CODRIVER_SOUNDBANK_H
 
+#ifdef ARDUINO
 #include <Arduino.h>
+#include <strings.h>
+#else
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#ifdef _WIN32
+#include <string.h>
+#ifndef strcasecmp
+#define strcasecmp _stricmp
+#endif
+#ifndef strncasecmp
+#define strncasecmp _strnicmp
+#endif
+#ifndef strtok_r
+#define strtok_r strtok_s
+#endif
+#else
+#include <strings.h>
+#endif
+#endif
 #include <ctype.h>
 #include <string.h>
-#include <strings.h>
 
 enum RallyCueId : uint8_t {
   CUE_R1 = 0,

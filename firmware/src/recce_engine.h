@@ -10,6 +10,7 @@
 #include <math.h>
 #include <vector>
 #include "hud_types.h"
+#include "hud_logic_pure.h"
 #include "hud_fonts.h"
 #include "audio_engine.h"
 // clang-format on
@@ -923,19 +924,8 @@ private:
     const RecceGpsPt &p1 = crumbs_[idx1];
     const RecceGpsPt &p2 = crumbs_[idx2];
 
-    float dx12 = p2.xM - p1.xM, dy12 = p2.yM - p1.yM;
-    float dx23 = p3.xM - p2.xM, dy23 = p3.yM - p2.yM;
-    float dx13 = p3.xM - p1.xM, dy13 = p3.yM - p1.yM;
-
-    float a = hypotf(dx12, dy12);
-    float b = hypotf(dx23, dy23);
-    float c = hypotf(dx13, dy13);
-    if (a < 2.0f || b < 2.0f || c < 4.0f)
-      return false;
-
-    float twiceArea = dx12 * dy13 - dy12 * dx13;
-    outSignedK = (2.0f * twiceArea) / (a * b * c);
-    return true;
+    return hud_pure::computeMengerCurvature(p1.xM, p1.yM, p2.xM, p2.yM, p3.xM, p3.yM,
+                                            outSignedK);
   }
 
   void computeSeverity(RecceNote &n) {
