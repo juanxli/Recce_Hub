@@ -2,7 +2,6 @@ package com.reccehud.bridge.ble
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
@@ -27,9 +26,8 @@ import com.reccehud.bridge.audio.CoDriverAudioEngine
 import com.reccehud.bridge.protocol.HudProtocol
 import com.reccehud.bridge.protocol.HudTelemetry
 import com.reccehud.bridge.protocol.PhoneRemoteOpcode
-import java.text.SimpleDateFormat
-import java.util.ArrayDeque
-import java.util.Date
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -68,25 +66,22 @@ data class HudBridgeUiState(
   val logs: List<String> = emptyList(),
 )
 
-private sealed class GattOp {
-  data object RequestMtu : GattOp()
-  data object DiscoverServices : GattOp()
-  data class EnableNotify(val charUuid: UUID) : GattOp()
-  data class WriteCmd(val opcode: Int, val arg: Int) : GattOp()
-}
-
 /**
  * Native Android BLE Central for T4S3_HUD service 0xFF10 (0xFF11 Cue Notify, 0xFF12 Telem Notify, 0xFF13 Remote Cmd).
  */
 @SuppressLint("MissingPermission")
 class HudBleClient(context: Context) {
+  companion object {
+    private const val CONNECT_TIMEOUT_MS = 12_000L
+    private const val GATT_OP_TIMEOUT_MS = 3_500L
+    private const val SCAN_TIMEOUT_MS = 9_500L
+  }
+
   private val appContext = context.applicationContext
   private val prefs = appContext.getSharedPreferences("recce_hud_bridge", Context.MODE_PRIVATE)
   private val btManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
   private val mainHandler = Handler(Looper.getMainLooper())
-  private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
-
-  val audioEngine = CoDriverAudioEngine(appContext)
+  private val timeFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
 
   private val _state = MutableStateFlow(
     HudBridgeUiState(
@@ -94,29 +89,37 @@ class HudBleClient(context: Context) {
       savedName = prefs.getString("saved_name", "").orEmpty(),
       phoneAudioOut = prefs.getBoolean("phone_audio_out", true),
       hfpCallRoute = prefs.getBoolean("hfp_call_route", false),
-      hasPermissions = checkBlePermissions(),
-      bluetoothEnabled = isBluetoothOn(),
-      cachedAudioClips = audioEngine.cachedClipCount,
+      hasPermissions = false,
+      bluetoothEnabled = false,
+      cachedAudioClips = 0,
     )
   )
   val state: StateFlow<HudBridgeUiState> = _state.asStateFlow()
 
-  private var scanner: BluetoothLeScanner? = null
-  private var activeGatt: BluetoothGatt? = null
-  private var chCue: BluetoothGattCharacteristic? = null
-  private var chTelem: BluetoothGattCharacteristic? = null
-  private var chCmd: BluetoothGattCharacteristic? = null
+  val audioEngine: CoDriverAudioEngine = CoDriverAudioEngine(appContext) { clipCount ->
+    _state.update { it.copy(cachedAudioClips = clipCount) }
+  }
 
+  @Volatile private var scanner: BluetoothLeScanner? = null
+  @Volatile private var activeGatt: BluetoothGatt? = null
+  @Volatile private var chCue: BluetoothGattCharacteristic? = null
+  @Volatile private var chTelem: BluetoothGattCharacteristic? = null
+  @Volatile private var chCmd: BluetoothGattCharacteristic? = null
+  @Volatile private var quickConnectAfterScan = false
+  @Volatile private var connectingFromSavedMac = false
+  @Volatile private var cueSubscribed = false
+  @Volatile private var telemSubscribed = false
+
+  private val scanLock = Any()
   private val discoveredMap = LinkedHashMap<String, ScannedHudDevice>()
-  private val opLock = Any()
-  private val opQueue = ArrayDeque<GattOp>()
-  private var opInFlight: GattOp? = null
-  private var quickConnectAfterScan = false
+  private val gattOpQueue = GattOpQueue()
 
   private val scanTimeoutRunnable = Runnable { stopScanInternal(fromTimeout = true) }
   private val opTimeoutRunnable = Runnable { onGattOpTimeout() }
+  private val connectTimeoutRunnable = Runnable { onConnectTimeout() }
 
   init {
+    refreshEnvironmentStatus()
     audioEngine.setRouteModeHfp(_state.value.hfpCallRoute)
     addLog("BLE Bridge Ready (0xFF10 native Android)")
   }
@@ -133,6 +136,15 @@ class HudBleClient(context: Context) {
         Manifest.permission.ACCESS_COARSE_LOCATION,
       )
     }
+
+  fun requestablePermissions(): Array<String> =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      requiredPermissions() + Manifest.permission.POST_NOTIFICATIONS
+    } else {
+      requiredPermissions()
+    }
+
+  fun canAttemptConnection(): Boolean = checkBlePermissions() && isBluetoothOn()
 
   fun refreshEnvironmentStatus() {
     _state.update {
@@ -169,6 +181,15 @@ class HudBleClient(context: Context) {
     }
   }
 
+  fun forgetSavedHud() {
+    prefs.edit {
+      remove("saved_mac")
+      remove("saved_name")
+    }
+    _state.update { it.copy(savedMac = "", savedName = "") }
+    addLog("Forgot saved HUD")
+  }
+
   fun testLocalAudio() {
     audioEngine.playTestCue { addLog(it) }
     _state.update { it.copy(cachedAudioClips = audioEngine.cachedClipCount) }
@@ -190,7 +211,9 @@ class HudBleClient(context: Context) {
     }
     stopScanInternal(fromTimeout = false)
 
-    discoveredMap.clear()
+    synchronized(scanLock) {
+      discoveredMap.clear()
+    }
     quickConnectAfterScan = autoConnectHud
     scanner = adapter.bluetoothLeScanner
     val s = scanner ?: run {
@@ -210,7 +233,7 @@ class HudBleClient(context: Context) {
     addLog(if (autoConnectHud) "Scanning for T4S3_HUD (0xFF10)..." else "Scanning nearby BLE devices...")
     try {
       s.startScan(null, settings, scanCallback)
-      mainHandler.postDelayed(scanTimeoutRunnable, 9500L)
+      mainHandler.postDelayed(scanTimeoutRunnable, SCAN_TIMEOUT_MS)
     } catch (e: SecurityException) {
       addLog("ERR Scan perm: ${e.message}")
       _state.update { it.copy(linkState = BleLinkState.DISCONNECTED) }
@@ -227,19 +250,19 @@ class HudBleClient(context: Context) {
       it.hasHudService || it.name.startsWith("T4S3", ignoreCase = true)
     }
     if (bestScanned != null) {
-      connectToAddress(bestScanned.address, bestScanned.name)
+      connectToAddress(bestScanned.address, bestScanned.name, fromSavedMac = false)
       return
     }
     val lastMac = _state.value.savedMac
     if (lastMac.isNotEmpty() && isBluetoothOn() && checkBlePermissions()) {
       addLog("Reconnecting saved HUD $lastMac...")
-      connectToAddress(lastMac, _state.value.savedName.ifEmpty { "T4S3_HUD" })
+      connectToAddress(lastMac, _state.value.savedName.ifEmpty { "T4S3_HUD" }, fromSavedMac = true)
       return
     }
     startScan(autoConnectHud = true)
   }
 
-  fun connectToAddress(address: String, displayName: String? = null) {
+  fun connectToAddress(address: String, displayName: String? = null, fromSavedMac: Boolean = false) {
     refreshEnvironmentStatus()
     if (!checkBlePermissions()) {
       addLog("ERR: Grant BLE permissions first")
@@ -262,6 +285,7 @@ class HudBleClient(context: Context) {
     }
 
     val safeName = displayName?.takeIf { it.isNotBlank() } ?: dev.name ?: "T4S3_HUD"
+    connectingFromSavedMac = fromSavedMac
     _state.update {
       it.copy(
         linkState = BleLinkState.CONNECTING,
@@ -270,12 +294,35 @@ class HudBleClient(context: Context) {
       )
     }
     addLog("Connecting to $safeName [$address]...")
-    try {
-      activeGatt = dev.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+    mainHandler.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS)
+
+    val gatt = try {
+      dev.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
     } catch (e: SecurityException) {
+      mainHandler.removeCallbacks(connectTimeoutRunnable)
+      connectingFromSavedMac = false
       addLog("ERR Connect: ${e.message}")
-      _state.update { it.copy(linkState = BleLinkState.DISCONNECTED) }
+      _state.update {
+        it.copy(linkState = BleLinkState.DISCONNECTED, connectedName = "", connectedMac = "")
+      }
+      return
     }
+
+    if (gatt == null) {
+      mainHandler.removeCallbacks(connectTimeoutRunnable)
+      val wasSaved = connectingFromSavedMac
+      connectingFromSavedMac = false
+      addLog("ERR: connectGatt returned null")
+      _state.update {
+        it.copy(linkState = BleLinkState.DISCONNECTED, connectedName = "", connectedMac = "")
+      }
+      if (wasSaved) {
+        addLog("Saved HUD unreachable; scanning...")
+        startScan(autoConnectHud = true)
+      }
+      return
+    }
+    activeGatt = gatt
   }
 
   fun disconnect() {
@@ -308,10 +355,13 @@ class HudBleClient(context: Context) {
 
   private fun stopScanInternal(fromTimeout: Boolean) {
     mainHandler.removeCallbacks(scanTimeoutRunnable)
-    try {
-      scanner?.stopScan(scanCallback)
-    } catch (_: Exception) {}
+    val s = scanner
     scanner = null
+    if (s != null) {
+      try {
+        s.stopScan(scanCallback)
+      } catch (_: Exception) {}
+    }
     if (_state.value.linkState == BleLinkState.SCANNING) {
       _state.update { it.copy(linkState = BleLinkState.DISCONNECTED) }
       if (fromTimeout) {
@@ -320,111 +370,112 @@ class HudBleClient(context: Context) {
     }
   }
 
-  private fun closeGattOnly() {
-    mainHandler.removeCallbacks(opTimeoutRunnable)
-    synchronized(opLock) {
-      opQueue.clear()
-      opInFlight = null
+  private fun onConnectTimeout() {
+    if (_state.value.linkState != BleLinkState.CONNECTING) return
+    val wasSaved = connectingFromSavedMac
+    addLog("WARN: BLE connect timeout (12s)")
+    closeGattOnly()
+    _state.update {
+      it.copy(
+        linkState = BleLinkState.DISCONNECTED,
+        connectedName = "",
+        connectedMac = "",
+      )
     }
+    if (wasSaved) {
+      addLog("Saved HUD unreachable; scanning...")
+      startScan(autoConnectHud = true)
+    }
+  }
+
+  private fun closeGattOnly() {
+    mainHandler.removeCallbacks(connectTimeoutRunnable)
+    mainHandler.removeCallbacks(opTimeoutRunnable)
+    connectingFromSavedMac = false
+    cueSubscribed = false
+    telemSubscribed = false
+    gattOpQueue.clear()
     chCue = null
     chTelem = null
     chCmd = null
-    activeGatt?.let { g ->
+    val g = activeGatt
+    activeGatt = null
+    g?.let {
       try {
-        g.disconnect()
+        it.disconnect()
       } catch (_: Exception) {}
       try {
-        g.close()
+        it.close()
       } catch (_: Exception) {}
     }
-    activeGatt = null
   }
 
   private fun enqueueGattOp(op: GattOp) {
-    synchronized(opLock) {
-      opQueue.addLast(op)
-      if (opInFlight == null) {
-        drainNextOpLocked()
-      }
-    }
-  }
-
-  private fun completeCurrentOp(expectedOk: Boolean = true) {
-    mainHandler.removeCallbacks(opTimeoutRunnable)
-    synchronized(opLock) {
-      opInFlight = null
-      if (expectedOk) {
-        drainNextOpLocked()
-      } else {
-        opQueue.clear()
-      }
-    }
+    gattOpQueue.enqueue(op)
+    drainGattOps()
   }
 
   private fun onGattOpTimeout() {
-    val timedOut = synchronized(opLock) {
-      val prev = opInFlight
-      opInFlight = null
-      prev
-    }
-    if (timedOut != null) {
-      addLog("WARN: BLE op timeout ($timedOut)")
-      synchronized(opLock) { drainNextOpLocked() }
-    }
+    val timedOut = gattOpQueue.timeoutCurrent() ?: return
+    addLog("WARN: BLE op timeout ($timedOut)")
+    drainGattOps()
   }
 
-  private fun drainNextOpLocked() {
-    val gatt = activeGatt ?: run {
-      opQueue.clear()
-      opInFlight = null
-      return
-    }
-    val next = opQueue.pollFirst() ?: return
-    opInFlight = next
-    mainHandler.postDelayed(opTimeoutRunnable, 3500L)
-
-    var initiated = false
-    try {
-      when (next) {
-        GattOp.RequestMtu -> {
-          initiated = gatt.requestMtu(247)
-        }
-        GattOp.DiscoverServices -> {
-          initiated = gatt.discoverServices()
-        }
-        is GattOp.EnableNotify -> {
-          val ch = if (next.charUuid == HudProtocol.UUID_CHAR_CUE) chCue else chTelem
-          if (ch != null) {
-            gatt.setCharacteristicNotification(ch, true)
-            val cccd = ch.getDescriptor(HudProtocol.UUID_CCCD)
-            if (cccd != null) {
-              initiated = writeDescriptorCompat(gatt, cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-            }
-          }
-        }
-        is GattOp.WriteCmd -> {
-          val ch = chCmd
-          if (ch != null) {
-            val payload = byteArrayOf((next.opcode and 0xFF).toByte(), (next.arg and 0xFF).toByte())
-            val hasResp = (ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
-            val wType = if (hasResp) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-            initiated = writeCharCompat(gatt, ch, payload, wType)
-            if (initiated) {
-              addLog("TX 0xFF13 OP=${next.opcode} ARG=${next.arg}")
-            }
-          }
-        }
+  /**
+   * Executes GATT Binder IPC outside all queue locks using an iterative loop.
+   */
+  private fun drainGattOps() {
+    while (true) {
+      val gatt = activeGatt ?: run {
+        gattOpQueue.clear()
+        return
       }
-    } catch (e: SecurityException) {
-      addLog("ERR GATT op: ${e.message}")
-      initiated = false
-    }
+      val next = gattOpQueue.pollNextToStart() ?: return
+      mainHandler.postDelayed(opTimeoutRunnable, GATT_OP_TIMEOUT_MS)
 
-    if (!initiated) {
+      var initiated = false
+      try {
+        when (next) {
+          GattOp.RequestMtu -> {
+            initiated = gatt.requestMtu(247)
+          }
+          GattOp.DiscoverServices -> {
+            initiated = gatt.discoverServices()
+          }
+          is GattOp.EnableNotify -> {
+            val ch = if (next.charUuid == HudProtocol.UUID_CHAR_CUE) chCue else chTelem
+            if (ch != null) {
+              gatt.setCharacteristicNotification(ch, true)
+              val cccd = ch.getDescriptor(HudProtocol.UUID_CCCD)
+              if (cccd != null) {
+                initiated = writeDescriptorCompat(gatt, cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+              }
+            }
+          }
+          is GattOp.WriteCmd -> {
+            val ch = chCmd
+            if (ch != null) {
+              val payload = byteArrayOf((next.opcode and 0xFF).toByte(), (next.arg and 0xFF).toByte())
+              val hasResp = (ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
+              val wType = if (hasResp) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+              else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+              initiated = writeCharCompat(gatt, ch, payload, wType)
+              if (initiated) {
+                addLog("TX 0xFF13 OP=${next.opcode} ARG=${next.arg}")
+              }
+            }
+          }
+        }
+      } catch (e: SecurityException) {
+        addLog("ERR GATT op: ${e.message}")
+        initiated = false
+      }
+
+      if (initiated) {
+        return
+      }
       mainHandler.removeCallbacks(opTimeoutRunnable)
-      opInFlight = null
-      drainNextOpLocked()
+      gattOpQueue.failIfStillInFlight(next)
     }
   }
 
@@ -472,21 +523,23 @@ class HudBleClient(context: Context) {
 
       if (!_state.value.showAllBle && !hasHudSvc) return
 
-      discoveredMap[mac] = ScannedHudDevice(
-        name = devName,
-        address = mac,
-        rssi = result.rssi,
-        hasHudService = hasHudSvc,
-      )
-      val sorted = discoveredMap.values.sortedWith(
-        compareByDescending<ScannedHudDevice> { it.hasHudService }
-          .thenByDescending { it.rssi }
-      )
+      val sorted = synchronized(scanLock) {
+        discoveredMap[mac] = ScannedHudDevice(
+          name = devName,
+          address = mac,
+          rssi = result.rssi,
+          hasHudService = hasHudSvc,
+        )
+        discoveredMap.values.sortedWith(
+          compareByDescending<ScannedHudDevice> { it.hasHudService }
+            .thenByDescending { it.rssi }
+        )
+      }
       _state.update { it.copy(scannedDevices = sorted) }
 
       if (quickConnectAfterScan && hasHudSvc) {
         quickConnectAfterScan = false
-        mainHandler.post { connectToAddress(mac, devName) }
+        mainHandler.post { connectToAddress(mac, devName, fromSavedMac = false) }
       }
     }
 
@@ -499,16 +552,32 @@ class HudBleClient(context: Context) {
   private val gattCallback = object : BluetoothGattCallback() {
     override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
       if (gatt != activeGatt) return
+      mainHandler.removeCallbacks(connectTimeoutRunnable)
       if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+        connectingFromSavedMac = false
         addLog("GATT connected; negotiating MTU & services...")
         enqueueGattOp(GattOp.RequestMtu)
         enqueueGattOp(GattOp.DiscoverServices)
       } else {
+        val wasSaved = connectingFromSavedMac
+        connectingFromSavedMac = false
         addLog("GATT disconnected (status=$status)")
         audioEngine.stopAll()
         mainHandler.post {
-          closeGattOnly()
-          _state.update { it.copy(linkState = BleLinkState.DISCONNECTED) }
+          if (gatt == activeGatt) {
+            closeGattOnly()
+            _state.update {
+              it.copy(
+                linkState = BleLinkState.DISCONNECTED,
+                connectedName = "",
+                connectedMac = "",
+              )
+            }
+            if (wasSaved) {
+              addLog("Saved HUD unreachable; scanning...")
+              startScan(autoConnectHud = true)
+            }
+          }
         }
       }
     }
@@ -516,21 +585,27 @@ class HudBleClient(context: Context) {
     override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
       if (gatt != activeGatt) return
       addLog("MTU negotiated: $mtu (st=$status)")
-      completeCurrentOp()
+      if (gattOpQueue.completeIfMatches { it is GattOp.RequestMtu }) {
+        mainHandler.removeCallbacks(opTimeoutRunnable)
+        drainGattOps()
+      }
     }
 
     override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
       if (gatt != activeGatt) return
-      completeCurrentOp()
+      if (gattOpQueue.completeIfMatches { it is GattOp.DiscoverServices }) {
+        mainHandler.removeCallbacks(opTimeoutRunnable)
+        drainGattOps()
+      }
       if (status != BluetoothGatt.GATT_SUCCESS) {
         addLog("ERR discoverServices status=$status")
-        disconnect()
+        mainHandler.post { if (gatt == activeGatt) disconnect() }
         return
       }
       val svc = gatt.getService(HudProtocol.UUID_SERVICE)
       if (svc == null) {
         addLog("ERR: Service 0xFF10 not found on device")
-        disconnect()
+        mainHandler.post { if (gatt == activeGatt) disconnect() }
         return
       }
       chCue = svc.getCharacteristic(HudProtocol.UUID_CHAR_CUE)
@@ -538,7 +613,7 @@ class HudBleClient(context: Context) {
       chCmd = svc.getCharacteristic(HudProtocol.UUID_CHAR_CMD)
       if (chCue == null || chTelem == null || chCmd == null) {
         addLog("ERR: Missing 0xFF11/12/13 characteristics")
-        disconnect()
+        mainHandler.post { if (gatt == activeGatt) disconnect() }
         return
       }
       enqueueGattOp(GattOp.EnableNotify(HudProtocol.UUID_CHAR_CUE))
@@ -552,13 +627,23 @@ class HudBleClient(context: Context) {
     ) {
       if (gatt != activeGatt) return
       val charUuid = descriptor.characteristic?.uuid
-      completeCurrentOp()
+      if (gattOpQueue.completeIfMatches { it is GattOp.EnableNotify && it.charUuid == charUuid }) {
+        mainHandler.removeCallbacks(opTimeoutRunnable)
+        drainGattOps()
+      }
       if (status != BluetoothGatt.GATT_SUCCESS) {
         val shortUuid = charUuid?.toString()?.takeIf { it.length >= 8 }?.substring(4, 8) ?: "????"
         addLog("ERR CCCD write $shortUuid st=$status")
+        mainHandler.post { if (gatt == activeGatt) disconnect() }
         return
       }
-      if (charUuid == HudProtocol.UUID_CHAR_TELEM) {
+      if (charUuid == HudProtocol.UUID_CHAR_CUE) {
+        cueSubscribed = true
+      } else if (charUuid == HudProtocol.UUID_CHAR_TELEM) {
+        telemSubscribed = true
+      }
+
+      if (cueSubscribed && telemSubscribed && _state.value.linkState != BleLinkState.LINKED) {
         val dev = gatt.device
         val mac = dev.address.orEmpty()
         val nm = _state.value.connectedName.ifEmpty { "T4S3_HUD" }
@@ -596,7 +681,10 @@ class HudBleClient(context: Context) {
       status: Int,
     ) {
       if (gatt != activeGatt) return
-      completeCurrentOp()
+      if (gattOpQueue.completeIfMatches { it is GattOp.WriteCmd }) {
+        mainHandler.removeCallbacks(opTimeoutRunnable)
+        drainGattOps()
+      }
     }
 
     override fun onCharacteristicChanged(
@@ -642,7 +730,7 @@ class HudBleClient(context: Context) {
   private fun isBluetoothOn(): Boolean = btManager.adapter?.isEnabled == true
 
   private fun addLog(line: String) {
-    val stamped = "[${timeFmt.format(Date())}] $line"
+    val stamped = "[${LocalTime.now().format(timeFmt)}] $line"
     _state.update { st ->
       val next = listOf(stamped) + st.logs.take(45)
       st.copy(logs = next)

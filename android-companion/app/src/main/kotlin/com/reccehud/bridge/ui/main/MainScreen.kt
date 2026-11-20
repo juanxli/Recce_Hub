@@ -122,7 +122,7 @@ fun MainScreen(
   HudCompanionContent(
     state = state,
     modifier = modifier,
-    onGrantPermissions = { permLauncher.launch(viewModel.requiredPermissions()) },
+    onGrantPermissions = { permLauncher.launch(viewModel.requestablePermissions()) },
     onEnableBluetooth = {
       btEnableLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
     },
@@ -132,6 +132,7 @@ fun MainScreen(
       else viewModel.startScan()
     },
     onDisconnect = { viewModel.disconnect() },
+    onForgetSavedHud = { viewModel.forgetSavedHud() },
     onConnectDevice = { dev -> viewModel.connectTo(dev.address, dev.name) },
     onShowAllBleChanged = { viewModel.setShowAllBle(it) },
     onPhoneAudioOutChanged = { viewModel.setPhoneAudioOut(it) },
@@ -151,6 +152,7 @@ internal fun HudCompanionContent(
   onQuickConnect: () -> Unit = {},
   onScanToggle: () -> Unit = {},
   onDisconnect: () -> Unit = {},
+  onForgetSavedHud: () -> Unit = {},
   onConnectDevice: (ScannedHudDevice) -> Unit = {},
   onShowAllBleChanged: (Boolean) -> Unit = {},
   onPhoneAudioOutChanged: (Boolean) -> Unit = {},
@@ -253,34 +255,78 @@ internal fun HudCompanionContent(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        if (!linked) {
-          ActionButton(
-            label = if (state.linkState == BleLinkState.CONNECTING) "CONNECTING..." else "CONNECT T4S3_HUD",
-            container = HudPurple,
-            content = Color(0xFF090D16),
-            enabled = state.hasPermissions && state.bluetoothEnabled && state.linkState != BleLinkState.CONNECTING,
-            modifier = Modifier.weight(1.3f),
-            onClick = onQuickConnect,
-          )
-        } else {
-          ActionButton(
-            label = "DISCONNECT",
-            container = Color(0xFF3F0D1C),
-            content = HudRose,
-            border = HudRose,
-            modifier = Modifier.weight(1.1f),
-            onClick = onDisconnect,
-          )
+        when (state.linkState) {
+          BleLinkState.CONNECTING -> {
+            ActionButton(
+              label = "CANCEL CONNECT",
+              container = Color(0xFF3F0D1C),
+              content = HudRose,
+              border = HudRose,
+              modifier = Modifier.weight(1.3f),
+              onClick = onDisconnect,
+            )
+          }
+          BleLinkState.LINKED -> {
+            ActionButton(
+              label = "DISCONNECT",
+              container = Color(0xFF3F0D1C),
+              content = HudRose,
+              border = HudRose,
+              modifier = Modifier.weight(1.1f),
+              onClick = onDisconnect,
+            )
+          }
+          BleLinkState.DISCONNECTED, BleLinkState.SCANNING -> {
+            ActionButton(
+              label = "CONNECT T4S3_HUD",
+              container = HudPurple,
+              content = Color(0xFF090D16),
+              enabled = state.hasPermissions && state.bluetoothEnabled,
+              modifier = Modifier.weight(1.3f),
+              onClick = onQuickConnect,
+            )
+          }
         }
         ActionButton(
           label = if (state.linkState == BleLinkState.SCANNING) "STOP SCAN" else "SCAN BLE",
           container = HudPanelAlt,
           content = HudCyan,
           border = HudCyan,
-          enabled = state.hasPermissions && state.bluetoothEnabled && !linked,
+          enabled = state.hasPermissions && state.bluetoothEnabled && !linked && state.linkState != BleLinkState.CONNECTING,
           modifier = Modifier.weight(0.9f),
           onClick = onScanToggle,
         )
+      }
+
+      if (!linked && state.savedMac.isNotEmpty()) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xFF0B1019))
+            .border(1.dp, HudBorder, RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = "SAVED: ${state.savedName.ifEmpty { "T4S3_HUD" }} (${state.savedMac})",
+            color = HudMuted,
+            fontSize = 11.5.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+          )
+          Button(
+            onClick = onForgetSavedHud,
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3F0D1C), contentColor = HudRose),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.height(30.dp),
+          ) {
+            Text(text = "FORGET", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+          }
+        }
       }
 
       Row(
@@ -533,7 +579,7 @@ internal fun HudCompanionContent(
           container = Color(0xFF083344),
           content = HudCyan,
           border = HudCyan,
-          enabled = linked,
+          enabled = linked && !unifiedSf,
           modifier = Modifier.weight(1f),
           onClick = { onSendCmd(PhoneRemoteOpcode.LOCK_FINISH_FLAG, 0) },
         )
@@ -660,15 +706,14 @@ internal fun HudCompanionContent(
       Box(
         modifier = Modifier
           .fillMaxWidth()
-          .heightIn(min = 96.dp, max = 180.dp)
+          .heightIn(min = 96.dp)
           .clip(RoundedCornerShape(8.dp))
           .background(Color(0xFF05080D))
           .border(1.dp, HudBorder, RoundedCornerShape(8.dp))
-          .verticalScroll(rememberScrollState())
           .padding(10.dp),
       ) {
         Text(
-          text = if (state.logs.isEmpty()) "No BLE events yet." else state.logs.joinToString("\n"),
+          text = if (state.logs.isEmpty()) "No BLE events yet." else state.logs.take(16).joinToString("\n"),
           color = Color(0xFFA7F3D0),
           fontFamily = FontFamily.Monospace,
           fontSize = 11.5.sp,
