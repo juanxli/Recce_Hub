@@ -1912,45 +1912,45 @@
                     </div>
 
                     <!-- FREE MODE · NORMAL DASHBOARD (GEARS + SHIFT LIGHTS + SPEED) -->
-                    <div id="v0FreeDashBox" class="hidden w-full h-[438px] shrink-0 flex flex-col justify-between bg-black select-none">
-                      <div class="w-full h-[116px] shrink-0 border-b-2 border-zinc-900 px-4 py-2.5 flex flex-col justify-between bg-black">
-                        <div class="flex items-center justify-between gap-2 leading-none">
-                          <div class="flex items-center gap-3">
-                            <span onclick="openPaddockMenu('STAGES', event)" class="px-2.5 py-1 bg-sky-400 text-slate-950 font-hud text-[22px] font-extrabold leading-none cursor-pointer">FREE DASH</span>
-                            <span id="v0DashRpmTxt" class="font-hud text-[36px] font-extrabold text-white leading-none">4650 RPM</span>
+                    <div id="v0FreeDashBox" class="hidden w-full h-[438px] shrink-0 flex flex-col justify-between bg-black select-none overflow-hidden">
+                      <div class="w-full h-[116px] shrink-0 border-b-2 border-zinc-900 px-4 py-2.5 flex flex-col justify-between bg-black overflow-hidden">
+                        <div style="height: 38px; min-height: 38px; max-height: 38px;" class="w-full shrink-0 flex items-center justify-between gap-2 leading-none whitespace-nowrap overflow-hidden">
+                          <div class="flex items-center gap-2.5 shrink-0 whitespace-nowrap">
+                            <span onclick="openPaddockMenu('STAGES', event)" class="shrink-0 whitespace-nowrap px-2.5 py-1 bg-sky-400 text-slate-950 font-hud text-[20px] font-extrabold leading-none cursor-pointer">FREE DASH</span>
+                            <span id="v0DashRpmTxt" style="font-variant-numeric: tabular-nums;" class="shrink-0 whitespace-nowrap font-hud text-[32px] font-extrabold text-white leading-none tabular-nums">4650 RPM</span>
                           </div>
-                          <div class="flex items-center gap-2.5">
-                            <span data-cam-slot></span>
-                            <span data-batt-slot></span>
-                            <span id="v0DashShiftTag" class="px-2.5 py-1 bg-zinc-900 border border-zinc-700 text-zinc-300 font-hud text-[22px] font-extrabold leading-none">7000 RED</span>
+                          <div class="flex items-center gap-2 shrink-0 whitespace-nowrap">
+                            <span data-cam-slot class="shrink-0"></span>
+                            <span data-batt-slot class="shrink-0"></span>
+                            <span id="v0DashShiftTag" style="width: 112px; font-variant-numeric: tabular-nums;" class="shrink-0 whitespace-nowrap text-center px-2 py-1 bg-zinc-900 border border-zinc-700 text-zinc-300 font-hud text-[20px] font-extrabold leading-none tabular-nums">RED 7000</span>
                           </div>
                         </div>
-                        <div id="v0DashLightsRow" style="grid-template-columns: repeat(9, minmax(0, 1fr));" class="w-full h-[42px] grid grid-cols-9 gap-2 pt-1"></div>
+                        <div id="v0DashLightsRow" style="height: 44px; min-height: 44px; max-height: 44px; grid-template-columns: repeat(9, minmax(0, 1fr));" class="w-full shrink-0 grid grid-cols-9 gap-2"></div>
                       </div>
 
-                      <div class="w-full h-[322px] shrink-0 grid grid-cols-12 grid-rows-1 bg-black">
+                      <div class="w-full h-[322px] shrink-0 grid grid-cols-12 grid-rows-1 bg-black overflow-hidden">
                         <div id="v0DashGearBox" onclick="openPaddockMenu('STAGES', event)"
-                          class="col-span-5 min-w-0 border-r-2 border-zinc-900 px-3 py-3 flex flex-col items-center justify-between relative overflow-hidden cursor-pointer transition-colors duration-75">
-                          <div class="w-full flex items-center justify-between leading-none">
-                            <span id="v0DashGearLbl" class="text-[26px] font-extrabold text-zinc-400">GEAR</span>
-                            <span id="v0DashShiftPill" class="hidden px-2 py-0.5 bg-rose-500 text-slate-950 font-hud text-[20px] font-extrabold animate-pulse">▲ SHIFT ▲</span>
+                          class="col-span-5 min-w-0 h-full border-r-2 border-zinc-900 px-3 py-3 flex flex-col items-center justify-between relative overflow-hidden cursor-pointer transition-colors duration-75">
+                          <div style="height: 28px; min-height: 28px;" class="w-full shrink-0 flex items-center justify-between leading-none whitespace-nowrap">
+                            <span id="v0DashGearLbl" class="text-[26px] font-extrabold text-zinc-400 whitespace-nowrap">GEAR</span>
+                            <span id="v0DashShiftPill" class="hidden px-2 py-0.5 bg-rose-500 text-slate-950 font-hud text-[18px] font-extrabold whitespace-nowrap animate-pulse">▲ SHIFT ▲</span>
                           </div>
-                          <span id="v0DashGearDigit"
-                            class="w-full text-center whitespace-nowrap font-hud text-[210px] font-extrabold text-amber-300 leading-none my-auto">4</span>
-                          <span id="v0DashEvSub" class="text-[18px] font-extrabold text-zinc-500 leading-none">SHIFT LIGHTS ACTIVE</span>
+                          <span id="v0DashGearDigit" style="font-size: 200px; font-variant-numeric: tabular-nums;"
+                            class="w-full text-center whitespace-nowrap font-hud font-extrabold text-amber-300 leading-none my-auto tabular-nums">4</span>
+                          <span id="v0DashEvSub" class="shrink-0 whitespace-nowrap text-[18px] font-extrabold text-zinc-500 leading-none">SHIFT AT 7000 RPM</span>
                         </div>
 
                         <div onclick="openPaddockMenu('STAGES', event)"
-                          class="col-span-7 min-w-0 px-5 py-3 flex flex-col justify-between overflow-hidden cursor-pointer">
-                          <div class="w-full flex items-center justify-between leading-none">
-                            <span class="text-[26px] font-extrabold text-zinc-400">SPEED</span>
-                            <span class="u-speed text-[32px] font-extrabold text-sky-300">KM/H</span>
+                          class="col-span-7 min-w-0 h-full px-5 py-3 flex flex-col justify-between overflow-hidden cursor-pointer">
+                          <div style="height: 32px; min-height: 32px;" class="w-full shrink-0 flex items-center justify-between leading-none whitespace-nowrap">
+                            <span class="text-[26px] font-extrabold text-zinc-400 whitespace-nowrap">SPEED</span>
+                            <span class="u-speed text-[32px] font-extrabold text-sky-300 whitespace-nowrap">KM/H</span>
                           </div>
-                          <span id="v0DashSpeedDigits"
-                            class="block w-full text-right whitespace-nowrap font-hud text-[188px] font-bold text-white leading-none tracking-tight my-auto">138</span>
-                          <div class="w-full flex items-center justify-between text-[20px] font-bold text-zinc-400 leading-none border-t border-zinc-900 pt-2">
-                            <span id="v0DashVitalsLeft">ECT 91°C</span>
-                            <span id="v0DashVitalsRight">PEAK 138 KM/H</span>
+                          <span id="v0DashSpeedDigits" style="font-size: 176px; font-variant-numeric: tabular-nums;"
+                            class="block w-full text-right whitespace-nowrap font-hud font-bold text-white leading-none tracking-tight my-auto tabular-nums">138</span>
+                          <div style="height: 28px; min-height: 28px; font-variant-numeric: tabular-nums;" class="w-full shrink-0 flex items-center justify-between text-[19px] font-bold text-zinc-400 leading-none border-t border-zinc-900 pt-2 whitespace-nowrap overflow-hidden tabular-nums">
+                            <span id="v0DashVitalsLeft" class="whitespace-nowrap">ECT 91°C</span>
+                            <span id="v0DashVitalsRight" class="whitespace-nowrap">TOP 138 KM/H</span>
                           </div>
                         </div>
                       </div>
@@ -8659,15 +8659,15 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
         const shiftActiveDash = !S.evMode && (S.shiftTestTimer > 0 || (S.shiftLightsOn && obdActive()));
         const inShiftStrobe = shiftActiveDash && S.rpm >= flashRpmDash;
         if (S.evMode) {
-          setText('v0DashRpmTxt', `${evKwCompactTxt()} kW · SoC ${Math.round(S.evSocPct)}%`);
+          setText('v0DashRpmTxt', `${evKwCompactTxt()} kW · ${Math.round(S.evSocPct)}%`);
           setText('v0DashShiftTag', S.evTelemetrySource === 'OBD_HV_CAN' ? 'EV HV CAN' : 'EV UNIV');
-          setCls('v0DashShiftTag', 'px-2.5 py-1 bg-emerald-950 border border-emerald-500/60 text-emerald-300 font-hud text-[22px] font-extrabold leading-none');
+          setCls('v0DashShiftTag', 'shrink-0 whitespace-nowrap text-center px-2 py-1 bg-emerald-950 border border-emerald-500/60 text-emerald-300 font-hud text-[20px] font-extrabold leading-none tabular-nums');
         } else {
-          setText('v0DashRpmTxt', obdActive() ? `${S.rpm} RPM` : '-- RPM');
-          setText('v0DashShiftTag', inShiftStrobe ? '▲ SHIFT UP ▲' : `RED ${S.redlineRpm}`);
+          setText('v0DashRpmTxt', obdActive() ? `${String(S.rpm).padStart(4, ' ')} RPM` : '---- RPM');
+          setText('v0DashShiftTag', inShiftStrobe ? 'SHIFT UP!' : `RED ${S.redlineRpm}`);
           setCls('v0DashShiftTag', inShiftStrobe
-            ? 'px-2.5 py-1 bg-rose-500 text-slate-950 font-hud text-[22px] font-extrabold leading-none animate-pulse'
-            : 'px-2.5 py-1 bg-zinc-900 border border-zinc-700 text-zinc-300 font-hud text-[22px] font-extrabold leading-none');
+            ? 'shrink-0 whitespace-nowrap text-center px-2 py-1 bg-rose-500 border border-rose-300 text-slate-950 font-hud text-[20px] font-extrabold leading-none tabular-nums animate-pulse'
+            : 'shrink-0 whitespace-nowrap text-center px-2 py-1 bg-zinc-900 border border-zinc-700 text-zinc-300 font-hud text-[20px] font-extrabold leading-none tabular-nums');
         }
         const minRpmSeg = Math.round(S.redlineRpm * 0.32);
         const segRatio = S.evMode
@@ -8701,11 +8701,19 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
         if (gBox) {
           gBox.style.backgroundColor = (inShiftStrobe && S.shiftFlashOn) ? '#9f1239' : '#000000';
         }
-        setFit('v0DashGearDigit', gearTxt(), S.evMode ? 120 : 210, 72, 0);
+        const gDigEl = $('v0DashGearDigit');
+        if (gDigEl) {
+          gDigEl.style.fontSize = S.evMode ? '112px' : '200px';
+          gDigEl.textContent = String(gearTxt());
+        }
         setText('v0DashEvSub', S.evMode
           ? (S.longG > 0.03 ? 'REGEN BRAKING' : 'ELECTRIC DRIVE')
           : (inShiftStrobe ? 'REDLINE SHIFT POINT' : `SHIFT AT ${S.redlineRpm} RPM`));
-        setFit('v0DashSpeedDigits', speedTxt(), 188, 96, 0);
+        const sDigEl = $('v0DashSpeedDigits');
+        if (sDigEl) {
+          sDigEl.style.fontSize = '176px';
+          sDigEl.textContent = String(speedTxt());
+        }
         const isImp = S.units === 'IMPERIAL';
         const ectVal = isImp ? `${Math.round(S.ectC * 9 / 5 + 32)}°F` : `${Math.round(S.ectC)}°C`;
         setText('v0DashVitalsLeft', S.evMode ? `INV ${ectVal} · SoC ${Math.round(S.evSocPct)}%` : `COOLANT ${ectVal} · BOOST +${S.boostBar.toFixed(2)} BAR`);
