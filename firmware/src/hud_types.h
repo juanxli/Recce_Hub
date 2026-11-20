@@ -239,7 +239,7 @@ inline uint16_t rgb888To565(uint8_t r, uint8_t g, uint8_t b) {
 // ============================================================================
 // ENUMS & STRUCTURES
 // ============================================================================
-enum StageType { TYPE_RALLY, TYPE_TRACK, TYPE_DRAG };
+enum StageType { TYPE_RALLY, TYPE_TRACK, TYPE_DRAG, TYPE_DASH };
 enum PowerPhase { PHASE_SLEEP, PHASE_BOOT, PHASE_GNSS_ACQ, PHASE_LOCK_FLASH, PHASE_RUN };
 enum RunState { STATE_IDLE, STATE_STAGING_COUNTDOWN, STATE_RUNNING, STATE_FINISHED };
 enum DataSource { SRC_OBD_GPS = 0, SRC_GPS_ONLY = 1 };

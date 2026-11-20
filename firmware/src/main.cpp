@@ -637,7 +637,7 @@ void loadSettingsNvs() {
   } else {
     S.stageIdx = min((uint8_t)(STAGE_COUNT - 1), rawStage);
   }
-  S.freeStageType = (StageType)min((uint8_t)TYPE_DRAG, p.getUChar("freeType", (uint8_t)TYPE_RALLY));
+  S.freeStageType = (StageType)min((uint8_t)TYPE_DASH, p.getUChar("freeType", (uint8_t)TYPE_RALLY));
   S.freeGateSeparated = p.getBool("freeSep", true);
   S.debugHud = p.getBool("debugHud", false);
   S.redlineRpm = p.getUShort("redline", 7000);
@@ -930,23 +930,23 @@ static void hudCycleFreeStageTypeLocked() {
   if (S.freeStageType == TYPE_RALLY)
     S.freeStageType = TYPE_TRACK;
   else if (S.freeStageType == TYPE_TRACK)
-    S.freeStageType = TYPE_DRAG;
+    S.freeStageType = TYPE_DASH;
   else
     S.freeStageType = TYPE_RALLY;
 
-  if (S.freeStageType == TYPE_TRACK && S.activeView == 2)
+  if ((S.freeStageType == TYPE_TRACK || S.freeStageType == TYPE_DASH) && S.activeView == 2)
     S.activeView = 0;
-  else if (S.freeStageType == TYPE_DRAG && !S.menuOpen)
-    S.activeView = 2;
+  else if (S.freeStageType == TYPE_DASH)
+    S.activeView = 0;
 
   resetStageRunState(false);
   TrackProEngine::instance().resetSessionForStage(0);
   RecceEngine::instance().clearSession();
   s_saveSettingsReq = true;
   showHudToast(S.freeStageType == TYPE_TRACK
-                   ? "FREE MODE: TRACK"
-                   : (S.freeStageType == TYPE_DRAG ? "FREE MODE: DRAG"
-                                                   : "FREE MODE: RALLY"),
+                   ? "FREE TRACK: CIRCUIT"
+                   : (S.freeStageType == TYPE_DASH ? "FREE MODE: DASHBOARD"
+                                                   : "FREE STAGE: RALLY"),
                COLOR_CYAN, 1100);
 }
 
@@ -1545,6 +1545,33 @@ void updateHardwareLeds(const HUDState &st) {
       if (st.sideLedMode == SIDE_RPM_LADDER) {
         for (int i = NUM_TOP_LEDS; i < TOTAL_LEDS; i++)
           setGammaLed(i, 255, 23, 68, 1.0f);
+      }
+    }
+  } else if (activeStageDef.type == TYPE_DASH && !st.evMode) {
+    // 5b. Free Mode Dashboard: Full 9-LED Progressive F1/GT3 Shift Light Bar
+    uint16_t minRpmDash = (uint16_t)(st.redlineRpm * 0.35f);
+    float spanDash = (float)max(1, (int)flashRpm - (int)minRpmDash);
+    float prog9 = constrain(((float)((int)st.rpm - (int)minRpmDash) / spanDash) * 9.0f, 0.0f, 9.0f);
+    for (int k = 0; k < NUM_TOP_LEDS; k++) {
+      float pwm = constrain(prog9 - (float)k, 0.0f, 1.0f);
+      if (pwm > 0.04f) {
+        uint8_t lr = (k < 3) ? 0 : 255;
+        uint8_t lg = (k < 3) ? 230 : ((k < 6) ? 234 : 23);
+        uint8_t lb = (k < 3) ? 118 : ((k < 6) ? 0 : 68);
+        setGammaLed((uint8_t)k, lr, lg, lb, pwm);
+      }
+    }
+    if (shiftGateActive) {
+      int litSide = min(7, (int)floorf((prog9 / 9.0f) * 7.0f));
+      for (int i = 0; i < NUM_SIDE_LEDS; i++) {
+        int barIdx = 6 - i;
+        if (barIdx < litSide) {
+          uint8_t sr = (barIdx < 4) ? 0 : 255;
+          uint8_t sg = (barIdx < 4) ? 230 : 234;
+          uint8_t sb = (barIdx < 4) ? 118 : 0;
+          setGammaLed((uint8_t)(NUM_TOP_LEDS + i), sr, sg, sb, 1.0f);
+          setGammaLed((uint8_t)(NUM_TOP_LEDS + NUM_SIDE_LEDS + i), sr, sg, sb, 1.0f);
+        }
       }
     }
   } else if (activeStageDef.type == TYPE_TRACK &&
@@ -4033,22 +4060,29 @@ void renderPaddockMenu(const HUDState &st) {
           12, 48, 576, 144, 8,
           hudCol(focus0 ? COLOR_WHITE : (sel0 ? COLOR_EMERALD : COLOR_BORDER), ng));
 
-      hudDrawAaText(canvas, FONT_UI_LG, "0. FREE STAGE", 24, 56,
+      const char *card0Title =
+          (st.freeStageType == TYPE_TRACK)
+              ? "0. FREE TRACK"
+              : ((st.freeStageType == TYPE_DASH) ? "0. FREE MODE (DASH)"
+                                                 : "0. FREE STAGE");
+      hudDrawAaText(canvas, FONT_UI_LG, card0Title, 24, 56,
                     hudCol(sel0 ? COLOR_EMERALD : COLOR_WHITE, ng), cBg, 0);
 
       // Flag / Gate status pill on top right of Card 0
       const bool hasSt0 = st.customGateValid[0];
       const bool hasFn0 = st.customFinValid[0];
       const char *fTag0 =
-          (hasSt0 && hasFn0)
-              ? "S+F READY"
-              : (hasSt0 ? (!st.freeGateSeparated ? "S/F LOCKED" : "START LOCKED")
-                        : (hasFn0 ? "FINISH ONLY" : "NO GPS FLAGS"));
-      uint16_t fBg0 = hudCol((hasSt0 && (hasFn0 || !st.freeGateSeparated))
+          (st.freeStageType == TYPE_DASH)
+              ? "DASHBOARD"
+              : ((hasSt0 && hasFn0)
+                     ? "S+F READY"
+                     : (hasSt0 ? (!st.freeGateSeparated ? "S/F LOCKED" : "START LOCKED")
+                               : (hasFn0 ? "FINISH ONLY" : "NO GPS FLAGS")));
+      uint16_t fBg0 = hudCol((st.freeStageType == TYPE_DASH || (hasSt0 && (hasFn0 || !st.freeGateSeparated)))
                                  ? COLOR_EMERALD_FILL
                                  : ((hasSt0 || hasFn0) ? COLOR_AMBER_BG : COLOR_DARK_GRAY),
                              ng);
-      uint16_t fFg0 = hudCol((hasSt0 && (hasFn0 || !st.freeGateSeparated))
+      uint16_t fFg0 = hudCol((st.freeStageType == TYPE_DASH || (hasSt0 && (hasFn0 || !st.freeGateSeparated)))
                                  ? COLOR_WHITE
                                  : ((hasSt0 || hasFn0) ? COLOR_AMBER : COLOR_GRAY),
                              ng);
@@ -4059,9 +4093,14 @@ void renderPaddockMenu(const HUDState &st) {
       const char *fTypeTxt =
           (st.freeStageType == TYPE_TRACK)
               ? "TRACK"
-              : ((st.freeStageType == TYPE_DRAG) ? "DRAG" : "RALLY");
+              : ((st.freeStageType == TYPE_DASH)
+                     ? "DASH"
+                     : ((st.freeStageType == TYPE_DRAG) ? "DRAG" : "STAGE"));
       char fsMeta[72];
-      if (st.bestTimeSec[0] > 0.0f) {
+      if (st.freeStageType == TYPE_DASH) {
+        snprintf(fsMeta, sizeof(fsMeta),
+                 "NORMAL DASHBOARD · GEARS + SHIFT LIGHTS + SPEED");
+      } else if (st.bestTimeSec[0] > 0.0f) {
         snprintf(fsMeta, sizeof(fsMeta),
                  "MODE: %s · %s · LEN %.2fKM · BEST %.2fs", fTypeTxt,
                  st.freeGateSeparated ? "SEP ST+FIN" : "S/F LOOP", fs.lengthKm,
@@ -5343,7 +5382,92 @@ static void renderDisplayScene(const HUDState &hs,
   // ========================================================================
   // VIEW 0: HERO PACE DELTA + CHRONO + GEAR + SPEED (exact HTML #dView-0)
   // ========================================================================
-  if (hs.activeView == 0) {
+  if (hs.activeView == 0 && st.type == TYPE_DASH) {
+    canvas.fillRect(0, 12, SCREEN_WIDTH, SCREEN_HEIGHT - 12, COLOR_BG);
+    // Top Shift-Light & RPM Cluster (y=12..126)
+    canvas.drawFastHLine(0, 126, SCREEN_WIDTH, hudCol(COLOR_BORDER, ng));
+    uint16_t pillBg = hudCol(COLOR_SKY, ng);
+    canvas.fillRoundRect(14, 20, 134, 32, 5, pillBg);
+    hudDrawAaText(canvas, FONT_UI_MD, "FREE DASH", 81, 28, COLOR_BG, pillBg, 1);
+
+    char rpmBuf[24];
+    if (hs.evMode) {
+      char kwB[12];
+      formatEvKwCompact(hs, kwB, sizeof(kwB));
+      snprintf(rpmBuf, sizeof(rpmBuf), "%s kW · %u%%", kwB, (unsigned)roundf(hs.evSocPct));
+    } else if (hs.obdOk || hs.demoSimOn) {
+      snprintf(rpmBuf, sizeof(rpmBuf), "%u RPM", (unsigned)hs.rpm);
+    } else {
+      snprintf(rpmBuf, sizeof(rpmBuf), "-- RPM");
+    }
+    hudDrawAaText(canvas, FONT_UI_XL, rpmBuf, 162, 22, hudCol(COLOR_WHITE, ng), COLOR_BG, 0);
+    drawHudStatusBadges(586, 22, hs);
+
+    const uint16_t flashRpmDash = (uint16_t)(hs.redlineRpm * 0.965f);
+    const bool shiftAct = !hs.evMode && (hs.shiftLightsOn || hs.shiftTestTimerSec > 0.0f) &&
+                          (hs.obdOk || hs.demoSimOn || hs.shiftTestTimerSec > 0.0f);
+    const bool inStrobe = shiftAct && (hs.rpm >= flashRpmDash);
+    const bool strobeOn = ((millis() / 160UL) % 2UL) == 0;
+    const uint16_t minRpmSeg = (uint16_t)(hs.redlineRpm * 0.32f);
+    float segRatio = hs.evMode
+                         ? constrain(fabsf(hs.evPowerKw) / max(40.0f, (float)hs.evMaxDriveKw), 0.0f, 1.0f)
+                         : ((hs.obdOk || hs.demoSimOn)
+                                ? constrain((float)((int)hs.rpm - (int)minRpmSeg) /
+                                                (float)max(1, (int)flashRpmDash - (int)minRpmSeg),
+                                            0.0f, 1.0f)
+                                : 0.0f);
+    int litSegs = (int)roundf(segRatio * 12.0f);
+    for (int s = 0; s < 12; s++) {
+      int sx = 14 + s * 48;
+      uint16_t sCol = COLOR_PANEL;
+      uint16_t sBrd = COLOR_BORDER;
+      if (inStrobe && strobeOn) {
+        sCol = COLOR_RED;
+        sBrd = COLOR_WHITE;
+      } else if (!inStrobe && s < litSegs) {
+        sCol = hs.evMode ? COLOR_SKY : ((s < 5) ? COLOR_EMERALD : ((s < 9) ? COLOR_YELLOW : COLOR_RED));
+        sBrd = sCol;
+      }
+      canvas.fillRoundRect(sx, 66, 42, 44, 5, hudCol(sCol, ng));
+      canvas.drawRoundRect(sx, 66, 42, 44, 5, hudCol(sBrd, ng));
+    }
+
+    // Main Split: Left Giant Gear (x=0..248), Right Giant Speed (x=250..600)
+    canvas.drawFastVLine(248, 126, SCREEN_HEIGHT - 126, hudCol(COLOR_BORDER, ng));
+    uint16_t gBg = (inStrobe && strobeOn) ? hudCol(COLOR_RED, ng) : COLOR_BG;
+    if (inStrobe && strobeOn) {
+      canvas.fillRect(0, 127, 248, SCREEN_HEIGHT - 127, gBg);
+    }
+    hudDrawAaText(canvas, FONT_UI_LG, hs.evMode ? "PWR kW" : "GEAR", 18, 138,
+                  hudCol((inStrobe && strobeOn) ? COLOR_WHITE : COLOR_GRAY, ng), gBg, 0);
+    if (inStrobe) {
+      hudDrawAaText(canvas, FONT_UI_MD, "SHIFT!", 232, 140,
+                    hudCol(COLOR_WHITE, ng), gBg, 2);
+    }
+    char gStr[12];
+    if (hs.evMode) {
+      formatEvKwCompact(hs, gStr, sizeof(gStr));
+    } else if (hs.gear == 0) {
+      snprintf(gStr, sizeof(gStr), "N");
+    } else {
+      snprintf(gStr, sizeof(gStr), "%u", (unsigned)hs.gear);
+    }
+    const HudAaFont &gf = hs.evMode ? FONT_NUM_XL : FONT_NUM_HERO;
+    uint16_t gCol = (inStrobe && strobeOn) ? COLOR_WHITE : COLOR_AMBER;
+    hudDrawAaText(canvas, gf, gStr, 124, 174 + (236 - gf.capHeight) / 2,
+                  hudCol(gCol, ng), gBg, 1);
+
+    hudDrawAaText(canvas, FONT_UI_LG, "SPEED", 268, 138, hudCol(COLOR_GRAY, ng), COLOR_BG, 0);
+    hudDrawAaText(canvas, FONT_UI_LG, speedUnitStr(hs.unitsImperial), 582, 138,
+                  hudCol(COLOR_SKY, ng), COLOR_BG, 2);
+    char spdStr[12];
+    snprintf(spdStr, sizeof(spdStr), "%u",
+             (uint32_t)roundf(fmtSpeed(hs.speedKph, hs.unitsImperial)));
+    static const HudAaFont *const dSpdFonts[] = {&FONT_NUM_HERO, &FONT_NUM_XL, &FONT_NUM_LG};
+    const HudAaFont &sf = hudPickFitFont(spdStr, 314, dSpdFonts, 3);
+    hudDrawAaText(canvas, sf, spdStr, 582, 174 + (236 - sf.capHeight) / 2,
+                  hudCol(COLOR_WHITE, ng), COLOR_BG, 2);
+  } else if (hs.activeView == 0) {
     const float pThresh =
         (st.type == TYPE_TRACK) ? 1.0f : ((st.type == TYPE_DRAG) ? 0.2f : 5.0f);
     const bool isFoul = (st.type == TYPE_DRAG && hs.drag.falseStart);
