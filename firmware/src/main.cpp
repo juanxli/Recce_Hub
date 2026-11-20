@@ -1547,22 +1547,34 @@ void updateHardwareLeds(const HUDState &st) {
           setGammaLed(i, 255, 23, 68, 1.0f);
       }
     }
-  } else if (activeStageDef.type == TYPE_DASH && !st.evMode) {
-    // 5b. Free Mode Dashboard: Full 9-LED Progressive F1/GT3 Shift Light Bar
-    uint16_t minRpmDash = (uint16_t)(st.redlineRpm * 0.35f);
+  } else if (activeStageDef.type == TYPE_DASH) {
+    // 5b. Free Mode Dashboard: 9-LED Horizontal RPM Shift Bar
+    //     3 center GREEN [3,4,5], 2 on each side YELLOW [1,2] & [6,7], 1 on each edge RED [0] & [8]
+    uint16_t minRpmDash = (uint16_t)(st.redlineRpm * 0.32f);
     float spanDash = (float)max(1, (int)flashRpm - (int)minRpmDash);
-    float prog9 = constrain(((float)((int)st.rpm - (int)minRpmDash) / spanDash) * 9.0f, 0.0f, 9.0f);
+    float normDash =
+        st.evMode
+            ? constrain(fabsf(st.evPowerKw) / max(40.0f, (float)st.evMaxDriveKw),
+                        0.0f, 1.0f)
+            : ((st.obdOk || st.demoSimOn || st.shiftTestTimerSec > 0.0f)
+                   ? constrain((float)((int)st.rpm - (int)minRpmDash) / spanDash,
+                               0.0f, 1.0f)
+                   : 0.0f);
+    float prog5 = normDash * 5.0f;
     for (int k = 0; k < NUM_TOP_LEDS; k++) {
-      float pwm = constrain(prog9 - (float)k, 0.0f, 1.0f);
+      int dist = abs(k - 4);
+      float pwm = constrain(prog5 - (float)dist, 0.0f, 1.0f);
       if (pwm > 0.04f) {
-        uint8_t lr = (k < 3) ? 0 : 255;
-        uint8_t lg = (k < 3) ? 230 : ((k < 6) ? 234 : 23);
-        uint8_t lb = (k < 3) ? 118 : ((k < 6) ? 0 : 68);
+        const bool isCenterGreen = (k >= 3 && k <= 5);
+        const bool isEdgeRed = (k == 0 || k == 8);
+        uint8_t lr = isCenterGreen ? 0 : 255;
+        uint8_t lg = isCenterGreen ? 230 : (isEdgeRed ? 23 : 234);
+        uint8_t lb = isCenterGreen ? 118 : (isEdgeRed ? 68 : 0);
         setGammaLed((uint8_t)k, lr, lg, lb, pwm);
       }
     }
     if (shiftGateActive) {
-      int litSide = min(7, (int)floorf((prog9 / 9.0f) * 7.0f));
+      int litSide = min(7, (int)floorf(normDash * 7.0f));
       for (int i = 0; i < NUM_SIDE_LEDS; i++) {
         int barIdx = 6 - i;
         if (barIdx < litSide) {
@@ -5416,20 +5428,21 @@ static void renderDisplayScene(const HUDState &hs,
                                                 (float)max(1, (int)flashRpmDash - (int)minRpmSeg),
                                             0.0f, 1.0f)
                                 : 0.0f);
-    int litSegs = (int)roundf(segRatio * 12.0f);
-    for (int s = 0; s < 12; s++) {
-      int sx = 14 + s * 48;
+    float prog5Seg = segRatio * 5.0f;
+    for (int s = 0; s < 9; s++) {
+      int sx = 15 + s * 64;
+      int dist = abs(s - 4);
       uint16_t sCol = COLOR_PANEL;
       uint16_t sBrd = COLOR_BORDER;
       if (inStrobe && strobeOn) {
         sCol = COLOR_RED;
         sBrd = COLOR_WHITE;
-      } else if (!inStrobe && s < litSegs) {
-        sCol = hs.evMode ? COLOR_SKY : ((s < 5) ? COLOR_EMERALD : ((s < 9) ? COLOR_YELLOW : COLOR_RED));
+      } else if (!inStrobe && prog5Seg >= (float)dist + 0.15f) {
+        sCol = (s >= 3 && s <= 5) ? COLOR_EMERALD : ((s == 0 || s == 8) ? COLOR_RED : COLOR_YELLOW);
         sBrd = sCol;
       }
-      canvas.fillRoundRect(sx, 66, 42, 44, 5, hudCol(sCol, ng));
-      canvas.drawRoundRect(sx, 66, 42, 44, 5, hudCol(sBrd, ng));
+      canvas.fillRoundRect(sx, 66, 58, 44, 5, hudCol(sCol, ng));
+      canvas.drawRoundRect(sx, 66, 58, 44, 5, hudCol(sBrd, ng));
     }
 
     // Main Split: Left Giant Gear (x=0..248), Right Giant Speed (x=250..600)

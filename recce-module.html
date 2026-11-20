@@ -1925,7 +1925,7 @@
                             <span id="v0DashShiftTag" class="px-2.5 py-1 bg-zinc-900 border border-zinc-700 text-zinc-300 font-hud text-[22px] font-extrabold leading-none">7000 RED</span>
                           </div>
                         </div>
-                        <div id="v0DashLightsRow" class="w-full h-[42px] grid grid-cols-12 gap-1.5 pt-1"></div>
+                        <div id="v0DashLightsRow" style="grid-template-columns: repeat(9, minmax(0, 1fr));" class="w-full h-[42px] grid grid-cols-9 gap-2 pt-1"></div>
                       </div>
 
                       <div class="w-full h-[322px] shrink-0 grid grid-cols-12 grid-rows-1 bg-black">
@@ -6092,8 +6092,8 @@ window.formatDistanceSpoken = formatDistanceSpoken;
       }
       const dashLightsRow = $('v0DashLightsRow');
       if (dashLightsRow) {
-        dashLightsRow.innerHTML = Array.from({ length: 12 }, (_, i) =>
-          `<div id="dashSeg-${i}" class="h-full rounded border border-zinc-800 bg-zinc-950 transition-all duration-75"></div>`
+        dashLightsRow.innerHTML = Array.from({ length: 9 }, (_, i) =>
+          `<div id="dashSeg-${i}" class="h-full rounded border-2 border-zinc-800 bg-zinc-950 transition-all duration-75"></div>`
         ).join('');
       }
       $('stagesGrid').innerHTML = STAGES.map((st, i) => {
@@ -8198,15 +8198,20 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
       const purpleThresh = getPurpleDeltaThresholdSec(stageForLeds);
       const maxDeltaScale = isTrackDiscipline(stageForLeds) ? 1.5 : 4.5;
 
-      if (isDashLeds && !S.evMode) {
+      if (isDashLeds) {
         const flashRpmDash = S.redlineRpm - getShiftFlashMarginRpm();
-        const minRpmDash = Math.round(S.redlineRpm * 0.35);
+        const minRpmDash = Math.round(S.redlineRpm * 0.32);
         const spanDash = Math.max(1, flashRpmDash - minRpmDash);
-        const prog9 = Math.max(0, Math.min(9, ((S.rpm - minRpmDash) / spanDash) * 9));
+        const normDash = S.evMode
+          ? Math.min(1, Math.abs(S.evPowerKw || 0) / Math.max(40, S.evMaxDriveKw || 160))
+          : ((obdActive() || S.shiftTestTimer > 0) ? Math.max(0, Math.min(1, (S.rpm - minRpmDash) / spanDash)) : 0);
+        const prog5 = normDash * 5.0;
+        // 9 horizontal LEDs: 3 center green [3,4,5], 2 on each side yellow [1,2] & [6,7], 1 on each edge red [0] & [8]
         for (let k = 0; k < 9; k++) {
-          const pwm = Math.max(0, Math.min(1.0, prog9 - k));
+          const dist = Math.abs(k - 4);
+          const pwm = Math.max(0, Math.min(1.0, prog5 - dist));
           if (pwm > 0.04) {
-            const col = k < 3 ? '#00e676' : (k < 6 ? '#ffea00' : '#ff1744');
+            const col = (k >= 3 && k <= 5) ? '#00e676' : ((k === 0 || k === 8) ? '#ff1744' : '#ffea00');
             setLedSlot(`topLed-${k}`, col, pwm);
           }
         }
@@ -8262,7 +8267,7 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
       // ======================================================================
       if (S.evMode) {
         S.shiftBeepFired = false;
-        if (S.hazardFlashTimer <= 0) {
+        if (!isDashLeds && S.hazardFlashTimer <= 0) {
           setLedSlot('topLed-0', null, 0);
           setLedSlot('topLed-8', null, 0);
         }
@@ -8285,8 +8290,10 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
           S.shiftBeepFired = false;
           const p = (S.rpm - S.shiftStartRpm) / Math.max(1, flashRpm - S.shiftStartRpm);
           const col = p < 0.50 ? '#00e676' : '#ffea00'; // Green -> Yellow ONLY before blinking Red
-          setLedSlot('topLed-0', col, 1.0);
-          setLedSlot('topLed-8', col, 1.0);
+          if (!isDashLeds) {
+            setLedSlot('topLed-0', col, 1.0);
+            setLedSlot('topLed-8', col, 1.0);
+          }
 
           if (S.sideLedMode === 'RPM_LADDER') {
             const litCount = Math.min(7, Math.floor(p * 7) + 1);
@@ -8300,7 +8307,7 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
           }
         } else {
           S.shiftBeepFired = false;
-          if (S.hazardFlashTimer <= 0) {
+          if (!isDashLeds && S.hazardFlashTimer <= 0) {
             setLedSlot('topLed-0', null, 0);
             setLedSlot('topLed-8', null, 0);
           }
@@ -8313,7 +8320,7 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
         }
       } else {
         S.shiftBeepFired = false;
-        if (S.hazardFlashTimer <= 0) {
+        if (!isDashLeds && S.hazardFlashTimer <= 0) {
           setLedSlot('topLed-0', null, 0);
           setLedSlot('topLed-8', null, 0);
         }
@@ -8665,20 +8672,19 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
         const minRpmSeg = Math.round(S.redlineRpm * 0.32);
         const segRatio = S.evMode
           ? Math.min(1, Math.abs(S.evPowerKw || 0) / Math.max(40, S.evMaxDriveKw || 160))
-          : (obdActive() ? Math.max(0, Math.min(1, (S.rpm - minRpmSeg) / Math.max(1, flashRpmDash - minRpmSeg))) : 0);
-        const litSegs = Math.round(segRatio * 12);
-        for (let s = 0; s < 12; s++) {
+          : ((obdActive() || S.shiftTestTimer > 0) ? Math.max(0, Math.min(1, (S.rpm - minRpmSeg) / Math.max(1, flashRpmDash - minRpmSeg))) : 0);
+        const prog5Seg = segRatio * 5.0;
+        for (let s = 0; s < 9; s++) {
           const segEl = $(`dashSeg-${s}`);
           if (!segEl) continue;
+          const dist = Math.abs(s - 4);
+          const col = (s >= 3 && s <= 5) ? '#00e676' : ((s === 0 || s === 8) ? '#ff1744' : '#ffea00');
           if (inShiftStrobe) {
             const on = S.shiftFlashOn;
             segEl.style.background = on ? '#ff1744' : '#18181b';
             segEl.style.borderColor = on ? '#ffffff' : '#27272a';
             segEl.style.boxShadow = on ? '0 0 14px #ff1744' : 'none';
-          } else if (s < litSegs) {
-            const col = S.evMode
-              ? (S.longG > 0.03 ? '#00e676' : '#38bdf8')
-              : (s < 5 ? '#00e676' : (s < 9 ? '#ffea00' : '#ff1744'));
+          } else if (prog5Seg >= dist + 0.15) {
             segEl.style.background = col;
             segEl.style.borderColor = col;
             segEl.style.boxShadow = `0 0 10px ${col}88`;
