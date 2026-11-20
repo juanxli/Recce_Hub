@@ -289,25 +289,26 @@ public:
 
     if (S.drag.t60ft <= 0.0f && S.distMeters >= 18.288f) {
       S.drag.t60ft = interpTimeAtDist(18.288f);
-      S.splitTimes[0] = S.drag.t60ft;
     }
     if (S.drag.t330ft <= 0.0f && S.distMeters >= 100.584f) {
       S.drag.t330ft = interpTimeAtDist(100.584f);
-      S.splitTimes[1] = S.drag.t330ft;
     }
     if (S.drag.t1_8th <= 0.0f && S.distMeters >= 201.168f) {
       S.drag.t1_8th = interpTimeAtDist(201.168f);
       S.drag.v1_8thKph = interpSpeedAtDist(201.168f);
-      S.splitTimes[2] = S.drag.t1_8th;
     }
     if (S.drag.t1000ft <= 0.0f && S.distMeters >= 304.800f) {
       S.drag.t1000ft = interpTimeAtDist(304.800f);
-      if (targetDistM <= 500.0f)
-        S.splitTimes[3] = S.drag.t1000ft;
     }
-    if (targetDistM > 500.0f && S.splitTimes[3] <= 0.0f &&
-        S.distMeters >= 402.336f) {
-      S.splitTimes[3] = interpTimeAtDist(402.336f);
+
+    // Align S.splitTimes[0..splitCount-1] 1:1 with st.splitsKm[]
+    // (1/4mi: 60ft, 330ft, 1/8mi, 1000ft, 1/4mi; 1/2mi: 1/8mi, 1/4mi, 1/2mi)
+    const uint8_t maxSplits = min((uint8_t)5, st.splitCount);
+    for (uint8_t i = 0; i + 1 < maxSplits; i++) {
+      float splitM = st.splitsKm[i] * 1000.0f;
+      if (splitM > 0.0f && S.splitTimes[i] <= 0.0f && S.distMeters >= splitM) {
+        S.splitTimes[i] = interpTimeAtDist(splitM);
+      }
     }
 
     if (S.longG < 0.0f && fabsf(S.longG) > S.drag.peakLaunchG) {
@@ -333,6 +334,9 @@ public:
           gpsFinishHit ? max(1.0f, S.distMeters) : targetDistM;
       S.drag.tQuarter = gpsFinishHit ? S.elapsedSec : interpTimeAtDist(finDistM);
       S.drag.trapKph = gpsFinishHit ? S.speedKph : interpSpeedAtDist(finDistM);
+      if (maxSplits > 0) {
+        S.splitTimes[maxSplits - 1] = S.drag.tQuarter;
+      }
       S.elapsedSec = S.drag.tQuarter;
       S.distMeters = finDistM;
       S.drag.slopePct =
@@ -625,30 +629,56 @@ public:
 
   void resetSessionForStage(uint8_t stageIdx) {
     const StageDef st = hudResolveStage(S, stageIdx);
+    const bool isRealFreeTrack =
+        (stageIdx == 0 && st.type == TYPE_TRACK && !S.demoSimOn);
     S.track.stint = STINT_HOT;
     S.track.pitLimiterOn = false;
     S.track.lapHoldSec = 0.0f;
     S.track.lapHoldKind = 0;
     S.track.brakeBoardActive = false;
-    S.track.vminKph = 74.0f;
-    S.track.vmaxKph = 184.0f;
+    S.track.vminKph = 0.0f;
+    S.track.vmaxKph = 0.0f;
+    S.track.vminDelta = 0.0f;
     S.track.cornerVminTemp = 999.0f;
     S.track.inCorner = false;
-    S.track.bestLapSec = (S.bestTimeSec[stageIdx] > 0.0f)
-                             ? S.bestTimeSec[stageIdx]
-                             : st.targetSec;
-    for (int i = 0; i < 3; i++) {
-      S.track.curSec[i] = 0.0f;
-      S.track.curSecState[i] = 0;
-      S.track.bestSec[i] = S.track.bestLapSec / 3.0f;
+    cornerVminDist_ = 0.0f;
+    hasRealRef_ = false;
+    refCount_ = 0;
+    refLapLenM_ = 0.0f;
+
+    if (isRealFreeTrack) {
+      S.track.bestLapSec = 0.0f;
+      S.track.predLapSec = 0.0f;
+      for (int i = 0; i < 3; i++) {
+        S.track.curSec[i] = 0.0f;
+        S.track.curSecState[i] = 0;
+        S.track.bestSec[i] = 0.0f;
+      }
+      resetLapRun();
+    } else {
+      S.track.bestLapSec = (S.bestTimeSec[stageIdx] > 0.0f)
+                               ? S.bestTimeSec[stageIdx]
+                               : st.targetSec;
+      S.track.predLapSec = S.track.bestLapSec;
+      refLapLenM_ = st.lengthKm * 1000.0f;
+      for (int i = 0; i < 3; i++) {
+        S.track.curSec[i] = 0.0f;
+        S.track.curSecState[i] = 0;
+        S.track.bestSec[i] = S.track.bestLapSec / 3.0f;
+      }
+      resetLapRun();
+      seedSyntheticReference(st);
     }
-    resetLapRun();
-    seedSyntheticReference(st);
   }
 
   void resetLapRun() {
     S.track.lastCrossedIdx = -1;
     S.track.brakeBoardActive = false;
+    S.track.inCorner = false;
+    S.track.cornerVminTemp = 999.0f;
+    S.track.predLapSec =
+        (S.track.bestLapSec > 0.0f) ? S.track.bestLapSec : 0.0f;
+    cornerVminDist_ = 0.0f;
     for (int i = 0; i < 3; i++) {
       S.track.curSec[i] = 0.0f;
       S.track.curSecState[i] = 0;
@@ -669,14 +699,18 @@ public:
   }
 
   void armBrakeZoneDemo() {
-    if (hudResolveStage(S).type != TYPE_TRACK)
+    const StageDef st = hudResolveStage(S);
+    if (st.type != TYPE_TRACK)
       return;
     S.demoSimOn = true;
+    if (S.track.bestLapSec <= 0.0f || refCount_ < 2) {
+      resetSessionForStage(S.stageIdx);
+    }
     S.runState = STATE_RUNNING;
     // Place car 155m before Turn 3 Hairpin braking point (matches
     // F1_TURN_STEP_M * 2 + 160 = 520m)
     float brakePointM = 2.0f * 180.0f + 160.0f;
-    if (brakePointM > hudResolveStage(S).lengthKm * 1000.0f - 80.0f)
+    if (brakePointM > st.lengthKm * 1000.0f - 80.0f)
       brakePointM = 160.0f;
     S.distMeters = max(0.0f, brakePointM - 155.0f);
     S.speedKph = 186.0f;
@@ -687,8 +721,46 @@ public:
     S.track.brakeApexGear = 1;
     strncpy(S.track.brakeTurnLabel, "T3 HAIRPIN",
             sizeof(S.track.brakeTurnLabel) - 1);
+    S.track.brakeTurnLabel[sizeof(S.track.brakeTurnLabel) - 1] = '\0';
     S.activeView = 1;
     showHudToast("150m BRAKE ZONE ARMED", COLOR_RED, 1100);
+  }
+
+  void finishPointToPointRun() {
+    const float runTime = max(0.5f, S.elapsedSec);
+    const float runDistM = max(1.0f, S.distMeters);
+    const bool isFirstBaseline = (S.track.bestLapSec <= 0.0f);
+    const bool isBestRun = isFirstBaseline || (runTime < S.track.bestLapSec);
+
+    S.lastFinishSec = runTime;
+    S.lastFinishDelta = isFirstBaseline ? 0.0f : (runTime - S.track.bestLapSec);
+
+    if (!isFirstBaseline && S.track.lastCrossedIdx < 2) {
+      float prevCum = S.splitTimes[1];
+      if (prevCum <= 0.0f)
+        prevCum = S.track.bestLapSec * (2.0f / 3.0f);
+      S.splitTimes[2] = runTime;
+      float secDur = max(0.5f, runTime - prevCum);
+      S.track.curSec[2] = secDur;
+      if (S.track.bestSec[2] <= 0.0f || secDur < S.track.bestSec[2] - 0.02f) {
+        S.track.bestSec[2] = secDur;
+        S.track.curSecState[2] = 2;
+      } else if (secDur <= S.track.bestSec[2] + 0.25f) {
+        S.track.curSecState[2] = 1;
+      } else {
+        S.track.curSecState[2] = 3;
+      }
+    }
+
+    if (isBestRun) {
+      S.track.bestLapSec = runTime;
+      S.bestTimeSec[S.stageIdx] = runTime;
+      appendTraceEndpoint(runDistM, runTime, S.speedKph);
+      commitCurTraceAsReference(runDistM);
+      if (isFirstBaseline) {
+        seedBestSectorsFromRef(runTime);
+      }
+    }
   }
 
   void step(float dt, bool customGateHit = false) {
@@ -710,97 +782,120 @@ public:
       curTrace_[curCount_++] = {S.distMeters, S.elapsedSec, S.speedKph};
     }
 
+    // Dynamic circuit length: once Lap 1 baseline is committed, use its real
+    // driven distance instead of the placeholder Free Stage length.
+    const bool hasBaseline = (S.track.bestLapSec > 0.0f && refCount_ >= 2);
+    float stageLenM =
+        (refLapLenM_ > 1.0f) ? refLapLenM_ : (st.lengthKm * 1000.0f);
+
     // 2. Predictive lap delta against best reference trace in PSRAM
-    if (refCount_ >= 2 && (S.gpsFixOk || S.demoSimOn)) {
+    if (hasBaseline && (S.gpsFixOk || S.demoSimOn)) {
       float refTime = interpolateRefTime(S.distMeters);
       S.deltaSec = S.elapsedSec - refTime;
-      S.track.predLapSec = max(10.0f, S.track.bestLapSec + S.deltaSec);
+      S.track.predLapSec = max(1.0f, S.track.bestLapSec + S.deltaSec);
     } else {
-      S.track.predLapSec = st.targetSec;
+      S.deltaSec = 0.0f;
+      S.track.predLapSec =
+          (S.track.bestLapSec > 0.0f) ? S.track.bestLapSec : 0.0f;
     }
 
-    // 3. Track Apex Vmin / Straight Vmax
+    // 3. Track Apex Vmin / Straight Vmax (zero-seeded; delta vs real ref trace)
     if (fabsf(S.latG) < 0.25f && S.longG <= 0.08f) {
       if (S.speedKph > S.track.vmaxKph)
         S.track.vmaxKph = S.speedKph;
     }
-    if (fabsf(S.latG) >= 0.45f) {
+    if (fabsf(S.latG) >= 0.45f && S.speedKph > 1.0f) {
       S.track.inCorner = true;
-      if (S.speedKph < S.track.cornerVminTemp)
+      if (S.speedKph < S.track.cornerVminTemp) {
         S.track.cornerVminTemp = S.speedKph;
+        cornerVminDist_ = S.distMeters;
+      }
     } else if (S.track.inCorner && fabsf(S.latG) < 0.30f) {
       S.track.inCorner = false;
-      if (S.track.cornerVminTemp < 260.0f) {
+      if (S.track.cornerVminTemp < 260.0f && S.track.cornerVminTemp > 0.0f) {
         S.track.vminKph = roundf(S.track.cornerVminTemp);
-        S.track.vminDelta = S.track.vminKph - 78.0f;
+        if (hasRealRef_ && refCount_ >= 2) {
+          S.track.vminDelta =
+              S.track.vminKph - interpolateRefSpeed(cornerVminDist_);
+        } else {
+          S.track.vminDelta = 0.0f;
+        }
       }
       S.track.cornerVminTemp = 999.0f;
+      cornerVminDist_ = 0.0f;
     }
 
     // 4. 12 Micro-Sectors & S1/S2/S3 Sector Timing (Purple = Best, Green =
-    // Good, Amber = Slower)
-    float stageLenM = st.lengthKm * 1000.0f;
-    int micro =
-        constrain((int)((S.distMeters / max(1.0f, stageLenM)) * 12.0f), 0, 11);
-    for (int m = 0; m <= micro; m++) {
-      if (S.f1MicroSectors[m] == 0) {
-        S.f1MicroSectors[m] =
-            (S.deltaSec <= -1.0f) ? 2 : ((S.deltaSec <= 0.05f) ? 1 : 3);
+    // Good, Amber = Slower) — gated on valid baseline so real Lap 1 never
+    // scores against a placeholder 2km / 60s target.
+    if (hasBaseline) {
+      int micro = constrain(
+          (int)((S.distMeters / max(1.0f, stageLenM)) * 12.0f), 0, 11);
+      for (int m = 0; m <= micro; m++) {
+        if (S.f1MicroSectors[m] == 0) {
+          S.f1MicroSectors[m] =
+              (S.deltaSec <= -1.0f) ? 2 : ((S.deltaSec <= 0.05f) ? 1 : 3);
+        }
       }
-    }
 
-    for (int i = 0; i < 3 && i < st.splitCount; i++) {
-      float splitM = st.splitsKm[i] * 1000.0f;
-      if (S.distMeters >= splitM && S.track.lastCrossedIdx < i) {
-        S.track.lastCrossedIdx = i;
-        float prevCum = (i == 0) ? 0.0f : S.splitTimes[i - 1];
-        if (prevCum <= 0.0f && i > 0)
-          prevCum = S.track.bestLapSec * ((float)i / 3.0f);
-        S.splitTimes[i] = S.elapsedSec;
-        float secDur = max(4.0f, S.elapsedSec - prevCum);
-        S.track.curSec[i] = secDur;
+      for (int i = 0; i < 2; i++) {
+        float splitM = stageLenM * ((float)(i + 1) / 3.0f);
+        if (S.distMeters >= splitM && S.track.lastCrossedIdx < i) {
+          S.track.lastCrossedIdx = i;
+          float prevCum = (i == 0) ? 0.0f : S.splitTimes[i - 1];
+          if (prevCum <= 0.0f && i > 0)
+            prevCum = S.track.bestLapSec * ((float)i / 3.0f);
+          S.splitTimes[i] = S.elapsedSec;
+          float secDur = max(0.5f, S.elapsedSec - prevCum);
+          S.track.curSec[i] = secDur;
 
-        if (secDur < S.track.bestSec[i] - 0.02f) {
-          S.track.bestSec[i] = secDur;
-          S.track.curSecState[i] = 2; // Purple
-          showHudToast("PURPLE SECTOR!", COLOR_PURPLE, 1100);
-        } else if (secDur <= S.track.bestSec[i] + 0.25f) {
-          S.track.curSecState[i] = 1; // Green
-        } else {
-          S.track.curSecState[i] = 3; // Amber
+          if (S.track.bestSec[i] <= 0.0f ||
+              secDur < S.track.bestSec[i] - 0.02f) {
+            S.track.bestSec[i] = secDur;
+            S.track.curSecState[i] = 2; // Purple
+            showHudToast("PURPLE SECTOR!", COLOR_PURPLE, 1100);
+          } else if (secDur <= S.track.bestSec[i] + 0.25f) {
+            S.track.curSecState[i] = 1; // Green
+          } else {
+            S.track.curSecState[i] = 3; // Amber
+          }
         }
       }
     }
 
-    // 5. Auto-detect upcoming Braking Marker Zones along lap (every 180m F1
-    // turn grid: heavy RED zones T1 & T3)
-    static constexpr float F1_TURN_STEP_M = 180.0f;
-    if (!S.track.brakeBoardActive) {
-      for (int t = 0; t < 32; t++) {
-        int modTurn = t % 6;
-        if (modTurn != 0 && modTurn != 2)
-          continue; // Only heavy RED braking zones (T1, T3)
-        float brakeM = (float)t * F1_TURN_STEP_M + 160.0f;
-        if (brakeM >= stageLenM - 80.0f)
-          break;
-        float dTo = brakeM - S.distMeters;
-        if (dTo > 15.0f && dTo <= 155.0f && S.speedKph > 95.0f &&
-            lastMarkerIdx_ != t) {
-          S.track.brakeBoardActive = true;
-          S.track.brakeTargetMeters = brakeM;
-          S.track.brakeApexGear = (modTurn == 0) ? 2 : 1;
-          strncpy(S.track.brakeTurnLabel,
-                  (modTurn == 0) ? "T1 CHICANE" : "T3 HAIRPIN",
-                  sizeof(S.track.brakeTurnLabel) - 1);
-          S.track.brakeTurnLabel[sizeof(S.track.brakeTurnLabel) - 1] = '\0';
-          lastMarkerIdx_ = t;
-          break;
+    // 5. Auto-detect upcoming synthetic Braking Marker Zones (Demo Sim only:
+    // every 180m F1 turn grid, heavy RED zones T1 & T3)
+    if (S.demoSimOn) {
+      static constexpr float F1_TURN_STEP_M = 180.0f;
+      if (!S.track.brakeBoardActive) {
+        for (int t = 0; t < 32; t++) {
+          int modTurn = t % 6;
+          if (modTurn != 0 && modTurn != 2)
+            continue; // Only heavy RED braking zones (T1, T3)
+          float brakeM = (float)t * F1_TURN_STEP_M + 160.0f;
+          if (brakeM >= stageLenM - 80.0f)
+            break;
+          float dTo = brakeM - S.distMeters;
+          if (dTo > 15.0f && dTo <= 155.0f && S.speedKph > 95.0f &&
+              lastMarkerIdx_ != t) {
+            S.track.brakeBoardActive = true;
+            S.track.brakeTargetMeters = brakeM;
+            S.track.brakeApexGear = (modTurn == 0) ? 2 : 1;
+            strncpy(S.track.brakeTurnLabel,
+                    (modTurn == 0) ? "T1 CHICANE" : "T3 HAIRPIN",
+                    sizeof(S.track.brakeTurnLabel) - 1);
+            S.track.brakeTurnLabel[sizeof(S.track.brakeTurnLabel) - 1] = '\0';
+            lastMarkerIdx_ = t;
+            break;
+          }
+        }
+      } else {
+        if (S.distMeters >= S.track.brakeTargetMeters) {
+          S.track.brakeBoardActive = false;
         }
       }
     } else {
-      if (S.distMeters >= S.track.brakeTargetMeters) {
-        S.track.brakeBoardActive = false;
-      }
+      S.track.brakeBoardActive = false;
     }
 
     // 6. Continuous Start/Finish Line Crossing (Lap clock NEVER halts!)
@@ -812,19 +907,45 @@ public:
       float vms = max(2.0f, S.speedKph / 3.6f);
       float overM = customGateHit ? 0.0f : max(0.0f, S.distMeters - stageLenM);
       float overS = min(dt, overM / vms);
-      float lapTime = max(5.0f, S.elapsedSec - overS);
+      float lapTime = max(1.5f, S.elapsedSec - overS);
+      float lapDistM =
+          customGateHit ? max(1.0f, S.distMeters) : max(1.0f, stageLenM);
 
+      const bool isFirstBaseline = (S.track.bestLapSec <= 0.0f);
       S.lastFinishSec = lapTime;
-      S.lastFinishDelta = lapTime - S.track.bestLapSec;
+      S.lastFinishDelta =
+          isFirstBaseline ? 0.0f : (lapTime - S.track.bestLapSec);
       S.track.lapHoldNo = S.lapNum;
       S.track.lapHoldSec = 4.2f;
 
-      bool isBestLap = (lapTime < S.track.bestLapSec);
+      if (!isFirstBaseline && S.track.lastCrossedIdx < 2) {
+        float prevCum = S.splitTimes[1];
+        if (prevCum <= 0.0f)
+          prevCum = S.track.bestLapSec * (2.0f / 3.0f);
+        S.splitTimes[2] = lapTime;
+        float secDur = max(0.5f, lapTime - prevCum);
+        S.track.curSec[2] = secDur;
+        if (S.track.bestSec[2] <= 0.0f ||
+            secDur < S.track.bestSec[2] - 0.02f) {
+          S.track.bestSec[2] = secDur;
+          S.track.curSecState[2] = 2; // Purple
+        } else if (secDur <= S.track.bestSec[2] + 0.25f) {
+          S.track.curSecState[2] = 1; // Green
+        } else {
+          S.track.curSecState[2] = 3; // Amber
+        }
+      }
+
+      bool isBestLap = isFirstBaseline || (lapTime < S.track.bestLapSec);
       if (isBestLap) {
         S.track.bestLapSec = lapTime;
         S.bestTimeSec[S.stageIdx] = lapTime;
         S.track.lapHoldKind = 2; // Purple new best lap!
-        commitCurTraceAsReference();
+        appendTraceEndpoint(lapDistM, lapTime, S.speedKph);
+        commitCurTraceAsReference(lapDistM);
+        if (isFirstBaseline) {
+          seedBestSectorsFromRef(lapTime);
+        }
         AudioEngine::instance().enqueueTone(1950, 120, 0.45f, 2, 60, false);
       } else if (S.lastFinishDelta <= 0.35f) {
         S.track.lapHoldKind = 1; // Green
@@ -838,6 +959,7 @@ public:
       S.lapNum++;
       S.distMeters = overM;
       S.elapsedSec = overS;
+      S.deltaSec = 0.0f;
       for (int i = 0; i < 5; i++)
         S.splitTimes[i] = 0.0f;
       resetLapRun();
@@ -845,7 +967,7 @@ public:
   }
 
   static void renderBrakeMarkerPopup(LGFX_Sprite &c, const HUDState &st = S) {
-    if (!st.track.brakeBoardActive || st.activeView != 1)
+    if (!st.demoSimOn || !st.track.brakeBoardActive || st.activeView != 1)
       return;
     float distLeft = st.track.brakeTargetMeters - st.distMeters;
     if (distLeft <= 0.0f || distLeft > 160.0f)
@@ -886,29 +1008,70 @@ private:
   size_t curCount_ = 0;
   float lastSampleDist_ = -10.0f;
   int8_t lastMarkerIdx_ = -1;
+  float refLapLenM_ = 0.0f;
+  bool hasRealRef_ = false;
+  float cornerVminDist_ = 0.0f;
 
   void seedSyntheticReference(const StageDef &st) {
     if (!refTrace_ || traceCap_ < 2)
       return;
     refCount_ = min((size_t)200, traceCap_);
     float lenM = st.lengthKm * 1000.0f;
-    float tBest = st.targetSec;
+    float tBest = (S.track.bestLapSec > 0.0f) ? S.track.bestLapSec : st.targetSec;
     for (size_t i = 0; i < refCount_; i++) {
       float f = (float)i / (float)(refCount_ - 1);
       refTrace_[i] = {f * lenM, f * tBest, 110.0f};
     }
   }
 
-  void commitCurTraceAsReference() {
-    if (!refTrace_ || !curTrace_ || traceCap_ == 0 || curCount_ < 8)
+  void appendTraceEndpoint(float distM, float timeSec, float speedKph) {
+    if (!curTrace_ || traceCap_ == 0)
+      return;
+    if (curCount_ > traceCap_) {
+      curCount_ = traceCap_;
+    }
+    if (curCount_ == 0) {
+      curTrace_[curCount_++] = {0.0f, 0.0f, speedKph};
+    }
+    if (distM > curTrace_[curCount_ - 1].distM + 0.1f) {
+      if (curCount_ < traceCap_) {
+        curTrace_[curCount_++] = {distM, timeSec, speedKph};
+      } else {
+        curTrace_[traceCap_ - 1] = {distM, timeSec, speedKph};
+      }
+    } else {
+      curTrace_[curCount_ - 1] = {distM, timeSec, speedKph};
+    }
+  }
+
+  void commitCurTraceAsReference(float lapDistM) {
+    if (lapDistM > 1.0f) {
+      refLapLenM_ = lapDistM;
+    }
+    if (!refTrace_ || !curTrace_ || traceCap_ == 0 || curCount_ < 2)
       return;
     size_t copyCount = min(curCount_, traceCap_);
     memcpy(refTrace_, curTrace_, copyCount * sizeof(RefTracePt));
     refCount_ = copyCount;
+    hasRealRef_ = true;
+  }
+
+  void seedBestSectorsFromRef(float lapTime) {
+    if (refCount_ >= 2 && refLapLenM_ > 1.0f) {
+      float t1 = interpolateRefTime(refLapLenM_ * (1.0f / 3.0f));
+      float t2 = interpolateRefTime(refLapLenM_ * (2.0f / 3.0f));
+      S.track.bestSec[0] = max(0.5f, t1);
+      S.track.bestSec[1] = max(0.5f, t2 - t1);
+      S.track.bestSec[2] = max(0.5f, lapTime - t2);
+    } else {
+      for (int i = 0; i < 3; i++) {
+        S.track.bestSec[i] = max(0.5f, lapTime / 3.0f);
+      }
+    }
   }
 
   float interpolateRefTime(float distM) const {
-    if (refCount_ < 2)
+    if (!refTrace_ || refCount_ < 2)
       return 0.0f;
     if (distM <= refTrace_[0].distM)
       return refTrace_[0].timeSec;
@@ -926,5 +1089,26 @@ private:
     float frac = (distM - refTrace_[lo].distM) / dSpan;
     return refTrace_[lo].timeSec +
            frac * (refTrace_[hi].timeSec - refTrace_[lo].timeSec);
+  }
+
+  float interpolateRefSpeed(float distM) const {
+    if (!refTrace_ || refCount_ < 2)
+      return 0.0f;
+    if (distM <= refTrace_[0].distM)
+      return refTrace_[0].speedKph;
+    if (distM >= refTrace_[refCount_ - 1].distM)
+      return refTrace_[refCount_ - 1].speedKph;
+    size_t lo = 0, hi = refCount_ - 1;
+    while (lo + 1 < hi) {
+      size_t mid = (lo + hi) >> 1;
+      if (refTrace_[mid].distM <= distM)
+        lo = mid;
+      else
+        hi = mid;
+    }
+    float dSpan = max(0.01f, refTrace_[hi].distM - refTrace_[lo].distM);
+    float frac = (distM - refTrace_[lo].distM) / dSpan;
+    return refTrace_[lo].speedKph +
+           frac * (refTrace_[hi].speedKph - refTrace_[lo].speedKph);
   }
 };

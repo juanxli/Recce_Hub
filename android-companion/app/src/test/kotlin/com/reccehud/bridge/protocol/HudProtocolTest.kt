@@ -72,10 +72,65 @@ class HudProtocolTest {
   }
 
   @Test
+  fun parseTelemetryPacket_decodesV5IntegerMetersAndHighRange() {
+    fun buildV5(distMetersU16: Int): ByteArray {
+      val pkt = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+      pkt.put('T'.code.toByte())
+      pkt.put('5'.code.toByte())
+      pkt.putShort(1864) // 186.4 km/h
+      pkt.putShort(7100) // 7100 RPM
+      pkt.put(5) // Gear 5
+      pkt.put((0x02 or (2 shl 4) or 0x40).toByte()) // 1/2 Mile Drag (idx=2), RUNNING (2), GPS
+      pkt.putShort(35) // +0.35s
+      pkt.putShort((-110).toShort()) // -1.10G lat
+      pkt.putShort(62) // +0.62G long
+      pkt.put(12) // note #12
+      pkt.put((-5).toByte()) // -5C signed ECT
+      pkt.putShort(distMetersU16.toShort()) // uint16 integer meters (0..65535)
+      pkt.put((0x01 or (2 shl 2)).toByte()) // cam linked + DJI Osmo, unified S/F
+      pkt.put(99)
+      return pkt.array()
+    }
+
+    val mid = HudProtocol.parseTelemetryPacket(buildV5(12450), nowMs = 2000L)
+    assertNotNull(mid)
+    mid!!
+    assertEquals(186.4f, mid.speedKph, 0.01f)
+    assertEquals(7100, mid.rpm)
+    assertEquals(5, mid.gear)
+    assertEquals(2, mid.stageIdx)
+    assertEquals(StageType.DRAG, mid.activeStageType)
+    assertEquals(RunState.RUNNING, mid.runState)
+    assertEquals(0.35f, mid.deltaSec, 0.001f)
+    assertEquals(-1.10f, mid.latG, 0.001f)
+    assertEquals(0.62f, mid.longG, 0.001f)
+    assertEquals(-5, mid.ectC)
+    assertEquals(12450.0f, mid.distMeters, 0.01f)
+    assertEquals(CamProto.DJI_OSMO, mid.camProto)
+    assertEquals(99, mid.seq)
+
+    // Unsigned 16-bit max boundary (65,535 m -> signed Short -1 must decode as +65535.0f)
+    val maxDist = HudProtocol.parseTelemetryPacket(buildV5(65535), nowMs = 2100L)
+    assertNotNull(maxDist)
+    assertEquals(65535.0f, maxDist!!.distMeters, 0.01f)
+
+    // Zero boundary
+    val zeroDist = HudProtocol.parseTelemetryPacket(buildV5(0), nowMs = 2200L)
+    assertNotNull(zeroDist)
+    assertEquals(0.0f, zeroDist!!.distMeters, 0.01f)
+  }
+
+  @Test
   fun parseTelemetryPacket_rejectsInvalidHeaderOrShortLength() {
     assertNull(HudProtocol.parseTelemetryPacket(ByteArray(19)))
     val badHdr = ByteArray(20).apply { this[0] = 'X'.code.toByte(); this[1] = '4'.code.toByte() }
     assertNull(HudProtocol.parseTelemetryPacket(badHdr))
+    val badHdrV5 = ByteArray(20).apply { this[0] = 'X'.code.toByte(); this[1] = '5'.code.toByte() }
+    assertNull(HudProtocol.parseTelemetryPacket(badHdrV5))
+    val badVerLow = ByteArray(20).apply { this[0] = 'T'.code.toByte(); this[1] = '3'.code.toByte() }
+    assertNull(HudProtocol.parseTelemetryPacket(badVerLow))
+    val badVerHigh = ByteArray(20).apply { this[0] = 'T'.code.toByte(); this[1] = '6'.code.toByte() }
+    assertNull(HudProtocol.parseTelemetryPacket(badVerHigh))
   }
 
   private fun buildTestWav(

@@ -628,9 +628,10 @@ public:
             int16_t dCs = (int16_t)constrain((int)roundf(S.deltaSec * 100.0f), -32000, 32000);
             int16_t lat100 = (int16_t)constrain((int)roundf(S.latG * 100.0f), -32000, 32000);
             int16_t lng100 = (int16_t)constrain((int)roundf(S.longG * 100.0f), -32000, 32000);
-            uint16_t dist10 = (uint16_t)min(65535UL, (unsigned long)roundf(max(0.0f, S.distMeters) * 10.0f));
+            float clampedDistM = isfinite(S.distMeters) ? constrain(S.distMeters, 0.0f, 65535.0f) : 0.0f;
+            uint16_t distM = (uint16_t)min(65535UL, (unsigned long)lroundf(clampedDistM));
             pkt[0] = 'T';
-            pkt[1] = '4';
+            pkt[1] = '5';
             pkt[2] = (uint8_t)(spd10 & 0xFF);
             pkt[3] = (uint8_t)(spd10 >> 8);
             pkt[4] = (uint8_t)(S.rpm & 0xFF);
@@ -645,8 +646,8 @@ public:
             pkt[13] = (uint8_t)((uint16_t)lng100 >> 8);
             pkt[14] = S.activePacenoteIdx;
             pkt[15] = (uint8_t)((int8_t)constrain((int)S.ectC, -40, 125));
-            pkt[16] = (uint8_t)(dist10 & 0xFF);
-            pkt[17] = (uint8_t)(dist10 >> 8);
+            pkt[16] = (uint8_t)(distM & 0xFF);
+            pkt[17] = (uint8_t)(distM >> 8);
             const StageDef activeSt = hudResolveStage(S);
         pkt[18] = (uint8_t)((S.cam.state == CAM_LINKED ? 0x01 : 0) |
                             (S.cam.recording ? 0x02 : 0) |

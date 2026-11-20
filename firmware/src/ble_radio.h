@@ -90,7 +90,7 @@ public:
             NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY
         );
         pPhoneTelemChar_->setCallbacks(&charCb_);
-        uint8_t initTelem[20] = { 'T', '4', 0 };
+        uint8_t initTelem[20] = { 'T', '5', 0 };
         pPhoneTelemChar_->setValue(initTelem, sizeof(initTelem));
 
         pPhoneCmdChar_ = phoneSvc->createCharacteristic(

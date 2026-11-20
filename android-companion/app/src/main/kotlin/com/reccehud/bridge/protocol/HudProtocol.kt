@@ -131,7 +131,9 @@ object HudProtocol {
 
   fun parseTelemetryPacket(bytes: ByteArray, nowMs: Long = System.currentTimeMillis()): HudTelemetry? {
     if (bytes.size < 20) return null
-    if (bytes[0] != 'T'.code.toByte() || bytes[1] != '4'.code.toByte()) return null
+    if (bytes[0] != 'T'.code.toByte()) return null
+    val protoVer = bytes[1]
+    if (protoVer != '4'.code.toByte() && protoVer != '5'.code.toByte()) return null
     val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
     val speed10 = buf.getShort(2).toInt() and 0xFFFF
     val rpm = buf.getShort(4).toInt() and 0xFFFF
@@ -142,7 +144,8 @@ object HudProtocol {
     val long100 = buf.getShort(12).toInt()
     val activeNoteIdx = bytes[14].toInt() and 0xFF
     val ectC = bytes[15].toInt() // signed int8
-    val dist10 = buf.getShort(16).toInt() and 0xFFFF
+    val distRaw = buf.getShort(16).toInt() and 0xFFFF
+    val distMeters = if (protoVer == '5'.code.toByte()) distRaw.toFloat() else distRaw / 10f
     val camByte = bytes[18].toInt() and 0xFF
     val seq = bytes[19].toInt() and 0xFF
 
@@ -166,7 +169,7 @@ object HudProtocol {
       longG = long100 / 100f,
       activeNoteIdx = activeNoteIdx,
       ectC = ectC,
-      distMeters = dist10 / 10f,
+      distMeters = distMeters,
       camLinked = (camByte and 0x01) != 0,
       camRecording = (camByte and 0x02) != 0,
       camProto = CamProto.fromCode((camByte ushr 2) and 0x07),

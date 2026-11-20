@@ -957,6 +957,9 @@ static void hudToggleFreeGateModeLocked() {
   S.stageIdx = 0;
   S.freeGateSeparated = !S.freeGateSeparated;
   S.gpsGatePassed = false;
+  if (S.freeStageType == TYPE_TRACK) {
+    TrackProEngine::instance().resetSessionForStage(0);
+  }
   s_saveSettingsReq = true;
   showHudToast(S.freeGateSeparated ? "GATES: SEP START + FIN"
                                    : "GATES: UNIFIED S/F LOOP",
@@ -1011,6 +1014,10 @@ void hudToggleStageFlagLocked(uint8_t idx, bool isFinish) {
       showHudToast(liveGps ? "GPS FINISH FLAG LOCKED" : "SIM FINISH FLAG LOCKED",
                    hudCol(COLOR_CYAN), 1100);
     }
+  }
+  if (idx == 0 && S.freeStageType == TYPE_TRACK &&
+      S.runState != STATE_RUNNING) {
+    TrackProEngine::instance().resetSessionForStage(0);
   }
   s_saveSettingsReq = true;
   AudioEngine::instance().enqueueTone(1550, 26, 0.24f, 1, 0, false);
@@ -2650,13 +2657,7 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           if (gpsTrackSepFinishHit && S.runState == STATE_RUNNING) {
             S.runState = STATE_FINISHED;
             S.resultsTimerSec = 5.5f;
-            S.lastFinishSec = S.elapsedSec;
-            S.lastFinishDelta = S.elapsedSec - S.track.bestLapSec;
-            if (S.bestTimeSec[S.stageIdx] <= 0.0f ||
-                S.elapsedSec < S.bestTimeSec[S.stageIdx]) {
-              S.bestTimeSec[S.stageIdx] = S.elapsedSec;
-              S.track.bestLapSec = S.elapsedSec;
-            }
+            TrackProEngine::instance().finishPointToPointRun();
             AudioEngine::instance().enqueueCue(CUE_FINISH, false);
             hudNotifyCamEvent(CAM_EVT_FINISH);
             hudStopTelemetryLog();
@@ -5569,14 +5570,26 @@ static void renderDisplayScene(const HUDState &hs,
 
     uint8_t sIdx = min((int)hs.stageIdx, (int)STAGE_COUNT - 1);
     float bestS =
-        (hs.bestTimeSec[sIdx] > 0.0f) ? hs.bestTimeSec[sIdx] : st.targetSec;
-    char metaStr[64];
+        (st.type == TYPE_TRACK)
+            ? hs.track.bestLapSec
+            : ((hs.bestTimeSec[sIdx] > 0.0f) ? hs.bestTimeSec[sIdx]
+                                             : st.targetSec);
+    float predS = (st.type == TYPE_TRACK)
+                      ? hs.track.predLapSec
+                      : max(0.0f, st.targetSec + hs.deltaSec);
+    char bestBuf[12], predBuf[12], metaStr[96];
+    if (bestS > 0.0f)
+      snprintf(bestBuf, sizeof(bestBuf), "%.2fs", bestS);
+    else
+      snprintf(bestBuf, sizeof(bestBuf), "--.--");
+    if (predS > 0.0f)
+      snprintf(predBuf, sizeof(predBuf), "%.1fs", predS);
+    else
+      snprintf(predBuf, sizeof(predBuf), "--.-");
     snprintf(metaStr, sizeof(metaStr),
-             "BEST %.2fs  ·  TOP %.0f %s  ·  PRED %.1fs", bestS,
+             "BEST %s  ·  TOP %.0f %s  ·  PRED %s", bestBuf,
              fmtSpeed(hs.topSpeedKph, hs.unitsImperial),
-             speedUnitStr(hs.unitsImperial),
-             st.type == TYPE_TRACK ? hs.track.predLapSec
-                                   : max(0.0f, st.targetSec + hs.deltaSec));
+             speedUnitStr(hs.unitsImperial), predBuf);
     static const HudAaFont *const m1Fonts[] = {&FONT_UI_MD, &FONT_UI_SUB,
                                                &FONT_UI_SM};
     const HudAaFont &mf = hudPickFitFont(metaStr, 580, m1Fonts, 3);
@@ -5795,10 +5808,18 @@ static void renderDisplayScene(const HUDState &hs,
       canvas.fillRoundRect(318, barY, (int)roundf(appr * 266.0f), 14, 4,
                            sevCol);
       if (st.type == TYPE_TRACK) {
-        char ts[32];
-        snprintf(ts, sizeof(ts), "VMIN %.0f · VMAX %.0f",
-                 fmtSpeed(hs.track.vminKph, hs.unitsImperial),
-                 fmtSpeed(hs.track.vmaxKph, hs.unitsImperial));
+        char vminBuf[8], vmaxBuf[8], ts[40];
+        if (hs.track.vminKph > 0.0f)
+          snprintf(vminBuf, sizeof(vminBuf), "%.0f",
+                   fmtSpeed(hs.track.vminKph, hs.unitsImperial));
+        else
+          snprintf(vminBuf, sizeof(vminBuf), "--");
+        if (hs.track.vmaxKph > 0.0f)
+          snprintf(vmaxBuf, sizeof(vmaxBuf), "%.0f",
+                   fmtSpeed(hs.track.vmaxKph, hs.unitsImperial));
+        else
+          snprintf(vmaxBuf, sizeof(vmaxBuf), "--");
+        snprintf(ts, sizeof(ts), "VMIN %s · VMAX %s", vminBuf, vmaxBuf);
         hudDrawAaText(canvas, FONT_UI_SUB, ts, 318, 296,
                       hudCol(COLOR_AMBER, ng), COLOR_BG, 0);
       }
@@ -6538,6 +6559,9 @@ void executeShortTap(uint8_t btnIdx) {
           if (!S.demoSimOn && S.vehSimPreset == VEH_SIM_NORM &&
               !isObdActiveState(S)) {
             S.sensorValidMask = 0;
+          }
+          if (hudResolveStage(S).type == TYPE_TRACK) {
+            TrackProEngine::instance().resetSessionForStage(S.stageIdx);
           }
           break;
         case 1:
@@ -8672,6 +8696,10 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
     mix(1U | ((uint32_t)s.track.lapHoldKind << 1) |
         ((uint32_t)s.track.lapHoldNo << 4));
   }
+  mix((uint32_t)lroundf(s.track.bestLapSec * 100.0f) ^
+      ((uint32_t)lroundf(s.track.predLapSec * 10.0f) << 16));
+  mix((uint32_t)lroundf(s.track.vminKph) ^
+      ((uint32_t)lroundf(s.track.vmaxKph) << 16));
   mix((s.gpsFixOk ? 1U : 0U) | (s.obdOk ? 2U : 0U) |
       (s.vbusPresent ? 4U : 0U) | (s.battPresent ? 8U : 0U) |
       (s.isCharging ? 16U : 0U) | (s.thermalPaused ? 32U : 0U) |

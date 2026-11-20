@@ -483,7 +483,8 @@
       function handleTelemPacket(ev) {
         const dv = ev.target.value;
         if (!dv || dv.byteLength < 20) return;
-        if (dv.getUint8(0) !== 0x54 || dv.getUint8(1) !== 0x34) return;
+        const ver = dv.getUint8(1);
+        if (dv.getUint8(0) !== 0x54 || (ver !== 0x34 && ver !== 0x35)) return;
         const speedKph = dv.getUint16(2, true) / 10;
         const rpm = dv.getUint16(4, true);
         const gear = dv.getUint8(6);
@@ -494,7 +495,8 @@
         const obdOk = (stByte & 0x80) !== 0;
         const deltaSec = dv.getInt16(8, true) / 100;
         const ectC = dv.getInt8(15);
-        const distM = dv.getUint16(16, true) / 10;
+        const distRaw = dv.getUint16(16, true);
+        const distM = ver === 0x35 ? distRaw : distRaw / 10;
         const camByte = dv.getUint8(18);
         const camLink = (camByte & 0x01) !== 0;
         const camRec = (camByte & 0x02) !== 0;
