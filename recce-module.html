@@ -10193,6 +10193,60 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
       $('stage').style.height = `${Math.round(ENC_H * s)}px`;
     }
 
+    let lastFrameMs = performance.now();
+    let lastTelemetryMs = 0;
+    const TELEMETRY_HZ = 25;
+    const TELEMETRY_INTERVAL_MS = 1000 / TELEMETRY_HZ; // 40.0 ms (25Hz MAX-M10S GNSS rate)
+    let hudHz = 25;
+    let hudFrameCount = 0;
+    let hudFpsTimer = 0;
+
+    function mainLoop(nowMs) {
+      requestAnimationFrame(mainLoop);
+      const dt = Math.min(0.1, Math.max(0.001, (nowMs - lastFrameMs) / 1000));
+      lastFrameMs = nowMs;
+
+      // Realistic 25Hz throttle: HUD screen & telemetry update at max 25Hz (40ms)
+      const timeSinceLastTele = nowMs - lastTelemetryMs;
+      const isTeleTick = (timeSinceLastTele >= TELEMETRY_INTERVAL_MS - 0.5);
+
+      if (isTeleTick) {
+        const teleDt = lastTelemetryMs === 0 ? 0.04 : Math.min(0.1, timeSinceLastTele / 1000);
+        lastTelemetryMs = nowMs;
+
+        hudFrameCount++;
+        if (nowMs - hudFpsTimer >= 1000) {
+          hudHz = Math.round((hudFrameCount * 1000) / (nowMs - hudFpsTimer));
+          hudFrameCount = 0;
+          hudFpsTimer = nowMs;
+        }
+
+        if (S.turnSplashTimer > 0) S.turnSplashTimer = Math.max(0, S.turnSplashTimer - teleDt);
+        if (S.lapHoldSec > 0) S.lapHoldSec = Math.max(0, S.lapHoldSec - teleDt);
+
+        if (S.powerPhase === 'BOOT_POST') {
+          S.bootTimerSec += teleDt;
+          if (S.bootTimerSec >= 1.8) {
+            S.powerPhase = 'GNSS_ACQ';
+            S.acqTimerSec = 0;
+            $('powerStep1Boot').classList.add('hidden');
+            $('powerStep2Gnss').classList.remove('hidden');
+          }
+        } else if (S.powerPhase === 'GNSS_ACQ') {
+          S.acqTimerSec += teleDt;
+          const f = Math.min(1, S.acqTimerSec / S.acqDurationSec);
+          S.sats = Math.min(22, Math.round(22 * Math.pow(f, 0.6)));
+          S.hdop = Math.max(0.58, 9.9 - (9.9 - 0.58) * Math.pow(f, 0.6));
+          if (S.acqTimerSec >= S.acqDurationSec) finishGnssLockNow();
+        } else if (S.powerPhase === 'LOCK_FLASH') {
+          S.lockFlashTimerSec += teleDt;
+          if (S.lockFlashTimerSec >= 0.7) {
+            S.powerPhase = 'RUN';
+            if (S.activeView === 2 && isRallyDiscipline()) triggerRallyTurnSplash();
+            else showHudToast(S.gpsFixOk ? `${HW.GNSS_HZ}Hz + AUDIO SYNC READY` : 'NO GPS FIX', S.gpsFixOk ? 'bg-emerald-400 text-slate-950' : 'bg-rose-500 text-black', 1000);
+          }
+        }
+
         if (S.powerPhase === 'RUN' || S.powerPhase === 'LOCK_FLASH') {
           if (S.resultsTimerSec > 0) {
             S.resultsTimerSec = Math.max(0, S.resultsTimerSec - teleDt);
