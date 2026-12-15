@@ -1,0 +1,28 @@
+[16:48:18]
+[GNSS_EMI] txDrv=CAP0 fix=0 used=0/1 cno=21/21 pdop=9.99 hdop=99.99 hAcc=23157.0m ttff=0.0s scr=100% led=100% cons=G0/1,E0/0,B0/0,R0/0 top=[G17:21] rf=(ok=0 jSt=0 jInd=0 noise=0 agc=0 ant=0/0)
+[DIAG] rr=8 rtcR0=5 W0 B0 P0 lastAbn=0/0/0 | vbus=1 battPres=1 battV=4.22 battPct=95 rawPin=4.32 chgMa=850 chgOff=0 | ublox=1 baud=230400 rate=AUTO gMode=ACQ1 pvt=805 pvtHz=1.0 dynG=0.00 fix=0 sats=1 used=0 trk=1 hdop=99.99 pdop=9.99 cno=21/21 ttff=0.0s | imu=(0.00,0.00)G yaw=0.0(0) imuRot=1 dr=0(0.0) vF=0.0 g=(1.00,0.00,0.03) tilt=88.1 | jit=0 cep=0.00 r95=0.00 | cam=(st=6 rec=0 hi=0 gps=0 be82=0) | hw=0x00 | intFree=45840 maxBlk=36852 stkL=2216 stkS=3768 ap=0
+
+[16:48:20]
+[GNSS_EMI] txDrv=CAP0 fix=0 used=0/1 cno=17/17 pdop=9.99 hdop=99.99 hAcc=23212.7m ttff=0.0s scr=100% led=100% cons=G0/1,E0/0,B0/0,R0/0 top=[G17:17] rf=(ok=0 jSt=0 jInd=0 noise=0 agc=0 ant=0/0)
+[DIAG] rr=8 rtcR0=5 W0 B0 P0 lastAbn=0/0/0 | vbus=1 battPres=1 battV=4.21 battPct=95 rawPin=4.30 chgMa=850 chgOff=0 | ublox=1 baud=230400 rate=AUTO gMode=ACQ1 pvt=807 pvtHz=1.0 dynG=0.01 fix=0 sats=1 used=0 trk=1 hdop=99.99 pdop=9.99 cno=17/17 ttff=0.0s | imu=(0.00,0.00)G yaw=0.0(0) imuRot=1 dr=0(0.0) vF=0.0 g=(1.00,0.00,0.03) tilt=88.1 | jit=0 cep=0.00 r95=0.00 | cam=(st=6 rec=0 hi=0 gps=0 be82=0) | hw=0x00 | intFree=45868 maxBlk=36852 stkL=2216 stkS=3768 ap=0
+
+[16:48:24]
+[GNSS_EMI] txDrv=CAP0 fix=0 used=0/2 cno=17/16 pdop=9.99 hdop=99.99 hAcc=23324.1m ttff=0.0s scr=100% led=100% cons=G0/2,E0/0,B0/0,R0/0 top=[G21:17,G17:15] rf=(ok=0 jSt=0 jInd=0 noise=0 agc=0 ant=0/0)
+[DIAG] rr=8 rtcR0=5 W0 B0 P0 lastAbn=0/0/0 | vbus=1 battPres=1 battV=4.21 battPct=95 rawPin=4.30 chgMa=850 chgOff=0 | ublox=1 baud=230400 rate=AUTO gMode=ACQ1 pvt=811 pvtHz=1.0 dynG=0.00 fix=0 sats=2 used=0 trk=2 hdop=99.99 pdop=9.99 cno=17/16 ttff=0.0s | imu=(0.00,0.00)G yaw=0.0(0) imuRot=1 dr=0(0.0) vF=0.0 g=(1.00,0.00,0.03) tilt=88.1 | jit=0 cep=0.00 r95=0.00 | cam=(st=6 rec=0 hi=0 gps=0 be82=0) | hw=0x00 | intFree=45892 maxBlk=36852 stkL=2216 stkS=3768 ap=0
+
+[16:48:26]
+[GNSS_EMI] txDrv=CAP0 fix=0 used=0/0 cno=0/0 pdop=9.99 hdop=99.99 hAcc=23379.8m ttff=0.0s scr=100% led=100% cons=G0/0,E0/0,B0/0,R0/0 top=[-] rf=(ok=0 jSt=0 jInd=0 noise=0 agc=0 ant=0/0)
+[DIAG] rr=8 rtcR0=5 W0 B0 P0 lastAbn=0/0/0 | vbus=1 battPres=1 battV=4.22 battPct=95 rawPin=4.32 chgMa=850 chgOff=0 | ublox=1 baud=230400 rate=AUTO gMode=ACQ1 pvt=813 pvtHz=1.0 dynG=0.00 fix=0 sats=0 used=0 trk=0 hdop=99.99 pdop=9.99 cno=0/0 ttff=0.0s | imu=(0.00,0.00)G yaw=0.0(0) imuRot=1 dr=0(0.0) vF=0.0 g=(1.00,0.00,0.03) tilt=88.0 | jit=0 cep=0.00 r95=0.00 | cam=(st=6 rec=0 hi=0 gps=0 be82=0) | hw=0x00 | intFree=45892 maxBlk=36852 stkL=2216 stkS=3768 ap=0
+
+[16:48:28]
+[GNSS_EMI] txDrv=CAP0 fix=0 used=0/0 cno=0/0 pdop=9.99 hdop=99.99 hAcc=23435.5m ttff=0.0s scr=100% led=100% cons=G0/0,E0/0,B0/0,R0/0 top=[-] rf=(ok=0 jSt=0 jInd=0 noise=0 agc=0 ant=0/0)
+[DIAG] rr=8 rtcR0=5 W0 B0 P0 lastAbn=0/0/0 | vbus=1 battPres=1 battV=4.22 battPct=95 rawPin=4.32 chgMa=800 chgOff=0 | ublox=1 baud=230400 rate=AUTO gMode=ACQ1 pvt=815 pvtHz=1.0 dynG=0.00 fix=0 sats=0 used=0 trk=0 hdop=99.99 pdop=9.99 cno=0/0 ttff=0.0s | imu=(0.00,0.00)G yaw=0.0(0) imuRot=1 dr=0(0.0) vF=0.0 g=(1.00,0.00,0.03) tilt=88.1 | jit=0 cep=0.00 r95=0.00 | cam=(st=6 rec=0 hi=0 gps=0 be82=0) | hw=0x00 | intFree=45892 maxBlk=36852 stkL=2216 stkS=3768 ap=0
+
+[16:48:30]
+[GNSS_EMI] txDrv=CAP0 fix=0 used=0/0 cno=0/0 pdop=9.99 hdop=99.99 hAcc=23491.2m ttff=0.0s scr=100% led=100% cons=G0/0,E0/0,B0/0,R0/0 top=[-] rf=(ok=0 jSt=0 jInd=0 noise=0 agc=0 ant=0/0)
+[DIAG] rr=8 rtcR0=5 W0 B0 P0 lastAbn=0/0/0 | vbus=1 battPres=1 battV=4.22 battPct=95 rawPin=4.30 chgMa=800 chgOff=0 | ublox=1 baud=230400 rate=AUTO gMode=ACQ1 pvt=817 pvtHz=1.0 dynG=0.12 fix=0 sats=0 used=0 trk=0 hdop=99.99 pdop=9.99 cno=0/0 ttff=0.0s | imu=(0.09,-0.05)G yaw=0.0(0) imuRot=1 dr=0(0.0) vF=0.0 g=(0.88,0.09,0.47) tilt=61.7 | jit=0 cep=0.00 r95=0.00 | cam=(st=6 rec=0 hi=0 gps=0 be82=0) | hw=0x00 | intFree=45892 maxBlk=36852 stkL=2216 stkS=3768 ap=0
+
+[16:48:32]
+[GNSS_EMI] txDrv=CAP0 fix=0 used=0/0 cno=0/0 pdop=9.99 hdop=99.99 hAcc=23546.9m ttff=0.0s scr=100% led=100% cons=G0/0,E0/0,B0/0,R0/0 top=[-] rf=(ok=0 jSt=0 jInd=0 noise=0 agc=0 ant=0/0)
+[DIAG] rr=8 rtcR0=5 W0 B0 P0 lastAbn=0/0/0 | vbus=1 battPres=1 battV=4.21 battPct=95 rawPin=4.30 chgMa=800 chgOff=0 | ublox=1 baud=230400 rate=AUTO gMode=ACQ1 pvt=819 pvtHz=1.0 dynG=0.07 fix=0 sats=0 used=0 trk=0 hdop=99.99 pdop=9.99 cno=0/0 ttff=0.0s | imu=(-0.08,-0.03)G yaw=0.0(0) imuRot=1 dr=0(0.0) vF=0.0 g=(0.86,-0.00,0.51) tilt=59.1 | jit=0 cep=0.00 r95=0.00 | cam=(st=6 rec=0 hi=0 gps=0 be82=0) | hw=0x00 | intFree=45892 maxBlk=36852 stkL=2216 stkS=3768 ap=0
+

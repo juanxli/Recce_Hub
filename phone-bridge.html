@@ -329,6 +329,41 @@
         <button type="button" data-cmd="4" data-arg="0" style="grid-column:span 2">🔊 HUD AUDIO MODE</button>
         <button type="button" class="btn-amber" data-cmd="6" data-arg="0">● CAM REC TOGGLE</button>
         <button type="button" class="btn-cyan" data-cmd="7" data-arg="0">★ CAM HILIGHT TAG</button>
+        <button type="button" class="btn-amber" id="btnLockFriends" data-cmd="20" data-arg="1">🔒 LOCK FRIENDS MODE</button>
+        <button type="button" class="btn-emerald" id="btnUnlockFriends" data-cmd="20" data-arg="0">🔓 UNLOCK FRIENDS</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4b. Live GNSS Debug &amp; Satellite C/N0 (G1 · 0xFF12)</h2>
+      <div class="row" style="margin-block-end:8px">
+        <span id="gFix" class="pill">GNSS: WAIT</span>
+        <span id="gRateHz" class="pill">-- Hz</span>
+        <span id="gFriends" class="pill">FRIENDS: OFF</span>
+        <span id="gCep" class="pill">CEP50 -- · R95 --</span>
+      </div>
+      <div class="grid-4">
+        <div class="stat-box">
+          <div class="stat-lbl">HDOP · HACC</div>
+          <div id="gDop" class="stat-val" style="font-size:1.05rem">--</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-lbl">G / E / C / R</div>
+          <div id="gConst" class="stat-val" style="font-size:0.95rem">--</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-lbl">C/N0 · SATS</div>
+          <div id="gCno" class="stat-val" style="font-size:1.05rem">--</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-lbl">ALT · IMUDYN</div>
+          <div id="gAlt" class="stat-val" style="font-size:1.05rem">--</div>
+        </div>
+      </div>
+      <div id="gBars" style="display:flex;align-items:flex-end;gap:3px;height:68px;background:#05080f;border:1px solid var(--border);border-radius:8px;padding:6px;margin-block-start:8px;overflow-x:auto"></div>
+      <div class="grid-2" style="margin-block-start:8px">
+        <button type="button" class="btn-cyan" data-cmd="18" data-arg="255">📡 CYCLE GNSS RATE</button>
+        <button type="button" data-cmd="19" data-arg="0">⌖ RESET JITTER</button>
       </div>
     </section>
 
@@ -360,7 +395,7 @@
       ];
 
       const STAGES = ['FREE STAGE','1/4 DRAG','1/2 DRAG'];
-      const STAGE_TYPES = ['RALLY','TRACK','DRAG'];
+      const STAGE_TYPES = ['RALLY','TRACK','DRAG','DASH'];
       const RUN_STATES = ['IDLE','COUNTDOWN','RUNNING','FINISHED'];
 
       let bleDev = null, chCue = null, chTel = null, chCmd = null;
@@ -496,9 +531,61 @@
         }
       }
 
+      function handleGnssDebugPacket(dv) {
+        if (dv.byteLength < 58) return;
+        const f2 = dv.getUint8(2), f3 = dv.getUint8(3);
+        const ublox = (f2 & 0x01) !== 0, gpsOk = (f2 & 0x02) !== 0, drag25 = (f2 & 0x10) !== 0;
+        const rateMode = (f2 >> 6) & 0x03;
+        const fixType = f3 & 0x0F, friends = (f3 & 0x80) !== 0;
+        const pvtHz = dv.getUint16(4, true) / 10;
+        const hdop = dv.getUint16(6, true) / 100;
+        const hAcc = dv.getUint16(14, true) / 100;
+        const altM = dv.getInt16(20, true) / 10;
+        const used = dv.getUint8(38), trk = dv.getUint8(39);
+        const gpsU = dv.getUint8(40), galU = dv.getUint8(42), bdsU = dv.getUint8(44), gloU = dv.getUint8(46);
+        const cnoMax = dv.getUint8(48), cnoAvg = dv.getUint8(49);
+        const imuG = dv.getUint16(50, true) / 100;
+        const cep50 = dv.getUint16(52, true) / 100, r95 = dv.getUint16(54, true) / 100;
+        const fixNames = { 0: 'NO FIX', 2: '2D FIX', 3: '3D FIX', 4: '3D + DR' };
+        $('gFix').textContent = ublox ? (fixNames[fixType] || 'GNSS') : 'GNSS OFF';
+        $('gFix').style.color = gpsOk ? 'var(--emerald)' : (ublox ? 'var(--amber)' : 'var(--rose)');
+        const rLbl = drag25 ? '25Hz' : (rateMode === 2 ? '18Hz' : (rateMode === 1 ? '10Hz' : 'AUTO'));
+        $('gRateHz').textContent = `${pvtHz.toFixed(1)} Hz (${rLbl})`;
+        $('gFriends').textContent = friends ? 'FRIENDS: LOCKED' : 'FRIENDS: OFF';
+        $('gFriends').style.color = friends ? 'var(--amber)' : 'var(--muted)';
+        $('gCep').textContent = `CEP50 ${cep50.toFixed(2)}m · R95 ${r95.toFixed(2)}m`;
+        $('gDop').textContent = `${hdop.toFixed(2)} · ${hAcc.toFixed(2)}m`;
+        $('gConst').textContent = `${gpsU}/${galU}/${bdsU}/${gloU}`;
+        $('gCno').textContent = `${cnoMax}/${cnoAvg} · ${used}/${trk}`;
+        $('gAlt').textContent = `${altM.toFixed(0)}m · ${imuG.toFixed(2)}g`;
+
+        const nBars = Math.min(dv.getUint8(57), Math.floor((dv.byteLength - 58) / 4));
+        const host = $('gBars');
+        const cols = { 0: '#10b981', 2: '#22d3ee', 3: '#f59e0b', 6: '#c084fc' };
+        host.innerHTML = '';
+        for (let i = 0; i < nBars; i++) {
+          const o = 58 + i * 4;
+          const gid = dv.getUint8(o), cno = dv.getUint8(o + 2), uFlag = (dv.getUint8(o + 3) & 0x80) !== 0;
+          const bar = document.createElement('div');
+          bar.style.flex = '1 0 10px';
+          bar.style.maxWidth = '18px';
+          bar.style.height = `${Math.max(8, Math.min(100, (cno / 55) * 100))}%`;
+          bar.style.background = cols[gid] || '#94a3b8';
+          bar.style.opacity = uFlag ? '1' : '0.35';
+          bar.style.borderRadius = '3px 3px 0 0';
+          bar.title = `GNSS=${gid} SV=${dv.getUint8(o + 1)} C/N0=${cno}`;
+          host.appendChild(bar);
+        }
+      }
+
       function handleTelemPacket(ev) {
         const dv = ev.target.value;
-        if (!dv || dv.byteLength < 20) return;
+        if (!dv || dv.byteLength < 2) return;
+        if (dv.getUint8(0) === 0x47 && dv.getUint8(1) === 0x31) {
+          handleGnssDebugPacket(dv);
+          return;
+        }
+        if (dv.byteLength < 20) return;
         const ver = dv.getUint8(1);
         if (dv.getUint8(0) !== 0x54 || (ver !== 0x34 && ver !== 0x35)) return;
         const speedKph = dv.getUint16(2, true) / 10;

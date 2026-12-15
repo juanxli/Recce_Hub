@@ -1473,6 +1473,198 @@
         border-color: Highlight;
       }
     }
+
+    /* Setup 6-column grid (supports 2 tiles/row on rows 0-4, full width volume on row 5, 3 tiles on row 6) */
+    #menuPaneSetup {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      grid-template-rows: repeat(7, minmax(0, 1fr));
+      gap: 0.375rem;
+    }
+    #menuPaneSetup.hidden {
+      display: none;
+    }
+    .setup-span-3 { grid-column: span 3 / span 3; }
+    .setup-span-6 { grid-column: span 6 / span 6; }
+    .setup-span-2 { grid-column: span 2 / span 2; }
+
+    /* In-screen Pit Hub (Drivers / Tracks / Sheets Sync) */
+    #pitOverlayModal {
+      z-index: 46;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      height: 450px;
+      width: 600px;
+    }
+    #pitOverlayModal.hidden {
+      display: none;
+    }
+    #pitHdrBar {
+      height: 44px;
+      flex: none;
+    }
+    #pitBody {
+      height: 346px;
+      flex: none;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      overflow: hidden;
+    }
+    #pitBody.pit-kb-mode {
+      height: 406px;
+    }
+    #pitFootBar {
+      height: 60px;
+      flex: none;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.5rem;
+    }
+    #pitFootBar.hidden {
+      display: none;
+    }
+    .pit-kb-wrap {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      flex: 1 1 0%;
+      min-height: 0;
+      gap: 5px;
+    }
+    .pit-kb-fields {
+      display: grid;
+      grid-template-columns: minmax(0, 2.3fr) minmax(0, 1fr);
+      gap: 8px;
+      height: 52px;
+      flex: none;
+    }
+    .pit-kb-row-10 {
+      display: grid;
+      grid-template-columns: repeat(10, minmax(0, 1fr));
+      gap: 4px;
+      height: 50px;
+      flex: none;
+    }
+    .pit-kb-row-9 {
+      display: grid;
+      grid-template-columns: repeat(9, minmax(0, 1fr));
+      gap: 4px;
+      padding: 0 10px;
+      height: 52px;
+      flex: none;
+    }
+    .pit-kb-row-bot {
+      display: grid;
+      grid-template-columns: repeat(7, minmax(0, 1fr)) 2.35fr;
+      gap: 4px;
+      height: 52px;
+      flex: none;
+    }
+    .pit-kb-actions {
+      display: grid;
+      grid-template-columns: 1.15fr 0.95fr 1.9fr 1.6fr;
+      gap: 6px;
+      height: 58px;
+      flex: none;
+    }
+    .pit-kb-key {
+      border-radius: 6px;
+      border: 1.5px solid #3f3f46;
+      background: #18181b;
+      color: #ffffff;
+      font-family: 'Chakra Petch', sans-serif;
+      font-weight: 800;
+      font-size: 21px;
+      line-height: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      user-select: none;
+    }
+    .pit-kb-key:hover {
+      border-color: #71717a;
+      background: #27272a;
+    }
+    .pit-kb-key:active {
+      transform: scale(0.96);
+    }
+    .pit-kb-key-foc {
+      border-color: #22d3ee !important;
+      background: rgba(8, 51, 68, 0.72) !important;
+      box-shadow: 0 0 0 1px #22d3ee;
+    }
+    .pit-driver-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-rows: repeat(4, minmax(0, 1fr));
+      gap: 0.375rem;
+      flex: 1 1 0%;
+      min-height: 0;
+      padding: 0.375rem 0;
+    }
+    .pit-pill-ok {
+      border: 1px solid rgba(52, 211, 153, 0.72);
+      background-color: rgba(6, 78, 59, 0.65);
+      color: #6ee7b7;
+    }
+    .pit-pill-lock {
+      border: 1px solid rgba(251, 191, 36, 0.72);
+      background-color: rgba(120, 53, 15, 0.6);
+      color: #fcd34d;
+    }
+    .pit-card-act {
+      border-color: #34d399;
+      background-color: rgba(6, 78, 59, 0.45);
+    }
+    .pit-card-foc {
+      border-color: #22d3ee;
+      background-color: rgba(8, 51, 68, 0.45);
+    }
+    .pit-btn-cyan {
+      border: 1px solid #22d3ee;
+      background-color: rgba(8, 51, 68, 0.65);
+      color: #a5f3fc;
+    }
+    .pit-btn-amber {
+      border: 1px solid #fbbf24;
+      background-color: rgba(120, 53, 15, 0.6);
+      color: #fde68a;
+    }
+    .pit-tag-digit {
+      font-size: 42px;
+      line-height: 1;
+    }
+
+    /* Native Modal Dialog for Pit Wi-Fi AP Simulator (192.168.4.1) */
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+    dialog::backdrop {
+      overflow: hidden;
+      overscroll-behavior: contain;
+      background: rgba(2, 6, 23, 0.8);
+      backdrop-filter: blur(2px);
+    }
+    #pitApDialog {
+      max-width: 780px;
+      width: calc(100vw - 24px);
+      max-height: calc(100vh - 24px);
+      background: #090d16;
+      color: #f8fafc;
+      border: 2px solid #22d3ee;
+      border-radius: 12px;
+      padding: 0;
+      margin: auto;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.9);
+      flex-direction: column;
+      overflow: hidden;
+    }
+    #pitApDialog[open] {
+      display: flex;
+    }
   </style>
 </head>
 
@@ -1556,8 +1748,12 @@
         <button type="button" onclick="selectDrivingView(S.activeView + 1)"
           class="px-2.5 py-1 bg-sky-500/20 border border-sky-400 text-sky-200 font-extrabold hover:bg-sky-500/35 rounded transition">VIEW
           (1-5)</button>
-        <button type="button" onclick="openPaddockMenu('STAGES')"
+        <button type="button" id="btnHeaderStages" onclick="openPaddockMenu('STAGES')"
           class="px-2.5 py-1 bg-slate-800 border border-slate-600 text-white font-extrabold hover:bg-slate-700 rounded transition">STAGES</button>
+        <button type="button" id="btnHeaderPitHub" onclick="openPitOverlay('DRIVERS', event)"
+          class="px-2.5 py-1 bg-emerald-500/20 border border-emerald-400 text-emerald-200 font-extrabold hover:bg-emerald-500/35 rounded transition">PIT / DRIVERS</button>
+        <button type="button" id="btnHeaderLangToggle" onclick="toggleUiLang(event)"
+          class="px-2.5 py-1 bg-cyan-500/20 border border-cyan-400 text-cyan-200 font-extrabold hover:bg-cyan-500/35 rounded transition">LANG: EN</button>
         <button type="button" onclick="triggerWrcGateApproach()"
           class="px-2.5 py-1 bg-amber-500/20 border border-amber-400 text-amber-200 font-extrabold hover:bg-amber-500/35 rounded transition">100m
           GATE</button>
@@ -1875,11 +2071,18 @@
                             class="flex-1 min-w-0 whitespace-nowrap overflow-hidden font-hud text-[40px] font-extrabold text-amber-300 leading-none">CREST</span>
                         </div>
                         <div class="flex items-center gap-2 shrink-0">
+                          <button id="v0DriverPill" type="button" onclick="openPitOverlay('DRIVERS', event)"
+                            title="Switch Driver / Stint (Pit Hub)"
+                            class="shrink-0 whitespace-nowrap px-2 py-0.5 rounded pit-pill-ok font-hud text-[18px] font-extrabold leading-none tabular-nums cursor-pointer">[JUA·S1]</button>
                           <span data-cam-slot></span>
                           <span data-batt-slot></span>
                           <span id="v0SplitRefTxt" class="font-hud text-[36px] font-extrabold text-zinc-300 leading-none shrink-0">S1</span>
                         </div>
                       </div>
+
+                      <span id="v0OverallBadge"
+                        style="top: 68px; right: 12px; z-index: 20;"
+                        class="hidden absolute px-2.5 py-0.5 rounded bg-fuchsia-400 text-slate-950 font-hud text-[18px] font-extrabold leading-none shadow-[0_0_12px_#e879f9]">OVERALL!</span>
 
                       <!-- CENTERED MAIN DELTA NUMBER -->
                       <div id="v0DeltaDigits"
@@ -1916,7 +2119,9 @@
                       <div class="w-full h-[116px] shrink-0 border-b-2 border-zinc-900 px-4 py-2.5 flex flex-col justify-between bg-black overflow-hidden">
                         <div style="height: 38px; min-height: 38px; max-height: 38px;" class="w-full shrink-0 flex items-center justify-between gap-2 leading-none whitespace-nowrap overflow-hidden">
                           <div class="flex items-center gap-2.5 shrink-0 whitespace-nowrap">
-                            <span onclick="openPaddockMenu('STAGES', event)" class="shrink-0 whitespace-nowrap px-2.5 py-1 bg-sky-400 text-slate-950 font-hud text-[20px] font-extrabold leading-none cursor-pointer">FREE DASH</span>
+                            <span id="v0FreeDashLbl" onclick="openPaddockMenu('STAGES', event)" class="shrink-0 whitespace-nowrap px-2.5 py-1 bg-sky-400 text-slate-950 font-hud text-[20px] font-extrabold leading-none cursor-pointer">FREE DASH</span>
+                            <button id="v0DashDriverPill" type="button" onclick="openPitOverlay('DRIVERS', event)"
+                              class="shrink-0 whitespace-nowrap px-2 py-1 rounded pit-pill-ok font-hud text-[17px] font-extrabold leading-none tabular-nums cursor-pointer">[JUA·S1]</button>
                             <span id="v0DashRpmTxt" style="font-variant-numeric: tabular-nums;" class="shrink-0 whitespace-nowrap font-hud text-[32px] font-extrabold text-white leading-none tabular-nums">4650 RPM</span>
                           </div>
                           <div class="flex items-center gap-2 shrink-0 whitespace-nowrap">
@@ -1943,7 +2148,7 @@
                         <div onclick="openPaddockMenu('STAGES', event)"
                           class="col-span-7 min-w-0 h-full px-5 py-3 flex flex-col justify-between overflow-hidden cursor-pointer">
                           <div style="height: 32px; min-height: 32px;" class="w-full shrink-0 flex items-center justify-between leading-none whitespace-nowrap">
-                            <span class="text-[26px] font-extrabold text-zinc-400 whitespace-nowrap">SPEED</span>
+                            <span id="v0DashSpeedLbl" class="text-[26px] font-extrabold text-zinc-400 whitespace-nowrap">SPEED</span>
                             <span class="u-speed text-[32px] font-extrabold text-sky-300 whitespace-nowrap">KM/H</span>
                           </div>
                           <span id="v0DashSpeedDigits" style="font-size: 176px; font-variant-numeric: tabular-nums;"
@@ -1975,6 +2180,8 @@
                           class="flex-1 min-w-0 whitespace-nowrap overflow-hidden text-[36px] font-extrabold text-amber-300 tracking-wide">LA
                           BRAGUIA</span>
                         <div class="flex items-center gap-2 shrink-0">
+                          <button id="v1DriverPill" type="button" onclick="openPitOverlay('DRIVERS', event)"
+                            class="shrink-0 whitespace-nowrap px-2 py-0.5 rounded pit-pill-ok font-hud text-[17px] font-extrabold leading-none tabular-nums cursor-pointer">[JUA·S1]</button>
                           <span data-cam-slot></span>
                           <span data-batt-slot></span>
                         </div>
@@ -2553,7 +2760,7 @@
                       class="col-span-2 h-[44px] text-[20px] font-extrabold bg-black text-zinc-200 border-2 border-zinc-700 leading-none">3. DBG</button>
                     <button id="menuTabCam" onclick="openOverlay(false, 'CAM'); event.stopPropagation();"
                       class="col-span-2 h-[44px] text-[19px] font-extrabold bg-cyan-950/70 text-cyan-200 border-2 border-cyan-500/60 leading-none hover:bg-cyan-900">CAM</button>
-                    <button onclick="closePaddockMenu(event)"
+                    <button id="menuTabExit" onclick="closePaddockMenu(event)"
                       class="col-span-2 h-[44px] text-[20px] font-extrabold bg-emerald-400 text-slate-950 leading-none">EXIT</button>
                   </div>
 
@@ -2566,6 +2773,8 @@
                         class="flex-1 min-w-0 truncate text-[22px] font-extrabold text-emerald-400 leading-none">LA
                         BRAGUIA · 43.231N 3.892W</span>
                       <div class="flex items-center gap-2 shrink-0">
+                        <button id="btnMenuPitHub" type="button" onclick="openPitOverlay('DRIVERS', event)"
+                          class="px-2.5 py-1.5 bg-cyan-400 text-slate-950 text-[19px] font-extrabold leading-none cursor-pointer whitespace-nowrap">PIT / DRIVERS</button>
                         <button id="btnMenuDragTree" type="button" onclick="setDragTreeMode(null, event)"
                           class="hidden px-2.5 py-1.5 bg-yellow-400 text-slate-950 text-[19px] font-extrabold leading-none cursor-pointer">TREE: SPT 0.5s</button>
                         <button id="menuStartBtn" type="button" onclick="triggerWrcStartCountdown(event)"
@@ -2579,15 +2788,39 @@
                   </div>
 
                   <div id="menuPaneSetup"
-                    class="hidden h-[334px] shrink-0 px-3 py-2 grid grid-cols-2 grid-rows-7 gap-1.5 bg-black"></div>
+                    class="hidden h-[334px] shrink-0 px-3 py-2 bg-black"></div>
                   <div id="menuPaneDebug"
                     class="hidden h-[334px] shrink-0 px-3 py-2 grid grid-cols-2 grid-rows-7 gap-1.5 bg-black"></div>
 
                   <div
                     class="h-[58px] shrink-0 px-3 bg-black border-t-2 border-zinc-800 flex items-center justify-between text-[22px] font-extrabold text-zinc-200 leading-none">
-                    <button onclick="executeIp67ShortTap(1, event)" class="py-2 px-3 hover:bg-zinc-900 rounded cursor-pointer transition"><strong class="text-emerald-400">BTN 1:</strong> NEXT</button>
-                    <button onclick="executeIp67ShortTap(2, event)" class="py-2 px-3 hover:bg-zinc-900 rounded cursor-pointer transition"><strong class="text-amber-300">BTN 2:</strong> APPLY</button>
-                    <button onclick="executeIp67ShortTap(3, event)" class="py-2 px-3 hover:bg-zinc-900 rounded cursor-pointer transition"><strong class="text-sky-300">BTN 3:</strong> TAB / EXIT</button>
+                    <button id="menuFootBtn1" onclick="executeIp67ShortTap(1, event)" class="py-2 px-3 hover:bg-zinc-900 rounded cursor-pointer transition"><strong class="text-emerald-400">BTN 1:</strong> NEXT</button>
+                    <button id="menuFootBtn2" onclick="executeIp67ShortTap(2, event)" class="py-2 px-3 hover:bg-zinc-900 rounded cursor-pointer transition"><strong class="text-amber-300">BTN 2:</strong> APPLY</button>
+                    <button id="menuFootBtn3" onclick="executeIp67ShortTap(3, event)" class="py-2 px-3 hover:bg-zinc-900 rounded cursor-pointer transition"><strong class="text-sky-300">BTN 3:</strong> TAB / EXIT</button>
+                  </div>
+                </div>
+
+                <!-- PIT HUB OVERLAY (DRIVERS / TRACKS / SHEETS SYNC) -->
+                <div id="pitOverlayModal"
+                  class="hidden absolute inset-0 bg-black flex flex-col justify-between font-tech text-white select-none">
+                  <div id="pitHdrBar" class="shrink-0 px-2 bg-black border-b-2 border-zinc-800 flex items-center gap-1.5">
+                    <button id="pitTabDrivers" type="button" onclick="switchPitTab('DRIVERS', event)"
+                      class="flex-1 h-[34px] text-[18px] font-extrabold bg-emerald-400 text-slate-950 leading-none rounded cursor-pointer whitespace-nowrap overflow-hidden">1. DRIVERS</button>
+                    <button id="pitTabTracks" type="button" onclick="switchPitTab('TRACKS', event)"
+                      class="flex-1 h-[34px] text-[18px] font-extrabold bg-zinc-900 text-zinc-300 border border-zinc-700 leading-none rounded cursor-pointer whitespace-nowrap overflow-hidden">2. TRACKS</button>
+                    <button id="pitTabSync" type="button" onclick="switchPitTab('SYNC', event)"
+                      class="flex-1 h-[34px] text-[18px] font-extrabold bg-zinc-900 text-zinc-300 border border-zinc-700 leading-none rounded cursor-pointer whitespace-nowrap overflow-hidden">3. SYNC</button>
+                    <button id="pitCloseBtn" type="button" onclick="closePitOverlay(event)"
+                      class="px-3 h-[34px] text-[18px] font-extrabold bg-rose-600 text-white leading-none rounded cursor-pointer shrink-0">CLOSE</button>
+                  </div>
+                  <div id="pitBody" class="shrink-0 px-2.5 py-2 bg-black"></div>
+                  <div id="pitFootBar" class="shrink-0 px-2.5 py-2 bg-black border-t-2 border-zinc-800">
+                    <button id="pitFoot0" type="button" onclick="onPitFooterClick(0, event)"
+                      class="h-full px-2 rounded pit-btn-cyan font-extrabold text-[17px] leading-none cursor-pointer whitespace-nowrap overflow-hidden">NEW STINT</button>
+                    <button id="pitFoot1" type="button" onclick="onPitFooterClick(1, event)"
+                      class="h-full px-2 rounded pit-btn-amber font-extrabold text-[17px] leading-none cursor-pointer whitespace-nowrap overflow-hidden">EDIT PROFILE</button>
+                    <button id="pitFoot2" type="button" onclick="onPitFooterClick(2, event)"
+                      class="h-full px-2 rounded border border-emerald-400 bg-emerald-400 text-slate-950 font-extrabold text-[17px] leading-none cursor-pointer whitespace-nowrap overflow-hidden">MARK INLAP</button>
                   </div>
                 </div>
 
@@ -2698,6 +2931,8 @@
                       class="flex-1 h-[36px] bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-extrabold text-[19px] leading-none rounded cursor-pointer">↻ STAGE AGAIN</button>
                     <button id="btnResCountdown" type="button" onclick="dismissStageResults(event); triggerWrcStartCountdown(event);"
                       class="px-3 h-[36px] bg-rose-500 hover:bg-rose-400 text-slate-950 font-extrabold text-[19px] leading-none rounded cursor-pointer">5s START</button>
+                    <button id="btnResSyncSheets" type="button" onclick="triggerSheetsSync(event)"
+                      class="px-3 h-[36px] bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-[18px] leading-none rounded cursor-pointer whitespace-nowrap">SYNC SHEETS</button>
                     <button id="btnResStages" type="button" onclick="dismissStageResults(event); openPaddockMenu('STAGES', event);"
                       class="px-3 h-[36px] bg-zinc-800 hover:bg-zinc-700 text-zinc-100 font-extrabold text-[19px] leading-none rounded cursor-pointer">STAGES</button>
                   </div>
@@ -3027,10 +3262,6 @@
   <!-- ========================================================================= -->
   <!-- JAVASCRIPT MODULE 1: CORE HUD & HARDWARE ENGINE (25Hz GNSS + I2S AUDIO)  -->
   <!-- ========================================================================= -->
-
-  <!-- ========================================================================= -->
-  <!-- JAVASCRIPT MODULE 1: CORE HUD & HARDWARE ENGINE (25Hz GNSS + I2S AUDIO)  -->
-  <!-- ========================================================================= -->
   <script>
     const HW = {
       SCREEN_W_MM: 49.0,
@@ -3104,6 +3335,333 @@
       return 100;
     }
 
+    function readSavedUiLang() {
+      try {
+        const l = localStorage.getItem('hud_ui_lang');
+        return l === 'es' ? 'es' : 'en';
+      } catch (_) {}
+      return 'en';
+    }
+
+    function formatLapTimePrecise(sec) {
+      if (!Number.isFinite(sec) || sec <= 0) return '--:--.---';
+      const totalMs = Math.round(sec * 1000);
+      const mins = Math.floor(totalMs / 60000);
+      const remMs = totalMs % 60000;
+      const secs = Math.floor(remMs / 1000);
+      const ms = remMs % 1000;
+      if (mins > 0) return `${mins}:${String(secs).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+      return `${secs}.${String(ms).padStart(3, '0')}`;
+    }
+
+    function createDefaultTrackSession() {
+      const names = ['JUAN', 'DRIVER 2', 'DRIVER 3', 'DRIVER 4', 'DRIVER 5', 'DRIVER 6', 'DRIVER 7', 'DRIVER 8'];
+      const tags = ['JUA', 'DR2', 'DR3', 'DR4', 'DR5', 'DR6', 'DR7', 'DR8'];
+      return {
+        sessionId: 'S0001',
+        activeDriverIdx: 0,
+        activeStintNum: 1,
+        curLapFlag: 'VALID',
+        overallBestLapSec: 0,
+        overallBestSec: [0, 0, 0],
+        overallBestTag: '---',
+        activeTrackId: 'FREE',
+        drivers: names.map((name, idx) => ({
+          name,
+          tag: tags[idx],
+          stintCount: 1,
+          validLaps: 0,
+          bestLapSec: 0,
+          bestSec: [0, 0, 0]
+        })),
+        tracks: [
+          {"id":"FREE","name":"FREE TRACK","series":"SPAIN,FIA,IMSA,WEC","length_km":2.25,"target_lap_sec":68.9,"sf":{"lat":0,"lon":0,"heading":0,"half_width_m":14},"sectors":[{"lat":0,"lon":0,"target_sec":22.5},{"lat":0,"lon":0,"target_sec":23.2}]},
+          {"id":"ES_JARAMA","name":"CIRCUITO JARAMA","series":"SPAIN","length_km":3.85,"target_lap_sec":102,"sf":{"lat":40.616382,"lon":-3.583874,"heading":162.2,"half_width_m":16},"sectors":[{"lat":40.616118,"lon":-3.585826,"heading":0.2,"half_width_m":16,"target_sec":37.6},{"lat":40.618573,"lon":-3.588379,"heading":142.6,"half_width_m":16,"target_sec":29.8}]},
+          {"id":"ES_CATALUNYA","name":"BARCELONA-CATALUNYA","series":"SPAIN,FIA","length_km":4.657,"target_lap_sec":105,"sf":{"lat":41.570034,"lon":2.261221,"heading":212.3,"half_width_m":16},"sectors":[{"lat":41.568224,"lon":2.25404,"heading":35.8,"half_width_m":16,"target_sec":35.0},{"lat":41.571724,"lon":2.259293,"heading":62.8,"half_width_m":16,"target_sec":35.1}]},
+          {"id":"ES_MADRING","name":"MADRING MADRID F1","series":"SPAIN,FIA","length_km":5.474,"target_lap_sec":112,"sf":{"lat":40.465178,"lon":-3.616887,"heading":260.0,"half_width_m":16},"sectors":[{"lat":40.475753,"lon":-3.62512,"heading":331.4,"half_width_m":16,"target_sec":37.3},{"lat":40.472984,"lon":-3.620888,"heading":90.0,"half_width_m":16,"target_sec":37.4}]},
+          {"id":"ES_MOTORLAND","name":"MOTORLAND ARAGON","series":"SPAIN,FIA","length_km":5.345,"target_lap_sec":116,"sf":{"lat":41.078701,"lon":-0.207168,"heading":128.2,"half_width_m":16},"sectors":[{"lat":41.076425,"lon":-0.194799,"heading":309.7,"half_width_m":16,"target_sec":39.0},{"lat":41.081889,"lon":-0.207383,"heading":192.6,"half_width_m":16,"target_sec":33.9}]},
+          {"id":"ES_JEREZ","name":"CIRCUITO DE JEREZ","series":"SPAIN,FIA","length_km":4.428,"target_lap_sec":104,"sf":{"lat":36.708337,"lon":-6.03419,"heading":293.7,"half_width_m":16},"sectors":[{"lat":36.707582,"lon":-6.031419,"heading":337.2,"half_width_m":16,"target_sec":34.7},{"lat":36.709208,"lon":-6.028828,"heading":97.9,"half_width_m":16,"target_sec":34.7}]},
+          {"id":"ES_VALENCIA","name":"RICARDO TORMO CHESTE","series":"SPAIN,FIA","length_km":4.005,"target_lap_sec":95,"sf":{"lat":39.486049,"lon":-0.628251,"heading":245.1,"half_width_m":16},"sectors":[{"lat":39.487259,"lon":-0.630074,"heading":126.1,"half_width_m":16,"target_sec":31.6},{"lat":39.483843,"lon":-0.630521,"heading":55.3,"half_width_m":16,"target_sec":31.7}]},
+          {"id":"ES_NAVARRA","name":"CIRCUITO DE NAVARRA","series":"SPAIN","length_km":4.313,"target_lap_sec":106,"sf":{"lat":42.560156,"lon":-2.166093,"heading":50.5,"half_width_m":16},"sectors":[{"lat":42.562006,"lon":-2.165276,"heading":262.8,"half_width_m":16,"target_sec":35.3},{"lat":42.558737,"lon":-2.167819,"heading":338.0,"half_width_m":16,"target_sec":35.4}]},
+          {"id":"ES_KOTARR","name":"CIRCUITO KOTARR","series":"SPAIN","length_km":1.774,"target_lap_sec":68.5,"sf":{"lat":41.791347,"lon":-3.583494,"heading":3.8,"half_width_m":14},"sectors":[{"lat":41.791477,"lon":-3.582924,"heading":310.3,"half_width_m":14,"target_sec":22.8},{"lat":41.788867,"lon":-3.581272,"heading":271.7,"half_width_m":14,"target_sec":22.8}]},
+          {"id":"ES_ALBACETE","name":"CIRCUITO ALBACETE","series":"SPAIN","length_km":3.55,"target_lap_sec":94,"sf":{"lat":39.008025,"lon":-1.795485,"heading":336.5,"half_width_m":16},"sectors":[{"lat":39.00579,"lon":-1.795964,"heading":156.5,"half_width_m":16,"target_sec":31.0},{"lat":39.00748,"lon":-1.790595,"heading":336.1,"half_width_m":16,"target_sec":31.4}]},
+          {"id":"ES_CARTAGENA","name":"CIRCUITO CARTAGENA","series":"SPAIN","length_km":3.506,"target_lap_sec":98,"sf":{"lat":37.648697,"lon":-1.032411,"heading":106.9,"half_width_m":16},"sectors":[{"lat":37.644022,"lon":-1.032344,"heading":137.4,"half_width_m":16,"target_sec":32.6},{"lat":37.643343,"lon":-1.034213,"heading":325.7,"half_width_m":16,"target_sec":32.7}]},
+          {"id":"ES_CASTELLOLI","name":"PARCMOTOR CASTELLOLI","series":"SPAIN","length_km":4.14,"target_lap_sec":108,"sf":{"lat":41.58986,"lon":1.690198,"heading":321.9,"half_width_m":16},"sectors":[{"lat":41.592288,"lon":1.689356,"heading":82.7,"half_width_m":16,"target_sec":35.9},{"lat":41.586658,"lon":1.687941,"heading":157.0,"half_width_m":16,"target_sec":36.1}]},
+          {"id":"ES_CALAFAT","name":"CIRCUIT DE CALAFAT","series":"SPAIN","length_km":3.25,"target_lap_sec":91,"sf":{"lat":40.93177,"lon":0.842098,"heading":223.3,"half_width_m":16},"sectors":[{"lat":40.932196,"lon":0.839398,"heading":42.2,"half_width_m":16,"target_sec":30.3},{"lat":40.933663,"lon":0.842274,"heading":144.1,"half_width_m":16,"target_sec":30.4}]},
+          {"id":"ES_MONTEBLANCO","name":"CIRCUITO MONTEBLANCO","series":"SPAIN","length_km":4.432,"target_lap_sec":106,"sf":{"lat":37.359603,"lon":-6.567741,"heading":358.1,"half_width_m":16},"sectors":[{"lat":37.363901,"lon":-6.574296,"heading":138.0,"half_width_m":16,"target_sec":41.0},{"lat":37.362483,"lon":-6.577427,"heading":271.4,"half_width_m":16,"target_sec":33.2}]},
+          {"id":"ES_ASCARI","name":"ASCARI RACE RESORT","series":"SPAIN","length_km":5.425,"target_lap_sec":132,"sf":{"lat":36.824213,"lon":-5.081569,"heading":279.2,"half_width_m":16},"sectors":[{"lat":36.820681,"lon":-5.082022,"heading":296.5,"half_width_m":16,"target_sec":43.9},{"lat":36.825166,"lon":-5.07807,"heading":43.1,"half_width_m":16,"target_sec":44.1}]},
+          {"id":"ES_GUADIX","name":"CIRCUITO DE GUADIX","series":"SPAIN","length_km":3,"target_lap_sec":84,"sf":{"lat":37.400794,"lon":-3.073602,"heading":283.5,"half_width_m":16},"sectors":[{"lat":37.400017,"lon":-3.073742,"heading":290.5,"half_width_m":16,"target_sec":29.5},{"lat":37.402224,"lon":-3.07612,"heading":142.3,"half_width_m":16,"target_sec":23.8}]},
+          {"id":"ES_ALMERIA","name":"CIRCUITO DE ALMERIA","series":"SPAIN","length_km":4.025,"target_lap_sec":102,"sf":{"lat":37.085955,"lon":-2.268123,"heading":278.3,"half_width_m":16},"sectors":[{"lat":37.088888,"lon":-2.266222,"heading":52.8,"half_width_m":16,"target_sec":34.0},{"lat":37.086223,"lon":-2.259669,"heading":76.4,"half_width_m":16,"target_sec":34.1}]},
+          {"id":"WEC_LEMANS","name":"LE MANS LA SARTHE","series":"WEC,FIA","length_km":13.626,"target_lap_sec":220,"sf":{"lat":47.95005,"lon":0.207548,"heading":1.7,"half_width_m":16},"sectors":[{"lat":47.942006,"lon":0.234726,"heading":162.3,"half_width_m":16,"target_sec":72.0},{"lat":47.917318,"lon":0.227359,"heading":297.6,"half_width_m":16,"target_sec":74.0}]},
+          {"id":"WEC_SPA","name":"SPA-FRANCORCHAMPS","series":"FIA,WEC","length_km":7.004,"target_lap_sec":138,"sf":{"lat":50.444251,"lon":5.96502,"heading":330.3,"half_width_m":16},"sectors":[{"lat":50.431031,"lon":5.976987,"heading":230.0,"half_width_m":16,"target_sec":46.0},{"lat":50.429727,"lon":5.963225,"heading":212.5,"half_width_m":16,"target_sec":46.1}]},
+          {"id":"WEC_IMOLA","name":"IMOLA ENZO FERRARI","series":"FIA,WEC","length_km":4.909,"target_lap_sec":102,"sf":{"lat":44.344056,"lon":11.716701,"heading":270.5,"half_width_m":16},"sectors":[{"lat":44.337236,"lon":11.702499,"heading":229.4,"half_width_m":16,"target_sec":34.0},{"lat":44.340744,"lon":11.716094,"heading":89.6,"half_width_m":16,"target_sec":34.1}]},
+          {"id":"WEC_MONZA","name":"AUTODROMO MONZA","series":"FIA,WEC","length_km":5.793,"target_lap_sec":107,"sf":{"lat":45.618975,"lon":9.281223,"heading":5.9,"half_width_m":16},"sectors":[{"lat":45.630635,"lon":9.292246,"heading":77.8,"half_width_m":16,"target_sec":35.6},{"lat":45.620949,"lon":9.284993,"heading":190.1,"half_width_m":16,"target_sec":35.7}]},
+          {"id":"WEC_SILVERST","name":"SILVERSTONE GP","series":"FIA,WEC","length_km":5.891,"target_lap_sec":118,"sf":{"lat":52.07879,"lon":-1.015349,"heading":84.9,"half_width_m":16},"sectors":[{"lat":52.065156,"lon":-1.015272,"heading":209.3,"half_width_m":16,"target_sec":39.3},{"lat":52.072485,"lon":-1.013559,"heading":66.0,"half_width_m":16,"target_sec":39.4}]},
+          {"id":"WEC_PORTIMAO","name":"PORTIMAO ALGARVE","series":"FIA,WEC","length_km":4.653,"target_lap_sec":103,"sf":{"lat":37.232113,"lon":-8.63081,"heading":343.9,"half_width_m":16},"sectors":[{"lat":37.231016,"lon":-8.627963,"heading":6.0,"half_width_m":16,"target_sec":34.3},{"lat":37.228451,"lon":-8.627016,"heading":188.5,"half_width_m":16,"target_sec":34.4}]},
+          {"id":"WEC_NURB_GP","name":"NURBURGRING GP","series":"FIA,WEC","length_km":5.148,"target_lap_sec":115,"sf":{"lat":50.335537,"lon":6.947632,"heading":224.5,"half_width_m":16},"sectors":[{"lat":50.328186,"lon":6.938886,"heading":140.9,"half_width_m":16,"target_sec":38.3},{"lat":50.331596,"lon":6.938643,"heading":320.7,"half_width_m":16,"target_sec":38.4}]},
+          {"id":"WEC_COTA","name":"COTA AUSTIN","series":"FIA,WEC","length_km":5.513,"target_lap_sec":124,"sf":{"lat":30.13176,"lon":-97.639651,"heading":128.3,"half_width_m":16},"sectors":[{"lat":30.136479,"lon":-97.627289,"heading":77.3,"half_width_m":16,"target_sec":41.3},{"lat":30.135758,"lon":-97.63542,"heading":170.7,"half_width_m":16,"target_sec":41.4}]},
+          {"id":"WEC_INTERLAGOS","name":"INTERLAGOS SAO PAULO","series":"FIA,WEC","length_km":4.309,"target_lap_sec":94,"sf":{"lat":-23.703744,"lon":-46.699905,"heading":165.8,"half_width_m":16},"sectors":[{"lat":-23.699452,"lon":-46.694495,"heading":282.3,"half_width_m":16,"target_sec":31.3},{"lat":-23.699216,"lon":-46.698422,"heading":127.2,"half_width_m":16,"target_sec":31.4}]},
+          {"id":"WEC_FUJI","name":"FUJI SPEEDWAY","series":"FIA,WEC","length_km":4.563,"target_lap_sec":99,"sf":{"lat":35.370582,"lon":138.928297,"heading":302.0,"half_width_m":16},"sectors":[{"lat":35.367341,"lon":138.921459,"heading":231.0,"half_width_m":16,"target_sec":33.8},{"lat":35.375081,"lon":138.931508,"heading":51.2,"half_width_m":16,"target_sec":33.0}]},
+          {"id":"WEC_BAHRAIN","name":"BAHRAIN SAKHIR","series":"FIA,WEC","length_km":5.412,"target_lap_sec":118,"sf":{"lat":26.031766,"lon":50.510539,"heading":2.7,"half_width_m":16},"sectors":[{"lat":26.033069,"lon":50.515482,"heading":279.4,"half_width_m":16,"target_sec":39.3},{"lat":26.030274,"lon":50.514518,"heading":32.6,"half_width_m":16,"target_sec":39.5}]},
+          {"id":"WEC_LUSAIL","name":"LUSAIL QATAR","series":"FIA,WEC","length_km":5.419,"target_lap_sec":114,"sf":{"lat":25.489077,"lon":51.449681,"heading":331.3,"half_width_m":16},"sectors":[{"lat":25.494956,"lon":51.453775,"heading":222.3,"half_width_m":16,"target_sec":38.0},{"lat":25.489382,"lon":51.459534,"heading":151.7,"half_width_m":16,"target_sec":38.0}]},
+          {"id":"IMSA_DAYTONA","name":"DAYTONA ROAD COURSE","series":"IMSA","length_km":5.729,"target_lap_sec":106,"sf":{"lat":29.185691,"lon":-81.069698,"heading":202.8,"half_width_m":16},"sectors":[{"lat":29.180242,"lon":-81.068812,"heading":36.1,"half_width_m":16,"target_sec":41.3},{"lat":29.190929,"lon":-81.06766,"heading":240.6,"half_width_m":16,"target_sec":33.8}]},
+          {"id":"IMSA_SEBRING","name":"SEBRING INTL RACEWAY","series":"IMSA,WEC","length_km":6.019,"target_lap_sec":120,"sf":{"lat":27.450223,"lon":-81.354084,"heading":89.8,"half_width_m":16},"sectors":[{"lat":27.452623,"lon":-81.357383,"heading":269.7,"half_width_m":16,"target_sec":40.0},{"lat":27.451728,"lon":-81.347306,"heading":141.2,"half_width_m":16,"target_sec":40.1}]},
+          {"id":"IMSA_LONGBEACH","name":"LONG BEACH STREET","series":"IMSA","length_km":3.167,"target_lap_sec":78,"sf":{"lat":33.765886,"lon":-118.189316,"heading":90.2,"half_width_m":16},"sectors":[{"lat":33.762363,"lon":-118.187063,"heading":235.1,"half_width_m":16,"target_sec":23.4},{"lat":33.76469,"lon":-118.196816,"heading":36.3,"half_width_m":16,"target_sec":29.3}]},
+          {"id":"IMSA_LAGUNA","name":"LAGUNA SECA","series":"IMSA","length_km":3.602,"target_lap_sec":84,"sf":{"lat":36.584231,"lon":-121.753827,"heading":159.0,"half_width_m":16},"sectors":[{"lat":36.583195,"lon":-121.749187,"heading":1.7,"half_width_m":16,"target_sec":28.0},{"lat":36.587339,"lon":-121.755832,"heading":216.3,"half_width_m":16,"target_sec":28.1}]},
+          {"id":"IMSA_DETROIT","name":"DETROIT STREET","series":"IMSA","length_km":2.647,"target_lap_sec":72,"sf":{"lat":42.330946,"lon":-83.035524,"heading":59.8,"half_width_m":16},"sectors":[{"lat":42.331224,"lon":-83.039042,"heading":234.1,"half_width_m":16,"target_sec":22.6},{"lat":42.327776,"lon":-83.042538,"heading":149.9,"half_width_m":16,"target_sec":26.0}]},
+          {"id":"IMSA_WATKINS","name":"WATKINS GLEN INTL","series":"IMSA,FIA","length_km":5.472,"target_lap_sec":105,"sf":{"lat":42.341046,"lon":-76.928835,"heading":3.9,"half_width_m":16},"sectors":[{"lat":42.334523,"lon":-76.920488,"heading":178.1,"half_width_m":16,"target_sec":35.0},{"lat":42.331078,"lon":-76.928055,"heading":355.2,"half_width_m":16,"target_sec":35.1}]},
+          {"id":"IMSA_MOSPORT","name":"CTMP MOSPORT","series":"IMSA","length_km":3.957,"target_lap_sec":76,"sf":{"lat":44.049075,"lon":-78.673597,"heading":153.4,"half_width_m":16},"sectors":[{"lat":44.042724,"lon":-78.673976,"heading":358.8,"half_width_m":16,"target_sec":25.3},{"lat":44.053049,"lon":-78.679805,"heading":55.4,"half_width_m":16,"target_sec":25.4}]},
+          {"id":"IMSA_ROADAMER","name":"ROAD AMERICA","series":"IMSA","length_km":6.515,"target_lap_sec":124,"sf":{"lat":43.804181,"lon":-87.991031,"heading":84.3,"half_width_m":16},"sectors":[{"lat":43.793728,"lon":-87.995262,"heading":8.2,"half_width_m":16,"target_sec":41.3},{"lat":43.794947,"lon":-87.99876,"heading":198.0,"half_width_m":16,"target_sec":41.4}]},
+          {"id":"IMSA_VIR","name":"VIRGINIA INTL RACEWAY","series":"IMSA","length_km":5.263,"target_lap_sec":104,"sf":{"lat":36.56039,"lon":-79.210525,"heading":336.6,"half_width_m":16},"sectors":[{"lat":36.568776,"lon":-79.203175,"heading":94.4,"half_width_m":16,"target_sec":33.4},{"lat":36.555868,"lon":-79.205039,"heading":202.4,"half_width_m":16,"target_sec":39.7}]},
+          {"id":"IMSA_INDY_RC","name":"INDIANAPOLIS ROAD","series":"IMSA,FIA","length_km":3.925,"target_lap_sec":84,"sf":{"lat":39.793155,"lon":-86.238851,"heading":359.4,"half_width_m":16},"sectors":[{"lat":39.798986,"lon":-86.236225,"heading":234.3,"half_width_m":16,"target_sec":28.0},{"lat":39.791211,"lon":-86.231033,"heading":165.2,"half_width_m":16,"target_sec":28.0}]},
+          {"id":"IMSA_ROADATL","name":"ROAD ATLANTA","series":"IMSA","length_km":4.088,"target_lap_sec":79,"sf":{"lat":34.150328,"lon":-83.814124,"heading":122.6,"half_width_m":16},"sectors":[{"lat":34.142113,"lon":-83.815281,"heading":216.1,"half_width_m":16,"target_sec":24.9},{"lat":34.141476,"lon":-83.818414,"heading":352.7,"half_width_m":16,"target_sec":28.0}]},
+          {"id":"IMSA_MIDOHIO","name":"MID-OHIO SPORTS CAR","series":"IMSA","length_km":3.634,"target_lap_sec":82,"sf":{"lat":40.693939,"lon":-82.632047,"heading":175.7,"half_width_m":16},"sectors":[{"lat":40.689304,"lon":-82.638916,"heading":224.8,"half_width_m":16,"target_sec":27.3},{"lat":40.68877,"lon":-82.640139,"heading":14.7,"half_width_m":16,"target_sec":27.4}]},
+          {"id":"FIA_MONACO","name":"CIRCUIT DE MONACO","series":"FIA","length_km":3.337,"target_lap_sec":92,"sf":{"lat":43.739404,"lon":7.427191,"heading":345.4,"half_width_m":16},"sectors":[{"lat":43.737376,"lon":7.426607,"heading":256.7,"half_width_m":16,"target_sec":30.6},{"lat":43.733197,"lon":7.421872,"heading":334.4,"half_width_m":16,"target_sec":30.7}]},
+          {"id":"FIA_RBR","name":"RED BULL RING","series":"FIA","length_km":4.318,"target_lap_sec":88,"sf":{"lat":47.220023,"lon":14.765119,"heading":254.9,"half_width_m":16},"sectors":[{"lat":47.226385,"lon":14.756265,"heading":90.6,"half_width_m":16,"target_sec":29.3},{"lat":47.222156,"lon":14.760058,"heading":122.7,"half_width_m":16,"target_sec":29.4}]},
+          {"id":"FIA_HUNGAROR","name":"HUNGARORING","series":"FIA","length_km":4.381,"target_lap_sec":102,"sf":{"lat":47.58026,"lon":19.245888,"heading":308.5,"half_width_m":16},"sectors":[{"lat":47.585671,"lon":19.249981,"heading":34.3,"half_width_m":16,"target_sec":34.0},{"lat":47.580871,"lon":19.25607,"heading":221.7,"half_width_m":16,"target_sec":34.1}]},
+          {"id":"FIA_ZANDVOORT","name":"CIRCUIT ZANDVOORT","series":"FIA","length_km":4.259,"target_lap_sec":96,"sf":{"lat":52.388408,"lon":4.540491,"heading":22.8,"half_width_m":16},"sectors":[{"lat":52.388607,"lon":4.548231,"heading":56.8,"half_width_m":16,"target_sec":32.0},{"lat":52.38801,"lon":4.547754,"heading":263.1,"half_width_m":16,"target_sec":32.0}]},
+          {"id":"FIA_HOCKENHEIM","name":"HOCKENHEIMRING","series":"FIA","length_km":4.574,"target_lap_sec":98,"sf":{"lat":49.327768,"lon":8.565865,"heading":334.2,"half_width_m":16},"sectors":[{"lat":49.331136,"lon":8.576701,"heading":88.2,"half_width_m":16,"target_sec":32.7},{"lat":49.328744,"lon":8.575708,"heading":221.5,"half_width_m":16,"target_sec":32.7}]},
+          {"id":"FIA_NORDSCHL","name":"NURBURGRING NORDSCHL","series":"FIA","length_km":20.832,"target_lap_sec":465,"sf":{"lat":50.337637,"lon":6.945968,"heading":242.5,"half_width_m":16},"sectors":[{"lat":50.377115,"lon":6.941423,"heading":125.1,"half_width_m":16,"target_sec":152.1},{"lat":50.367408,"lon":7.000367,"heading":217.7,"half_width_m":16,"target_sec":170.7}]},
+          {"id":"FIA_PAULRICARD","name":"CIRCUIT PAUL RICARD","series":"FIA","length_km":5.842,"target_lap_sec":116,"sf":{"lat":43.25202,"lon":5.791571,"heading":307.3,"half_width_m":16},"sectors":[{"lat":43.256528,"lon":5.782995,"heading":110.5,"half_width_m":16,"target_sec":38.6},{"lat":43.249768,"lon":5.803717,"heading":179.8,"half_width_m":16,"target_sec":38.7}]},
+          {"id":"FIA_MAGNYCOURS","name":"MAGNY-COURS","series":"FIA","length_km":4.411,"target_lap_sec":98,"sf":{"lat":46.864076,"lon":3.16371,"heading":51.0,"half_width_m":16},"sectors":[{"lat":46.861313,"lon":3.168436,"heading":195.2,"half_width_m":16,"target_sec":32.6},{"lat":46.86337,"lon":3.166762,"heading":179.4,"half_width_m":16,"target_sec":32.8}]},
+          {"id":"FIA_MUGELLO","name":"MUGELLO CIRCUIT","series":"FIA","length_km":5.245,"target_lap_sec":109,"sf":{"lat":43.997589,"lon":11.371465,"heading":24.1,"half_width_m":16},"sectors":[{"lat":43.995575,"lon":11.374246,"heading":219.3,"half_width_m":16,"target_sec":36.3},{"lat":43.99853,"lon":11.369367,"heading":15.9,"half_width_m":16,"target_sec":36.4}]},
+          {"id":"FIA_MISANO","name":"MISANO WORLD CIRCUIT","series":"FIA","length_km":4.226,"target_lap_sec":96,"sf":{"lat":43.961109,"lon":12.68353,"heading":204.5,"half_width_m":16},"sectors":[{"lat":43.961003,"lon":12.681993,"heading":36.5,"half_width_m":16,"target_sec":29.4},{"lat":43.964521,"lon":12.68406,"heading":67.2,"half_width_m":16,"target_sec":30.3}]},
+          {"id":"FIA_ESTORIL","name":"CIRCUITO ESTORIL","series":"FIA","length_km":4.182,"target_lap_sec":96,"sf":{"lat":38.749017,"lon":-9.393073,"heading":204.4,"half_width_m":16},"sectors":[{"lat":38.748432,"lon":-9.39509,"heading":11.5,"half_width_m":16,"target_sec":32.0},{"lat":38.752968,"lon":-9.396216,"heading":353.2,"half_width_m":16,"target_sec":32.1}]},
+          {"id":"FIA_BRANDS","name":"BRANDS HATCH GP","series":"FIA","length_km":3.916,"target_lap_sec":86,"sf":{"lat":51.357129,"lon":0.263281,"heading":116.0,"half_width_m":16},"sectors":[{"lat":51.3554,"lon":0.262509,"heading":13.8,"half_width_m":16,"target_sec":28.6},{"lat":51.359858,"lon":0.264527,"heading":175.1,"half_width_m":16,"target_sec":29.8}]},
+          {"id":"FIA_MONTREAL","name":"GILLES VILLENEUVE","series":"FIA","length_km":4.361,"target_lap_sec":94,"sf":{"lat":45.501816,"lon":-73.523246,"heading":168.1,"half_width_m":16},"sectors":[{"lat":45.502706,"lon":-73.528153,"heading":319.5,"half_width_m":16,"target_sec":31.3},{"lat":45.51429,"lon":-73.52741,"heading":106.7,"half_width_m":16,"target_sec":31.4}]},
+          {"id":"FIA_MIAMI","name":"MIAMI AUTODROME","series":"FIA","length_km":5.412,"target_lap_sec":114,"sf":{"lat":25.959092,"lon":-80.237371,"heading":121.9,"half_width_m":16},"sectors":[{"lat":25.955866,"lon":-80.241883,"heading":88.3,"half_width_m":16,"target_sec":38.0},{"lat":25.96018,"lon":-80.23145,"heading":272.0,"half_width_m":16,"target_sec":38.1}]},
+          {"id":"FIA_LASVEGAS","name":"LAS VEGAS STRIP","series":"FIA","length_km":6.201,"target_lap_sec":118,"sf":{"lat":36.109904,"lon":-115.161202,"heading":41.6,"half_width_m":16},"sectors":[{"lat":36.121972,"lon":-115.160277,"heading":9.6,"half_width_m":16,"target_sec":39.3},{"lat":36.116538,"lon":-115.172985,"heading":179.6,"half_width_m":16,"target_sec":39.4}]},
+          {"id":"FIA_MEXICO","name":"HERMANOS RODRIGUEZ","series":"FIA","length_km":4.304,"target_lap_sec":95,"sf":{"lat":19.406226,"lon":-99.094338,"heading":98.2,"half_width_m":16},"sectors":[{"lat":19.402546,"lon":-99.083411,"heading":205.4,"half_width_m":16,"target_sec":31.6},{"lat":19.401549,"lon":-99.088859,"heading":278.7,"half_width_m":16,"target_sec":31.8}]},
+          {"id":"FIA_SUZUKA","name":"SUZUKA CIRCUIT","series":"FIA","length_km":5.807,"target_lap_sec":120,"sf":{"lat":34.843344,"lon":136.540283,"heading":140.5,"half_width_m":16},"sectors":[{"lat":34.844156,"lon":136.533555,"heading":219.5,"half_width_m":16,"target_sec":40.0},{"lat":34.847004,"lon":136.522528,"heading":130.2,"half_width_m":16,"target_sec":40.1}]},
+          {"id":"FIA_MELBOURNE","name":"ALBERT PARK MELBOURNE","series":"FIA","length_km":5.278,"target_lap_sec":108,"sf":{"lat":-37.849757,"lon":144.968644,"heading":315.1,"half_width_m":16},"sectors":[{"lat":-37.838396,"lon":144.966904,"heading":68.5,"half_width_m":16,"target_sec":36.0},{"lat":-37.848678,"lon":144.97576,"heading":130.4,"half_width_m":16,"target_sec":36.1}]},
+          {"id":"FIA_SINGAPORE","name":"MARINA BAY SINGAPORE","series":"FIA","length_km":4.94,"target_lap_sec":116,"sf":{"lat":1.291728,"lon":103.864144,"heading":352.3,"half_width_m":16},"sectors":[{"lat":1.293,"lon":103.856122,"heading":298.8,"half_width_m":16,"target_sec":38.6},{"lat":1.289547,"lon":103.854495,"heading":10.8,"half_width_m":16,"target_sec":38.8}]},
+          {"id":"FIA_SHANGHAI","name":"SHANGHAI INTL CIRCUIT","series":"FIA","length_km":5.451,"target_lap_sec":118,"sf":{"lat":31.336835,"lon":121.21838,"heading":256.3,"half_width_m":16},"sectors":[{"lat":31.340325,"lon":121.219533,"heading":25.1,"half_width_m":16,"target_sec":39.3},{"lat":31.341668,"lon":121.223462,"heading":146.5,"half_width_m":16,"target_sec":39.4}]},
+          {"id":"FIA_JEDDAH","name":"JEDDAH CORNICHE","series":"FIA","length_km":6.174,"target_lap_sec":116,"sf":{"lat":21.631053,"lon":39.105076,"heading":341.4,"half_width_m":16},"sectors":[{"lat":21.647407,"lon":39.103102,"heading":358.1,"half_width_m":16,"target_sec":38.6},{"lat":21.635962,"lon":39.10286,"heading":184.2,"half_width_m":16,"target_sec":38.8}]},
+          {"id":"FIA_BAKU","name":"BAKU CITY CIRCUIT","series":"FIA","length_km":6.003,"target_lap_sec":122,"sf":{"lat":40.372688,"lon":49.853247,"heading":67.1,"half_width_m":16},"sectors":[{"lat":40.3693,"lon":49.84183,"heading":168.8,"half_width_m":16,"target_sec":40.6},{"lat":40.362704,"lon":49.834956,"heading":31.9,"half_width_m":16,"target_sec":40.8}]},
+          {"id":"FIA_ABUDHABI","name":"YAS MARINA ABU DHABI","series":"FIA","length_km":5.281,"target_lap_sec":112,"sf":{"lat":24.46997,"lon":54.605463,"heading":82.1,"half_width_m":16},"sectors":[{"lat":24.475058,"lon":54.603875,"heading":198.5,"half_width_m":16,"target_sec":37.3},{"lat":24.463158,"lon":54.608864,"heading":90.8,"half_width_m":16,"target_sec":37.4}]},
+          {"id":"FIA_KYALAMI","name":"KYALAMI GP CIRCUIT","series":"FIA","length_km":4.529,"target_lap_sec":102,"sf":{"lat":-25.998779,"lon":28.069921,"heading":42.0,"half_width_m":16},"sectors":[{"lat":-25.996602,"lon":28.069371,"heading":217.5,"half_width_m":16,"target_sec":34.0},{"lat":-26.000462,"lon":28.061486,"heading":65.7,"half_width_m":16,"target_sec":34.1}]}
+        ],
+        pendingLaps: [],
+        syncedLapsTotal: 0,
+        autoSyncEnabled: true,
+        lastSyncStatus: 'IDLE',
+        config: {
+          wifiSsid: '',
+          wifiPass: '',
+          webhookUrl: '',
+          autoSync: true
+        }
+      };
+    }
+
+    function loadTrackSessionState() {
+      const def = createDefaultTrackSession();
+      try {
+        const raw = localStorage.getItem('hud_track_session_v1');
+        if (!raw) return def;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return def;
+        if (Array.isArray(parsed.drivers) && parsed.drivers.length === 8) {
+          def.drivers = parsed.drivers.map((d, i) => ({
+            name: String((d && d.name) || def.drivers[i].name).slice(0, 15).toUpperCase(),
+            tag: String((d && d.tag) || def.drivers[i].tag).slice(0, 3).toUpperCase().padEnd(3, 'X'),
+            stintCount: Math.max(1, Number(d && d.stintCount) || 1),
+            validLaps: Math.max(0, Number(d && d.validLaps) || 0),
+            bestLapSec: Math.max(0, Number(d && d.bestLapSec) || 0),
+            bestSec: Array.isArray(d && d.bestSec) && d.bestSec.length === 3
+              ? d.bestSec.map((x) => Math.max(0, Number(x) || 0))
+              : [0, 0, 0]
+          }));
+        }
+        if (Array.isArray(parsed.tracks) && parsed.tracks.length > 0) {
+          const byId = new Map(def.tracks.map((t) => [t.id, t]));
+          parsed.tracks.forEach((t) => {
+            if (!t || !t.id || t.id === 'JARAMA') return;
+            if (!byId.has(t.id) || String(t.id).startsWith('CUSTOM')) byId.set(t.id, t);
+          });
+          def.tracks = Array.from(byId.values()).sort((a, b) => {
+            const rank = (x) => (x.id === 'FREE' ? 0 : (String(x.id).startsWith('CUSTOM') ? 1 : 2));
+            const ra = rank(a), rb = rank(b);
+            return ra !== rb ? (ra - rb) : String(a.name || '').localeCompare(String(b.name || ''));
+          });
+        }
+        if (Array.isArray(parsed.pendingLaps)) def.pendingLaps = parsed.pendingLaps.slice(-120);
+        if (parsed.config && typeof parsed.config === 'object') {
+          def.config = {
+            wifiSsid: String(parsed.config.wifiSsid || ''),
+            wifiPass: String(parsed.config.wifiPass || ''),
+            webhookUrl: String(parsed.config.webhookUrl || ''),
+            autoSync: parsed.config.autoSync !== false
+          };
+        }
+        def.activeDriverIdx = Math.max(0, Math.min(7, Number(parsed.activeDriverIdx) || 0));
+        def.activeStintNum = Math.max(1, Number(parsed.activeStintNum) || def.drivers[def.activeDriverIdx].stintCount || 1);
+        def.curLapFlag = ['VALID', 'OUTLAP', 'INLAP', 'INVALID'].includes(parsed.curLapFlag) ? parsed.curLapFlag : 'VALID';
+        def.overallBestLapSec = Math.max(0, Number(parsed.overallBestLapSec) || 0);
+        def.overallBestTag = String(parsed.overallBestTag || '---').slice(0, 3);
+        def.activeTrackId = String(parsed.activeTrackId || 'FREE');
+        def.syncedLapsTotal = Math.max(0, Number(parsed.syncedLapsTotal) || 0);
+        def.autoSyncEnabled = parsed.autoSyncEnabled !== false;
+        def.lastSyncStatus = String(parsed.lastSyncStatus || 'IDLE');
+      } catch (_) {}
+      return def;
+    }
+
+    function saveTrackSessionState() {
+      try {
+        localStorage.setItem('hud_track_session_v1', JSON.stringify(S.trackSession));
+      } catch (_) {}
+    }
+
+    const HUD_I18N = {
+      en: {
+        tabStages: '1. STAGES',
+        tabSetup: '2. SETUP',
+        tabDebug: '3. DBG',
+        exit: 'EXIT',
+        close: 'CLOSE',
+        btnStagesHdr: 'STAGES',
+        btnPitHdr: 'PIT / DRIVERS',
+        btnLangHdr: 'LANG: EN',
+        btnNext: 'NEXT',
+        btnApply: 'APPLY',
+        btnTabExit: 'TAB / EXIT',
+        freeDash: 'FREE DASH',
+        gearLbl: 'GEAR',
+        speedLbl: 'SPEED',
+        pwrKwLbl: 'PWR kW',
+        chronoLbl: 'CHRONO',
+        overallBadge: 'OVERALL!',
+        stageDone: 'STAGE COMPLETE',
+        stageAgain: '↻ STAGE AGAIN',
+        syncSheets: 'SYNC SHEETS',
+        pitTabDrivers: '1. DRIVERS',
+        pitTabTracks: '2. TRACKS',
+        pitTabSync: '3. SYNC',
+        pitNewStint: 'NEW STINT',
+        pitEditProf: 'EDIT PROFILE',
+        pitMarkInlap: 'MARK INLAP',
+        pitInlapOn: 'INLAP: ON',
+        pitSetSf: 'SET S/F HERE',
+        pitRstBests: 'RESET BESTS',
+        pitOpenAp: 'PIT AP (192.168.4.1)',
+        pitAutoOn: 'AUTO-SYNC: ON',
+        pitAutoOff: 'AUTO-SYNC: OFF',
+        lockedMoving: 'LOCKED (>10 KM/H)',
+        driverLbl: 'DRIVER',
+        drvBestLbl: 'DRV BEST',
+        ovrBestLbl: 'OVERALL BEST',
+        stintLbl: 'STINT',
+        lapWord: 'LAPS',
+        save: 'CONFIRM',
+        cancel: 'CANCEL',
+        flashTitle: 'INTERNAL FLASH (LittleFS · NO MICROSD)',
+        pendingLbl: 'PENDING QUEUE',
+        syncedLbl: 'TOTAL SYNCED',
+        webhookLbl: 'APPS SCRIPT WEBHOOK',
+        webhookUnset: 'NOT SET (TAP PIT AP TO CONFIGURE OR TEST DEMO SYNC)',
+        autoSyncDesc: 'Auto-sync pending laps when stationary (< 3 km/h)',
+        langVal: 'ENGLISH (EN)',
+        langToast: 'LANGUAGE: ENGLISH (EN)',
+        noPending: 'NO PENDING LAPS',
+        syncing: 'SYNCING GOOGLE SHEETS...',
+        sfCaptured: 'CUSTOM S/F CAPTURED!',
+        stintStarted: 'NEW STINT STARTED',
+        bestsCleared: 'SESSION BESTS CLEARED',
+        apTitle: 'PIT WI-FI AP PORTAL · 192.168.4.1',
+        apSub: 'SSID: RALLY-HUD-SETUP (rally1234) · Internal Flash LittleFS (/config.json, /drivers.json, /tracks/*.json)',
+        apDriversHdr: '1. 8 DRIVER PROFILES (/drivers.json + NVS)',
+        apSaveDrivers: 'SAVE DRIVERS',
+        apConfigHdr: '2. GOOGLE SHEETS WEBHOOK & PIT WI-FI (/config.json)',
+        apSaveConfig: 'SAVE CONFIG',
+        apTrackHdr: '3. TRACK GATES (/tracks/*.json) & QUEUE (/queue/pending_laps.jsonl)',
+        apExportQueue: 'EXPORT JSONL',
+        apImportTrack: 'ADD TRACK JSON'
+      },
+      es: {
+        tabStages: '1. TRAMOS',
+        tabSetup: '2. AJUSTES',
+        tabDebug: '3. PRUEBAS',
+        exit: 'SALIR',
+        close: 'CERRAR',
+        btnStagesHdr: 'TRAMOS',
+        btnPitHdr: 'BOX / PILOTOS',
+        btnLangHdr: 'IDIOMA: ES',
+        btnNext: 'SIG.',
+        btnApply: 'APLICAR',
+        btnTabExit: 'PEST. / SALIR',
+        freeDash: 'CUADRO LIBRE',
+        gearLbl: 'MARCHA',
+        speedLbl: 'VELOCIDAD',
+        pwrKwLbl: 'POT kW',
+        chronoLbl: 'CRONO',
+        overallBadge: '¡RÉCORD!',
+        stageDone: 'TRAMO COMPLETADO',
+        stageAgain: '↻ REPETIR TRAMO',
+        syncSheets: 'SINC. SHEETS',
+        pitTabDrivers: '1. PILOTOS',
+        pitTabTracks: '2. CIRCUITOS',
+        pitTabSync: '3. SINC.',
+        pitNewStint: 'NUEVA TANDA',
+        pitEditProf: 'EDITAR PERFIL',
+        pitMarkInlap: 'MARCAR INLAP',
+        pitInlapOn: 'INLAP: SÍ',
+        pitSetSf: 'FIJAR S/M AQUÍ',
+        pitRstBests: 'BORRAR RÉCORDS',
+        pitOpenAp: 'AP BOX (192.168.4.1)',
+        pitAutoOn: 'AUTO-SINC: SÍ',
+        pitAutoOff: 'AUTO-SINC: NO',
+        lockedMoving: 'BLOQUEADO (>10 KM/H)',
+        driverLbl: 'PILOTO',
+        drvBestLbl: 'MEJOR PIL.',
+        ovrBestLbl: 'MEJOR ABS.',
+        stintLbl: 'TANDA',
+        lapWord: 'VTAS',
+        save: 'CONFIRMAR',
+        cancel: 'CANCELAR',
+        flashTitle: 'MEMORIA INTERNA (LittleFS · SIN MICROSD)',
+        pendingLbl: 'COLA PENDIENTE',
+        syncedLbl: 'VUELTAS ENVIADAS',
+        webhookLbl: 'WEBHOOK APPS SCRIPT',
+        webhookUnset: 'SIN CONFIGURAR (ABRE AP BOX O PRUEBA SINC. DEMO)',
+        autoSyncDesc: 'Sincronizar automáticamente al estar detenido (< 3 km/h)',
+        langVal: 'ESPAÑOL (ES)',
+        langToast: 'IDIOMA: ESPAÑOL (ES)',
+        noPending: 'SIN VUELTAS PENDIENTES',
+        syncing: 'ENVIANDO A GOOGLE SHEETS...',
+        sfCaptured: '¡META S/M CAPTURADA!',
+        stintStarted: 'NUEVA TANDA INICIADA',
+        bestsCleared: 'RÉCORDS DE SESIÓN BORRADOS',
+        apTitle: 'PORTAL WI-FI DE BOXES · 192.168.4.1',
+        apSub: 'SSID: RALLY-HUD-SETUP (rally1234) · Memoria Interna LittleFS (/config.json, /drivers.json, /tracks/*.json)',
+        apDriversHdr: '1. 8 PERFILES DE PILOTO (/drivers.json + NVS)',
+        apSaveDrivers: 'GUARDAR PILOTOS',
+        apConfigHdr: '2. WEBHOOK GOOGLE SHEETS Y WI-FI BOXES (/config.json)',
+        apSaveConfig: 'GUARDAR CONFIG',
+        apTrackHdr: '3. CIRCUITOS (/tracks/*.json) Y COLA (/queue/pending_laps.jsonl)',
+        apExportQueue: 'EXPORTAR JSONL',
+        apImportTrack: 'AÑADIR CIRCUITO'
+      }
+    };
+
+    const SETUP_LABELS_ES = [
+      '1. FUENTE DATOS', '2. CORTE RPM', '3. TRACCIÓN / EV', '4. TORRES LED',
+      '5. BARRA DELTA', '6. BRILLO PANT.', '7. BRILLO LEDS', '8. UNIDADES',
+      '9. AUDIO / SIL.', '0. MODO NOCHE', 'A. VOLUMEN ALTAVOZ', 'B. HUB BLE >>',
+      'C. IDIOMA', 'D. APAGAR HUD'
+    ];
+    const DBG_LABELS_ES = [
+      '1. FÍSICA DEMO', '2. CERO IMU BMI088', '3. PANEL DEBUG', '4. HUB BLE >>',
+      '5. ÁRBOL / TANDA', '6. SIM. FALLO / DTC', '7. TEST ABS/ESC/TC', '8. BORRAR DTCS',
+      '9. AUDIO + PELIGRO', '0. FRENO 150m/LEDS', 'A. TEST 23-LEDS', 'B. SIM GPS / OBD',
+      'C. CAL. TÁCTIL', 'D. SIM. SALIDA/FIN'
+    ];
+
+    function tr(key) {
+      const lang = (typeof S !== 'undefined' && S.uiLang === 'es') ? 'es' : 'en';
+      return (HUD_I18N[lang] && HUD_I18N[lang][key]) || HUD_I18N.en[key] || key;
+    }
+
     const SETUP_DEFS = [
       ['1. DATA SOURCE', 'text-sky-300', 'BLE OBD+GPS', 'border-zinc-800', 'text-white'],
       ['2. REDLINE RPM', 'text-rose-400', '7000 RPM', 'border-zinc-800', 'text-white'],
@@ -3116,12 +3674,14 @@
       ['9. AUDIO / MUTE', 'text-emerald-400', 'ALL SOUND ON', 'border-zinc-800', 'text-white'],
       ['0. NIGHT STAGE', 'text-amber-400', 'DAY RGB COLOR', 'border-zinc-800', 'text-white'],
       ['A. SPEAKER VOLUME', 'text-emerald-300', '100%', 'border-zinc-800', 'text-white', 'VOLUME_SLIDER'],
-      ['B. BLE OPTIONS >>', 'text-sky-300', 'OBD / PHONE / CAM', 'border-zinc-800', 'text-white'],
-      ['C. POWER OFF HUD', 'text-rose-400', 'SLEEP NOW', 'border-rose-500/70', 'text-rose-400']
+      ['B. BLE HUB >>', 'text-sky-300', 'OBD/PHN/CAM', 'border-zinc-800', 'text-white'],
+      ['C. LANGUAGE', 'text-emerald-400', 'ENGLISH (EN)', 'border-emerald-500/60', 'text-emerald-300'],
+      ['D. POWER OFF', 'text-rose-400', 'SLEEP NOW', 'border-rose-500/70', 'text-rose-400']
     ];
     const SETUP_IDX_VOLUME = 10;
     const SETUP_IDX_BLE = 11;
-    const SETUP_IDX_SLEEP = 12;
+    const SETUP_IDX_LANG = 12;
+    const SETUP_IDX_SLEEP = 13;
 
     const DBG_DEFS = [
       ['1. DEMO PHYSICS', 'text-amber-300', 'ON (BENCH SIM)'],
@@ -3312,6 +3872,22 @@
       history: []
     },
     setupPage: 0,
+    uiLang: readSavedUiLang(),
+    pitOverlayOpen: false,
+    pitTab: 'DRIVERS',
+    pitFocusIdx: 0,
+    driverEditorOpen: false,
+    tagEditPos: 0,
+    editField: 'NAME',
+    editNameDraft: '',
+    editTagDraft: '',
+    kbFocusIdx: 10,
+    overallBadgeTimerSec: 0,
+    _lapMinApexKph: 999,
+    _lapMaxRpm: 0,
+    _lapMaxLatG: 0,
+    _lapMaxLonG: 0,
+    trackSession: loadTrackSessionState(),
     sideLedMode: 'G_METERS', // 'G_METERS' or 'RPM_LADDER' (ICE)
       evMode: false,
       evPresetIdx: 1,
@@ -6096,22 +6672,36 @@ window.formatDistanceSpoken = formatDistanceSpoken;
           `<div id="dashSeg-${i}" class="h-full rounded border-2 border-zinc-800 bg-zinc-950 transition-all duration-75"></div>`
         ).join('');
       }
-      $('stagesGrid').innerHTML = STAGES.map((st, i) => {
-        const badgeCol = st.type === 'TRACK' ? 'text-cyan-300' : (st.type === 'DRAG' ? 'text-yellow-400' : (st.type === 'DASH' ? 'text-sky-300' : 'text-emerald-400'));
-        const spanCls = st.type === 'DASH' ? 'col-span-2 ' : '';
-        const subTxt = st.type === 'DASH'
-          ? 'NORMAL DASHBOARD · GEARS · SHIFT LIGHTS · SPEED'
-          : `${st.lengthKm.toFixed(3)} KM · ${formatTimeShort(st.targetSec)}`;
-        const badgeTxt = st.type === 'DASH' ? 'DASHBOARD' : st.type;
-        return `<button id="stageCard-${i}" onclick="selectStageTrack(${i}, event)" class="${spanCls}px-2.5 py-1.5 text-left border-2 ${i === S.stageIdx ? 'border-emerald-400' : 'border-zinc-800'} bg-black flex flex-col justify-between hover:border-zinc-500 transition">
-          <div class="flex items-center justify-between"><span class="text-[21px] font-extrabold text-white leading-none">${i + 1}. ${st.name}</span><span id="stageBadge-${i}" class="text-[17px] font-extrabold ${badgeCol}">${badgeTxt}</span></div>
-          <div class="text-[18px] font-bold text-zinc-300 leading-none">${subTxt}</div>
-        </button>`;
-      }).join('');
+      window.renderStageCards = () => {
+        const isEs = S.uiLang === 'es';
+        const STAGE_NAMES_ES = [
+          'TRAMO LIBRE',
+          'PISTA LIBRE',
+          'MODO LIBRE · CUADRO',
+          'DRAG 1/4 MILLA',
+          'DRAG 1/2 MILLA'
+        ];
+        $('stagesGrid').innerHTML = STAGES.map((st, i) => {
+          const badgeCol = st.type === 'TRACK' ? 'text-cyan-300' : (st.type === 'DRAG' ? 'text-yellow-400' : (st.type === 'DASH' ? 'text-sky-300' : 'text-emerald-400'));
+          const spanCls = st.type === 'DASH' ? 'col-span-2 ' : '';
+          const nm = isEs ? (STAGE_NAMES_ES[i] || st.name) : st.name;
+          const subTxt = st.type === 'DASH'
+            ? (isEs ? 'CUADRO NORMAL · MARCHAS · LUCES CAMBIO · VEL.' : 'NORMAL DASHBOARD · GEARS · SHIFT LIGHTS · SPEED')
+            : `${st.lengthKm.toFixed(3)} KM · ${formatTimeShort(st.targetSec)}`;
+          const badgeTxt = st.type === 'DASH'
+            ? (isEs ? 'CUADRO' : 'DASHBOARD')
+            : (isEs && st.type === 'TRACK' ? 'CIRCUITO' : st.type);
+          return `<button id="stageCard-${i}" onclick="selectStageTrack(${i}, event)" class="${spanCls}px-2.5 py-1.5 text-left border-2 ${i === S.stageIdx ? 'border-emerald-400' : 'border-zinc-800'} bg-black flex flex-col justify-between hover:border-zinc-500 transition">
+            <div class="flex items-center justify-between"><span class="text-[21px] font-extrabold text-white leading-none">${i + 1}. ${nm}</span><span id="stageBadge-${i}" class="text-[17px] font-extrabold ${badgeCol}">${badgeTxt}</span></div>
+            <div class="text-[18px] font-bold text-zinc-300 leading-none">${subTxt}</div>
+          </button>`;
+        }).join('');
+      };
+      window.renderStageCards();
 
       $('menuPaneSetup').innerHTML = SETUP_DEFS.map(([lbl, lCol, val, bCol, vCol, kind], i) => {
         if (kind === 'VOLUME_SLIDER') {
-          return `<div id="setupCard-${i}" onclick="triggerSetupAction(${i}, event)" role="group" aria-label="${lbl}" class="setup-tile col-span-2 px-3 py-1 text-left border-2 ${bCol} bg-black flex flex-col justify-between overflow-hidden cursor-pointer hover:border-zinc-500">
+          return `<div id="setupCard-${i}" onclick="triggerSetupAction(${i}, event)" role="group" aria-label="${lbl}" class="setup-tile setup-span-6 px-3 py-1 text-left border-2 ${bCol} bg-black flex flex-col justify-between overflow-hidden cursor-pointer hover:border-zinc-500">
             <div class="flex items-center justify-between gap-2">
               <div id="setupLbl-${i}" class="text-[15px] font-extrabold ${lCol} leading-none whitespace-nowrap overflow-hidden">${lbl}</div>
               <div id="setupVal-${i}" class="font-hud text-[18px] font-bold ${vCol} leading-none whitespace-nowrap overflow-hidden">${val}</div>
@@ -6123,15 +6713,19 @@ window.formatDistanceSpoken = formatDistanceSpoken;
             </div>
           </div>`;
         }
-        return `<button id="setupCard-${i}" onclick="triggerSetupAction(${i}, event)" class="setup-tile px-3 py-1 text-left border-2 ${bCol} bg-black flex flex-col justify-between overflow-hidden cursor-pointer hover:border-zinc-500">
-          <div id="setupLbl-${i}" class="text-[15px] font-extrabold ${lCol} leading-none whitespace-nowrap overflow-hidden">${lbl}</div>
-          <div id="setupVal-${i}" class="font-hud text-[21px] font-bold ${vCol} leading-none whitespace-nowrap overflow-hidden">${val}</div>
+        const isRow6 = (i >= SETUP_IDX_BLE);
+        const spanCls = isRow6 ? 'setup-span-2 px-2 py-1' : 'setup-span-3 px-3 py-1';
+        const lblCls = isRow6 ? 'text-[13px]' : 'text-[15px]';
+        const valCls = isRow6 ? 'text-[17px]' : 'text-[21px]';
+        return `<button id="setupCard-${i}" onclick="triggerSetupAction(${i}, event)" class="setup-tile ${spanCls} text-left border-2 ${bCol} bg-black flex flex-col justify-between overflow-hidden cursor-pointer hover:border-zinc-500">
+          <div id="setupLbl-${i}" class="${lblCls} font-extrabold ${lCol} leading-none whitespace-nowrap overflow-hidden">${lbl}</div>
+          <div id="setupVal-${i}" class="font-hud ${valCls} font-bold ${vCol} leading-none whitespace-nowrap overflow-hidden">${val}</div>
         </button>`;
       }).join('');
 
       $('menuPaneDebug').innerHTML = DBG_DEFS.map(([lbl, lCol, val], i) =>
         `<button id="dbgCard-${i}" onclick="triggerDebugAction(${i}, event)" class="px-3 py-1 text-left border-2 border-zinc-800 bg-black flex flex-col justify-between overflow-hidden">
-          <div class="text-[15px] font-extrabold ${lCol} leading-none truncate">${lbl}</div>
+          <div id="dbgLbl-${i}" class="text-[15px] font-extrabold ${lCol} leading-none truncate">${lbl}</div>
           <div id="dbgVal-${i}" class="font-hud text-[23px] font-bold text-white leading-none whitespace-nowrap">${val}</div>
         </button>`
       ).join('');
@@ -6575,6 +7169,10 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
       S.elapsedSec = 0;
       S.deltaSec = 0.00;
       S.topSpeedKph = 0;
+      S._lapMinApexKph = 999;
+      S._lapMaxRpm = 0;
+      S._lapMaxLatG = 0;
+      S._lapMaxLonG = 0;
       S.splitTimes = [];
       S.f1MicroSectors = new Array(12).fill(0);
       S.f1MicroSplitSec = new Array(12).fill(null);
@@ -7031,19 +7629,97 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
       return S.deltaSec <= -getPurpleDeltaThresholdSec() ? 'purple' : (S.deltaSec <= 0 ? 'green' : 'red');
     }
 
+    function getActiveDriverProfile() {
+      const ts = S.trackSession;
+      return ts.drivers[ts.activeDriverIdx % 8] || ts.drivers[0];
+    }
+
+    function getActiveTrackSpec() {
+      const ts = S.trackSession;
+      return (ts.tracks && ts.tracks.find((t) => t.id === ts.activeTrackId)) || (ts.tracks && ts.tracks[0]) || { id: 'FREE', name: 'FREE TRACK', length_km: 2.25 };
+    }
+
     function registerLapResult(stage) {
       const lapTime = S.elapsedSec;
-      const best = S.lapBest[stage.id] || stage.targetSec;
-      const isBest = lapTime < best;
-      const kind = isBest ? 'best' : ((S.prevLapSec > 0 && lapTime <= S.prevLapSec) ? 'better' : 'worse');
-      const delta = lapTime - best;
+      const ts = S.trackSession;
+      const drv = getActiveDriverProfile();
+      const flag = ts.curLapFlag || 'VALID';
+      const isValid = flag === 'VALID';
+
+      const prevDrvBest = drv.bestLapSec || 0;
+      const prevOverallBest = ts.overallBestLapSec || 0;
+      let newDrvBest = false;
+      let newOverallBest = false;
+
+      if (isValid && lapTime > 0) {
+        drv.validLaps = (drv.validLaps || 0) + 1;
+        if (prevDrvBest <= 0 || lapTime < prevDrvBest) {
+          drv.bestLapSec = lapTime;
+          newDrvBest = true;
+        }
+        if (prevOverallBest <= 0 || lapTime < prevOverallBest) {
+          ts.overallBestLapSec = lapTime;
+          ts.overallBestTag = drv.tag;
+          newOverallBest = true;
+        }
+      }
+
+      const refBest = (prevDrvBest > 0 ? prevDrvBest : (drv.bestLapSec > 0 ? drv.bestLapSec : stage.targetSec));
+      const best = S.lapBest[stage.id] || refBest;
+      const isBest = newDrvBest || lapTime < best;
+      const kind = newOverallBest ? 'best' : (newDrvBest ? 'better' : ((S.prevLapSec > 0 && lapTime <= S.prevLapSec) ? 'better' : 'worse'));
+      const delta = lapTime - refBest;
       if (isBest) S.lapBest[stage.id] = lapTime;
       S.prevLapSec = lapTime;
-      S.lapHold = { time: lapTime, delta, kind, lapNo: S.f1LapCount };
+      S.lapHold = { time: lapTime, delta, kind, lapNo: S.f1LapCount, newOverallBest };
       S.lapHoldSec = 5.0;                                     // display only: the clock keeps running
-      const col = kind === 'best' ? 'bg-fuchsia-400 text-slate-950' : (kind === 'better' ? 'bg-emerald-400 text-slate-950' : 'bg-rose-400 text-slate-950');
-      showHudToast(`LAP ${S.f1LapCount} · ${formatTimePrecise(lapTime)}${isBest ? ' · BEST' : ''}`, col, 2200);
-      $('footerImuToast').textContent = `LAP ${S.f1LapCount} SAVED: ${formatTimePrecise(lapTime)} (${delta > 0 ? '+' : ''}${delta.toFixed(2)} vs best)`;
+      if (newOverallBest) S.overallBadgeTimerSec = 5.0;
+
+      // Compute 3 sector splits cleanly matching Code.gs schema (s1, s2, s3)
+      const s1 = (S.splitTimes[0] > 0) ? S.splitTimes[0] : (lapTime * 0.33);
+      const s2 = (S.splitTimes[1] > s1) ? (S.splitTimes[1] - s1) : (lapTime * 0.34);
+      const s3 = Math.max(0.01, lapTime - s1 - s2);
+      if (isValid) {
+        if (!(drv.bestSec[0] > 0) || s1 < drv.bestSec[0]) drv.bestSec[0] = s1;
+        if (!(drv.bestSec[1] > 0) || s2 < drv.bestSec[1]) drv.bestSec[1] = s2;
+        if (!(drv.bestSec[2] > 0) || s3 < drv.bestSec[2]) drv.bestSec[2] = s3;
+      }
+
+      const trk = getActiveTrackSpec();
+      const nowIso = new Date().toISOString();
+      const summaryRec = {
+        timestamp: nowIso,
+        date: nowIso.slice(0, 10),
+        track: trk.name || stage.name,
+        session_id: ts.sessionId || 'S0001',
+        driver: drv.name,
+        driver_tag: drv.tag,
+        stint: ts.activeStintNum || 1,
+        lap: S.f1LapCount,
+        lap_sec: Number(lapTime.toFixed(3)),
+        lap_formatted: formatLapTimePrecise(lapTime),
+        s1: Number(s1.toFixed(3)),
+        s2: Number(s2.toFixed(3)),
+        s3: Number(s3.toFixed(3)),
+        top_speed: Number(Math.max(S.topSpeedKph, S.speedKph).toFixed(1)),
+        min_apex: Number(((S._lapMinApexKph < 900 && S._lapMinApexKph > 0) ? S._lapMinApexKph : S.speedKph).toFixed(1)),
+        max_rpm: Math.round(S._lapMaxRpm || S.rpm || 0),
+        max_lat_g: Number((S._lapMaxLatG || Math.abs(S.latG) || 0).toFixed(2)),
+        max_lon_g: Number((S._lapMaxLonG || Math.abs(S.longG) || 0).toFixed(2)),
+        valid: flag,
+        hdop: Number((S.hdop || 0.6).toFixed(2))
+      };
+      ts.pendingLaps.push(summaryRec);
+      if (ts.pendingLaps.length > 120) ts.pendingLaps.shift();
+      ts.curLapFlag = 'VALID';
+      saveTrackSessionState();
+      if (typeof updateDriverPills === 'function') updateDriverPills();
+      if (typeof renderPitOverlay === 'function' && S.pitOverlayOpen) renderPitOverlay();
+
+      const col = newOverallBest ? 'bg-fuchsia-400 text-slate-950' : (isBest ? 'bg-emerald-400 text-slate-950' : 'bg-rose-400 text-slate-950');
+      const badge = newOverallBest ? ` · ${tr('overallBadge')}` : (newDrvBest ? ` · ${tr('drvBestLbl')}` : '');
+      showHudToast(`[${drv.tag}] L${S.f1LapCount} · ${formatTimePrecise(lapTime)}${badge}`, col, 2200);
+      $('footerImuToast').textContent = `[${drv.tag} S${ts.activeStintNum}] LAP ${S.f1LapCount} QUEUED (${ts.pendingLaps.length}): ${formatTimePrecise(lapTime)}`;
       speakPacenote(isBest ? 'Best lap!' : 'Lap complete.');
       if (typeof window.onHudCamEvent === 'function') window.onHudCamEvent(isBest ? 'BEST_LAP' : 'LAP_SPLIT');
     }
@@ -7054,6 +7730,10 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
       S.elapsedSec = carrySec;
       S.deltaSec = 0;
       S.topSpeedKph = S.speedKph;
+      S._lapMinApexKph = 999;
+      S._lapMaxRpm = 0;
+      S._lapMaxLatG = 0;
+      S._lapMaxLonG = 0;
       S.splitTimes = [];
       S.f1MicroSectors = new Array(12).fill(0);
       S.f1MicroSplitSec = new Array(12).fill(null);
@@ -7195,8 +7875,14 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
       if (S.resultsDurSec <= 0) { endStageResults(true); return; }
 
       const eff = getEffectiveStageConfig(stage);
-      $('resTitle').textContent = 'STAGE COMPLETE';
+      $('resTitle').textContent = tr('stageDone');
       $('resStageName').textContent = eff.isCustom ? `${stage.name} (S/F)` : stage.name;
+      if ($('btnResRestart')) $('btnResRestart').textContent = tr('stageAgain');
+      if ($('btnResStages')) $('btnResStages').textContent = tr('btnStagesHdr');
+      if ($('btnResSyncSheets')) {
+        const qn = (S.trackSession && S.trackSession.pendingLaps) ? S.trackSession.pendingLaps.length : 0;
+        $('btnResSyncSheets').textContent = qn > 0 ? `${tr('syncSheets')} (${qn})` : tr('syncSheets');
+      }
       $('resDelta').textContent = `${deltaSign}${S.deltaSec.toFixed(2)}`;
       $('resDelta').className = 'font-hud text-[68px] font-bold leading-none mt-1 ' + (isPurple ? 'text-fuchsia-300' : (isGreen ? 'text-emerald-400' : 'text-rose-400'));
       $('resHeader').className = 'h-[56px] shrink-0 text-slate-950 px-4 flex items-center justify-between text-[30px] font-extrabold leading-none ' + (isPurple ? 'bg-fuchsia-400' : (isGreen ? 'bg-emerald-400' : 'bg-rose-400'));
@@ -7630,6 +8316,10 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
       if (S.gpsFixOk || isDrag || obdActive()) S.distMeters += (S.speedKph / 3.6) * dt;
       S.elapsedSec += dt;                                  // the lap/stage clock NEVER stops here
       S.topSpeedKph = Math.max(S.topSpeedKph, S.speedKph);
+      if (S.speedKph > 12) S._lapMinApexKph = Math.min(S._lapMinApexKph || 999, S.speedKph);
+      S._lapMaxRpm = Math.max(S._lapMaxRpm || 0, S.rpm || 0);
+      S._lapMaxLatG = Math.max(S._lapMaxLatG || 0, Math.abs(S.latG || 0));
+      S._lapMaxLonG = Math.max(S._lapMaxLonG || 0, Math.abs(S.longG || 0));
 
       if (!isF1 && !isDrag && !isDash) {
         const ahead = rallyAhead(S.distMeters);
@@ -8655,6 +9345,7 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
       if (v0BotEl) v0BotEl.classList.toggle('hidden', isDash);
       if (v0DashEl) v0DashEl.classList.toggle('hidden', !isDash);
       if (isDash) {
+        if ($('v0FreeDashLbl')) $('v0FreeDashLbl').textContent = tr('freeDash');
         const flashRpmDash = S.redlineRpm - getShiftFlashMarginRpm();
         const shiftActiveDash = !S.evMode && (S.shiftTestTimer > 0 || (S.shiftLightsOn && obdActive()));
         const inShiftStrobe = shiftActiveDash && S.rpm >= flashRpmDash;
@@ -8694,7 +9385,7 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
             segEl.style.boxShadow = 'none';
           }
         }
-        setText('v0DashGearLbl', S.evMode ? 'PWR kW' : 'GEAR');
+        setText('v0DashGearLbl', S.evMode ? tr('pwrKwLbl') : tr('gearLbl'));
         const shiftPill = $('v0DashShiftPill');
         if (shiftPill) shiftPill.classList.toggle('hidden', !inShiftStrobe);
         const gBox = $('v0DashGearBox');
@@ -9242,7 +9933,14 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
         setHtml('v4NextMiniArrow', getPacenoteArrowSvg(nextNote.dir, '#020617', 36));
         setText('v4NextGradeTxt', nextNote.grade);
       }
-      setText('v4GearLbl', S.evMode ? 'PWR kW' : 'GEAR');
+      const ovBadge = $('v0OverallBadge');
+      if (ovBadge) {
+        const showOv = (S.overallBadgeTimerSec > 0) && S.activeView === 0 && !isDash && !S.menuOpen && !S.pitOverlayOpen;
+        ovBadge.classList.toggle('hidden', !showOv);
+        if (showOv) ovBadge.textContent = tr('overallBadge');
+      }
+      if (typeof updateDriverPills === 'function') updateDriverPills();
+      if ($('v4GearLbl')) $('v4GearLbl').textContent = S.evMode ? tr('pwrKwLbl') : tr('gearLbl');
       if (S.evMode) setFit('v4GearDigit', gearTxt(), 84, 38, 2);
       else setText('v4GearDigit', gearTxt());
       setFit('v4SpeedDigits', speedTxt(), 92, 56, 2);
@@ -9354,6 +10052,843 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
       highlightMenuFocusCard();
       updateHardwareHeaderAndButtonLabels(true);
     }
+
+    function updateDriverPills() {
+      const drv = getActiveDriverProfile();
+      const ts = S.trackSession;
+      const stint = ts.activeStintNum || drv.stintCount || 1;
+      const pillTxt = `[${drv.tag}·S${stint}]`;
+      const cls = 'shrink-0 whitespace-nowrap px-2 py-0.5 rounded pit-pill-ok font-hud text-[17px] font-extrabold leading-none tabular-nums cursor-pointer';
+      ['v0DriverPill', 'v0DashDriverPill', 'v1DriverPill'].forEach((id) => {
+        const el = $(id);
+        if (!el) return;
+        if (el.textContent !== pillTxt) el.textContent = pillTxt;
+        if (el.className !== cls) el.className = cls;
+      });
+    }
+    window.updateDriverPills = updateDriverPills;
+
+    function applyUiLanguage() {
+      try { localStorage.setItem('hud_ui_lang', S.uiLang); } catch (_) {}
+      setText('btnHeaderPitHub', tr('btnPitHdr'));
+      setText('btnHeaderStages', tr('btnStagesHdr'));
+      setText('btnHeaderLangToggle', tr('btnLangHdr'));
+      setText('menuTabStages', tr('tabStages'));
+      setText('menuTabSetup', tr('tabSetup'));
+      setText('menuTabDebug', tr('tabDebug'));
+      setText('menuTabExit', tr('exit'));
+      setText('btnMenuPitHub', tr('btnPitHdr'));
+      const mb1 = $('menuFootBtn1');
+      if (mb1) mb1.textContent = `BTN 1: ${tr('btnNext')}`;
+      const mb2 = $('menuFootBtn2');
+      if (mb2) mb2.textContent = `BTN 2: ${tr('btnApply')}`;
+      const mb3 = $('menuFootBtn3');
+      if (mb3) mb3.textContent = `BTN 3: ${tr('btnTabExit')}`;
+      setText('v0FreeDashLbl', tr('freeDash'));
+      setText('v0DashSpeedLbl', tr('speedLbl'));
+      setText('resTitle', tr('stageDone'));
+      setText('btnResRestart', tr('stageAgain'));
+      setText('btnResStages', tr('btnStagesHdr'));
+      setText('pitApDialogTitle', tr('apTitle'));
+      setText('pitApDialogSub', tr('apSub'));
+      setText('pitApDriversTitle', tr('apDriversHdr'));
+      setText('btnPitApSaveDrivers', tr('apSaveDrivers'));
+      setText('pitApConfigTitle', tr('apConfigHdr'));
+      setText('btnPitApSaveConfig', tr('apSaveConfig'));
+      setText('pitApTrackTitle', tr('apTrackHdr'));
+      setText('btnPitApDownloadQueue', tr('apExportQueue'));
+      setText('btnPitApImportTrack', tr('apImportTrack'));
+      setText('lblPitAutoSync', tr('autoSyncDesc'));
+      if (typeof window.renderStageCards === 'function') window.renderStageCards();
+      refreshSettingsUI();
+      if (S.pitOverlayOpen) renderPitOverlay();
+      updateHardwareHeaderAndButtonLabels(true);
+    }
+    window.applyUiLanguage = applyUiLanguage;
+
+    function toggleUiLang(evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      S.uiLang = (S.uiLang === 'es') ? 'en' : 'es';
+      applyUiLanguage();
+      showHudToast(tr('langToast'), 'bg-emerald-400 text-slate-950', 1100);
+    }
+    window.toggleUiLang = toggleUiLang;
+
+    function openPitOverlay(tab = 'DRIVERS', evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      if (S.powerPhase === 'SLEEP') { wakeFromDeepSleep('HOT'); return; }
+      if (S.powerPhase !== 'RUN') finishGnssLockNow();
+      S.menuOpen = false;
+      $('paddockMenuModal').classList.add('hidden');
+      S.pitOverlayOpen = true;
+      S.driverEditorOpen = false;
+      S.pitTab = tab || 'DRIVERS';
+      S.pitFocusIdx = (S.pitTab === 'DRIVERS') ? (S.trackSession.activeDriverIdx || 0) : 0;
+      $('pitOverlayModal').classList.remove('hidden');
+      renderPitOverlay();
+      updateHardwareHeaderAndButtonLabels(true);
+    }
+    window.openPitOverlay = openPitOverlay;
+
+    function closePitOverlay(evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      S.pitOverlayOpen = false;
+      S.driverEditorOpen = false;
+      $('pitOverlayModal').classList.add('hidden');
+      updateDriverPills();
+      updateHardwareHeaderAndButtonLabels(true);
+    }
+    window.closePitOverlay = closePitOverlay;
+
+    function switchPitTab(tab, evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      S.pitTab = tab;
+      S.driverEditorOpen = false;
+      S.pitFocusIdx = (tab === 'DRIVERS') ? (S.trackSession.activeDriverIdx || 0) : 0;
+      renderPitOverlay();
+    }
+    window.switchPitTab = switchPitTab;
+
+    function isDriverSwitchLocked() {
+      return false;
+    }
+
+    function selectDriverProfile(idx, evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      if (isDriverSwitchLocked()) {
+        showHudToast(tr('lockedMoving'), 'bg-rose-500 text-slate-950', 1300);
+        return;
+      }
+      const ts = S.trackSession;
+      const safeIdx = Math.max(0, Math.min(7, idx));
+      ts.activeDriverIdx = safeIdx;
+      const drv = ts.drivers[safeIdx];
+      drv.stintCount = Math.max(1, drv.stintCount || 1);
+      ts.activeStintNum = drv.stintCount;
+      S.pitFocusIdx = safeIdx;
+      if (typeof resetTrackLapState === 'function') resetTrackLapState();
+      S.prevLapSec = 0;
+      saveTrackSessionState();
+      updateDriverPills();
+      renderPitOverlay();
+      showHudToast(`${tr('driverLbl')}: [${drv.tag}] ${drv.name}`, 'bg-emerald-400 text-slate-950', 1100);
+    }
+    window.selectDriverProfile = selectDriverProfile;
+
+    function startNewDriverStint(evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      if (isDriverSwitchLocked()) {
+        showHudToast(tr('lockedMoving'), 'bg-rose-500 text-slate-950', 1300);
+        return;
+      }
+      const ts = S.trackSession;
+      const drv = getActiveDriverProfile();
+      drv.stintCount = (drv.stintCount || 1) + 1;
+      ts.activeStintNum = drv.stintCount;
+      ts.curLapFlag = 'OUTLAP';
+      saveTrackSessionState();
+      updateDriverPills();
+      renderPitOverlay();
+      showHudToast(`${tr('stintStarted')} (S${ts.activeStintNum})`, 'bg-cyan-400 text-slate-950', 1100);
+    }
+
+    function toggleInlapFlag(evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      const ts = S.trackSession;
+      ts.curLapFlag = (ts.curLapFlag === 'INLAP') ? 'VALID' : 'INLAP';
+      saveTrackSessionState();
+      renderPitOverlay();
+      showHudToast(ts.curLapFlag === 'INLAP' ? tr('pitInlapOn') : 'LAP: VALID', 'bg-violet-400 text-slate-950', 1000);
+    }
+
+    function cycleTagChar(pos, delta, evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      const charset = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+      const drv = getActiveDriverProfile();
+      const arr = drv.tag.padEnd(3, 'X').slice(0, 3).split('');
+      const idx = charset.indexOf(arr[pos]);
+      const next = ((idx >= 0 ? idx : 0) + delta + charset.length) % charset.length;
+      arr[pos] = charset[next];
+      drv.tag = arr.join('');
+      saveTrackSessionState();
+      updateDriverPills();
+      renderPitOverlay();
+    }
+    window.cycleTagChar = cycleTagChar;
+
+    const PIT_KB_CHARS = '1234567890QWERTYUIOPASDFGHJKLZXCVBNM';
+
+    function openDriverKeyboard(evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      if (isDriverSwitchLocked()) {
+        showHudToast(tr('lockedMoving'), 'bg-rose-500 text-slate-950', 1200);
+        return;
+      }
+      const drv = getActiveDriverProfile();
+      S.editNameDraft = String(drv.name || '').toUpperCase().slice(0, 15);
+      S.editTagDraft = String(drv.tag || '').toUpperCase().slice(0, 3);
+      S.editField = 'NAME';
+      S.kbFocusIdx = 10;
+      S.driverEditorOpen = true;
+      renderPitOverlay();
+    }
+    window.openDriverKeyboard = openDriverKeyboard;
+
+    function kbPressChar(ch, evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      if (S.editField === 'NAME') {
+        if (S.editNameDraft.length >= 15) return;
+        if (ch === ' ') {
+          if (S.editNameDraft.length === 0 || S.editNameDraft.endsWith(' ')) return;
+          S.editNameDraft += ' ';
+        } else if (/^[A-Z0-9]$/.test(ch)) {
+          S.editNameDraft += ch;
+        }
+      } else {
+        if (S.editTagDraft.length >= 3 || ch === ' ') return;
+        if (/^[A-Z0-9]$/.test(ch)) S.editTagDraft += ch;
+      }
+      renderPitOverlay();
+    }
+
+    function kbBackspace(evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      if (S.editField === 'NAME') S.editNameDraft = S.editNameDraft.slice(0, -1);
+      else S.editTagDraft = S.editTagDraft.slice(0, -1);
+      renderPitOverlay();
+    }
+
+    function kbClearField(evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      if (S.editField === 'NAME') S.editNameDraft = '';
+      else S.editTagDraft = '';
+      renderPitOverlay();
+    }
+
+    function kbCancelProfile(evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      S.driverEditorOpen = false;
+      renderPitOverlay();
+    }
+
+    function kbSaveProfile(evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      const ts = S.trackSession;
+      const idx = ts.activeDriverIdx % 8;
+      const drv = ts.drivers[idx];
+      const cleanName = String(S.editNameDraft || '')
+        .toUpperCase().replace(/[^A-Z0-9 ]/g, '').replace(/\s+/g, ' ').trim().slice(0, 15) || `DRIVER ${idx + 1}`;
+      let cleanTag = String(S.editTagDraft || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3);
+      if (!cleanTag) cleanTag = cleanName.replace(/[^A-Z0-9]/g, '').slice(0, 3);
+      cleanTag = cleanTag.padEnd(3, 'X');
+      drv.name = cleanName;
+      drv.tag = cleanTag;
+      S.driverEditorOpen = false;
+      saveTrackSessionState();
+      updateDriverPills();
+      renderPitOverlay();
+      showHudToast(S.uiLang === 'es' ? `PERFIL GUARDADO: [${drv.tag}] ${drv.name}` : `SAVED: [${drv.tag}] ${drv.name}`, 'bg-emerald-400 text-slate-950', 1200);
+    }
+
+    function kbActivateFocusKey(idx, evt) {
+      S.kbFocusIdx = ((idx % 41) + 41) % 41;
+      if (S.kbFocusIdx < 36) { kbPressChar(PIT_KB_CHARS[S.kbFocusIdx], evt); return; }
+      if (S.kbFocusIdx === 36) { kbBackspace(evt); return; }
+      if (S.kbFocusIdx === 37) { kbCancelProfile(evt); return; }
+      if (S.kbFocusIdx === 38) { kbClearField(evt); return; }
+      if (S.kbFocusIdx === 39) { kbPressChar(' ', evt); return; }
+      kbSaveProfile(evt);
+    }
+
+    function selectTrackGate(idx, evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      if (isDriverSwitchLocked()) {
+        showHudToast(tr('lockedMoving'), 'bg-rose-500 text-slate-950', 1300);
+        return;
+      }
+      const ts = S.trackSession;
+      const t = ts.tracks[idx];
+      if (!t) return;
+      ts.activeTrackId = t.id;
+      S.pitFocusIdx = idx;
+      if (t.length_km > 0.1 && STAGES[1]) {
+        STAGES[1].lengthKm = t.length_km;
+        STAGES[1].targetSec = t.target_lap_sec > 5 ? t.target_lap_sec : Math.round(t.length_km * 30);
+        STAGES[1].name = t.name;
+      }
+      saveTrackSessionState();
+      if (typeof window.renderStageCards === 'function') window.renderStageCards();
+      renderPitOverlay();
+      showHudToast(`${t.name} (${t.id})`, 'bg-cyan-400 text-slate-950', 1100);
+    }
+    window.selectTrackGate = selectTrackGate;
+
+    function captureCustomSfHere(evt) {
+      renderPitOverlay();
+      showHudToast(`${t.name} (${t.id})`, 'bg-cyan-400 text-slate-950', 1100);
+    }
+    window.selectTrackGate = selectTrackGate;
+
+    function captureCustomSfHere(evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      const ts = S.trackSession;
+      const baseLat = 40.61708 + (S.distMeters / 111320);
+      const baseLon = -3.58558 + (S.distMeters / 85000) * 0.25;
+      const spec = {
+        id: 'CUSTOM',
+        name: 'CUSTOM S/F GATE',
+        length_km: Number((STAGES[S.stageIdx]?.lengthKm || 2.5).toFixed(3)),
+        target_lap_sec: Number((STAGES[S.stageIdx]?.targetSec || 68.9).toFixed(1)),
+        sf: { lat: Number(baseLat.toFixed(6)), lon: Number(baseLon.toFixed(6)), heading: 16, half_width_m: 14 },
+        sectors: []
+      };
+      const existingIdx = ts.tracks.findIndex((t) => t.id === 'CUSTOM');
+      if (existingIdx >= 0) ts.tracks[existingIdx] = spec;
+      else ts.tracks.push(spec);
+      ts.activeTrackId = 'CUSTOM';
+      saveTrackSessionState();
+      renderPitOverlay();
+      showHudToast(`${tr('sfCaptured')} (${spec.sf.lat.toFixed(4)}, ${spec.sf.lon.toFixed(4)})`, 'bg-emerald-400 text-slate-950', 1400);
+    }
+    window.captureCustomSfHere = captureCustomSfHere;
+
+    function resetOverallSessionBests(evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      if (isDriverSwitchLocked()) {
+        showHudToast(tr('lockedMoving'), 'bg-rose-500 text-slate-950', 1300);
+        return;
+      }
+      const ts = S.trackSession;
+      ts.overallBestLapSec = 0;
+      ts.overallBestSec = [0, 0, 0];
+      ts.overallBestTag = '---';
+      ts.drivers.forEach((d) => { d.bestLapSec = 0; d.bestSec = [0, 0, 0]; d.validLaps = 0; });
+      S.lapBest = {};
+      saveTrackSessionState();
+      renderPitOverlay();
+      showHudToast(tr('bestsCleared'), 'bg-amber-400 text-slate-950', 1200);
+    }
+
+    async function triggerSheetsSync(evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      if (isDriverSwitchLocked()) {
+        showHudToast(tr('lockedMoving'), 'bg-rose-500 text-slate-950', 1300);
+        return;
+      }
+      const ts = S.trackSession;
+      if (!ts.pendingLaps || ts.pendingLaps.length === 0) {
+        showHudToast(tr('noPending'), 'bg-amber-400 text-slate-950', 1100);
+        return;
+      }
+      const batch = ts.pendingLaps.slice(0, 20);
+      const url = (ts.config && ts.config.webhookUrl || '').trim();
+      showHudToast(tr('syncing'), 'bg-sky-400 text-slate-950', 1200);
+
+      if (url && /^https?:\/\//i.test(url)) {
+        try {
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({
+              device_id: 'RALLY-HUD-T4S3-SIM',
+              track: getActiveTrackSpec().name,
+              laps: batch
+            })
+          });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const data = await resp.json().catch(() => ({ ok: resp.ok }));
+          if (data && data.ok === false) throw new Error(data.error || 'Apps Script error');
+          ts.pendingLaps = ts.pendingLaps.slice(batch.length);
+          ts.syncedLapsTotal = (ts.syncedLapsTotal || 0) + batch.length;
+          ts.lastSyncStatus = `HTTP 200 OK (+${batch.length})`;
+          saveTrackSessionState();
+          refreshSettingsUI();
+          if (S.pitOverlayOpen) renderPitOverlay();
+          showHudToast(`SHEETS SYNC OK (+${batch.length})`, 'bg-emerald-400 text-slate-950', 1600);
+          return;
+        } catch (err) {
+          ts.lastSyncStatus = `ERR: ${String(err.message || err)}`;
+          saveTrackSessionState();
+          if (S.pitOverlayOpen) renderPitOverlay();
+          showHudToast(`SYNC ERR: ${String(err.message || err).slice(0, 28)}`, 'bg-rose-500 text-slate-950', 1800);
+          return;
+        }
+      }
+
+      // Offline demo sync when webhook URL isn't configured yet
+      setTimeout(() => {
+        ts.pendingLaps = ts.pendingLaps.slice(batch.length);
+        ts.syncedLapsTotal = (ts.syncedLapsTotal || 0) + batch.length;
+        ts.lastSyncStatus = `DEMO 200 OK (+${batch.length})`;
+        saveTrackSessionState();
+        refreshSettingsUI();
+        if (S.pitOverlayOpen) renderPitOverlay();
+        showHudToast(`SYNCED ${batch.length} LAPS (DEMO)`, 'bg-emerald-400 text-slate-950', 1500);
+      }, 650);
+    }
+    window.triggerSheetsSync = triggerSheetsSync;
+
+    function renderPitOverlay() {
+      const overlay = $('pitOverlayModal');
+      if (!overlay) return;
+      const body = $('pitBody');
+      if (!body) return;
+      const ts = S.trackSession;
+      const drv = getActiveDriverProfile();
+      const movingLock = isDriverSwitchLocked();
+
+      const tabCls = (active, bg) => active
+        ? `flex-1 h-[34px] text-[18px] font-extrabold ${bg} text-slate-950 leading-none rounded cursor-pointer whitespace-nowrap overflow-hidden`
+        : 'flex-1 h-[34px] text-[18px] font-extrabold bg-zinc-900 text-zinc-300 border border-zinc-700 leading-none rounded cursor-pointer whitespace-nowrap overflow-hidden hover:border-zinc-500';
+      if ($('pitTabDrivers')) {
+        $('pitTabDrivers').textContent = tr('pitTabDrivers');
+        $('pitTabDrivers').className = tabCls(S.pitTab === 'DRIVERS', 'bg-emerald-400');
+      }
+      if ($('pitTabTracks')) {
+        $('pitTabTracks').textContent = tr('pitTabTracks');
+        $('pitTabTracks').className = tabCls(S.pitTab === 'TRACKS', 'bg-cyan-400');
+      }
+      if ($('pitTabSync')) {
+        $('pitTabSync').textContent = tr('pitTabSync');
+        $('pitTabSync').className = tabCls(S.pitTab === 'SYNC', 'bg-amber-400');
+      }
+      if ($('pitCloseBtn')) $('pitCloseBtn').textContent = tr('close');
+
+      // Always rebuild cleanly with DOM nodes & textContent (never raw HTML interpolation)
+      body.replaceChildren();
+      const footBar = $('pitFootBar');
+      const kbActive = (S.pitTab === 'DRIVERS' && S.driverEditorOpen);
+      body.classList.toggle('pit-kb-mode', kbActive);
+      if (footBar) footBar.classList.toggle('hidden', kbActive);
+
+      if (S.pitTab === 'DRIVERS') {
+        if (S.driverEditorOpen) {
+          const isEs = (S.uiLang === 'es');
+          const wrap = document.createElement('div');
+          wrap.className = 'pit-kb-wrap';
+
+          // Field Switcher Row (NAME | TAG)
+          const fields = document.createElement('div');
+          fields.className = 'pit-kb-fields';
+
+          const mkFieldBox = (isName) => {
+            const act = (S.editField === (isName ? 'NAME' : 'TAG'));
+            const box = document.createElement('button');
+            box.type = 'button';
+            box.className = `px-2.5 py-1 rounded border-2 text-left flex flex-col justify-between cursor-pointer overflow-hidden ${
+              act ? 'pit-card-foc' : 'border-zinc-700 bg-zinc-950'
+            }`;
+            box.onclick = (e) => {
+              if (e) e.stopPropagation();
+              S.editField = isName ? 'NAME' : 'TAG';
+              renderPitOverlay();
+            };
+            const lbl = document.createElement('div');
+            lbl.className = `text-[12px] font-extrabold leading-none ${act ? 'text-cyan-300' : 'text-zinc-400'}`;
+            const curStr = isName ? S.editNameDraft : S.editTagDraft;
+            const maxLen = isName ? 15 : 3;
+            lbl.textContent = `${isName ? (isEs ? 'NOMBRE' : 'NAME') : (isEs ? 'SIGLA' : 'TAG')} (${curStr.length}/${maxLen})`;
+            const val = document.createElement('div');
+            val.className = `font-hud text-[20px] font-extrabold leading-none truncate ${isName ? 'text-white' : 'text-amber-300'}`;
+            val.textContent = curStr + (act ? '_' : '');
+            box.append(lbl, val);
+            return box;
+          };
+          fields.append(mkFieldBox(true), mkFieldBox(false));
+          wrap.appendChild(fields);
+
+          const mkKey = (kIdx, label, extraCss = '', extraStyle = '') => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = `pit-kb-key ${S.kbFocusIdx === kIdx ? 'pit-kb-key-foc' : ''} ${extraCss}`.trim();
+            if (extraStyle) btn.style.cssText = extraStyle;
+            btn.textContent = label;
+            btn.onclick = (e) => kbActivateFocusKey(kIdx, e);
+            return btn;
+          };
+
+          // Row 1: 1..0
+          const r1 = document.createElement('div');
+          r1.className = 'pit-kb-row-10';
+          for (let c = 0; c < 10; c++) r1.appendChild(mkKey(c, PIT_KB_CHARS[c], '', 'background:#27272a;'));
+          wrap.appendChild(r1);
+
+          // Row 2: Q..P
+          const r2 = document.createElement('div');
+          r2.className = 'pit-kb-row-10';
+          for (let c = 0; c < 10; c++) r2.appendChild(mkKey(10 + c, PIT_KB_CHARS[10 + c]));
+          wrap.appendChild(r2);
+
+          // Row 3: A..L
+          const r3 = document.createElement('div');
+          r3.className = 'pit-kb-row-9';
+          for (let c = 0; c < 9; c++) r3.appendChild(mkKey(20 + c, PIT_KB_CHARS[20 + c]));
+          wrap.appendChild(r3);
+
+          // Row 4: Z..M + DEL
+          const r4 = document.createElement('div');
+          r4.className = 'pit-kb-row-bot';
+          for (let c = 0; c < 7; c++) r4.appendChild(mkKey(29 + c, PIT_KB_CHARS[29 + c]));
+          r4.appendChild(mkKey(36, isEs ? '⌫ BORR' : '⌫ DEL', '', 'background:#450a0a;border-color:#f43f5e;color:#fda4af;font-size:17px;'));
+          wrap.appendChild(r4);
+
+          // Row 5 Action Row: CANCEL | CLR | SPACE | SAVE
+          const r5 = document.createElement('div');
+          r5.className = 'pit-kb-actions';
+          r5.appendChild(mkKey(37, tr('cancel'), '', 'background:#27272a;color:#fcd34d;font-size:16px;'));
+          r5.appendChild(mkKey(38, isEs ? 'VACÍO' : 'CLR', '', 'background:#27272a;color:#fda4af;font-size:16px;'));
+          const spDisabled = S.editField !== 'NAME';
+          r5.appendChild(mkKey(39, isEs ? 'ESPACIO' : 'SPACE', '', spDisabled ? 'background:#09090b;color:#52525b;border-color:#27272a;font-size:16px;' : 'background:#18181b;color:#ffffff;font-size:17px;'));
+          r5.appendChild(mkKey(40, isEs ? 'GUARDAR' : 'SAVE', '', 'background:#10b981;border-color:#6ee7b7;color:#020617;font-size:18px;'));
+          wrap.appendChild(r5);
+
+          const hint = document.createElement('div');
+          hint.className = 'text-center text-[13px] font-bold text-zinc-400 leading-none shrink-0';
+          hint.textContent = isEs ? 'TECLADO TÁCTIL · O ESCRIBE DESDE TU TECLADO (ENTER = GUARDAR)' : 'TAP KEYS OR TYPE ON KEYBOARD · ENTER = SAVE · TAB = FIELD';
+          wrap.appendChild(hint);
+
+          body.appendChild(wrap);
+        } else {
+          const hdr = document.createElement('div');
+          hdr.className = 'flex items-center justify-between gap-2 pb-1.5 border-b border-zinc-800 shrink-0';
+          const info = document.createElement('div');
+          info.className = 'text-[14px] font-extrabold text-cyan-300 truncate';
+          info.textContent = `${tr('driverLbl')}: [${drv.tag}] S${ts.activeStintNum} · ${tr('drvBestLbl')} ${formatLapTimePrecise(drv.bestLapSec)} · ${tr('ovrBestLbl')} ${formatLapTimePrecise(ts.overallBestLapSec)} (${ts.overallBestTag})`;
+          hdr.appendChild(info);
+          if (movingLock) {
+            const lockBadge = document.createElement('span');
+            lockBadge.className = 'px-2 py-0.5 rounded bg-rose-950 border border-rose-500 text-rose-300 text-[12px] font-extrabold shrink-0';
+            lockBadge.textContent = tr('lockedMoving');
+            hdr.appendChild(lockBadge);
+          }
+          body.appendChild(hdr);
+
+          const grid = document.createElement('div');
+          grid.className = 'pit-driver-grid';
+          for (let i = 0; i < 8; i++) {
+            const p = ts.drivers[i];
+            const isAct = i === ts.activeDriverIdx;
+            const isFoc = i === S.pitFocusIdx;
+            const card = document.createElement('button');
+            card.type = 'button';
+            card.className = `px-2.5 py-1.5 rounded border-2 text-left flex flex-col justify-between cursor-pointer transition ${
+              isAct ? 'pit-card-act'
+                : (isFoc ? 'pit-card-foc' : 'border-zinc-800 bg-zinc-950 hover:border-zinc-600')
+            }`;
+            card.onclick = (e) => selectDriverProfile(i, e);
+
+            const top = document.createElement('div');
+            top.className = 'flex items-center gap-2 min-w-0';
+            const tagPill = document.createElement('span');
+            tagPill.className = `px-2 py-0.5 rounded font-hud text-[14px] font-extrabold leading-none shrink-0 ${
+              isAct ? 'bg-emerald-400 text-slate-950' : 'bg-zinc-800 text-white'
+            }`;
+            tagPill.textContent = p.tag;
+            const nameEl = document.createElement('span');
+            nameEl.className = 'font-hud text-[18px] font-extrabold text-white leading-none truncate';
+            nameEl.textContent = p.name;
+            top.append(tagPill, nameEl);
+
+            const meta = document.createElement('div');
+            meta.className = 'text-[13px] font-bold text-zinc-400 leading-none truncate';
+            meta.textContent = `S${p.stintCount || 1} · ${p.validLaps || 0} ${tr('lapWord')} · ${formatLapTimePrecise(p.bestLapSec)}`;
+            card.append(top, meta);
+            grid.appendChild(card);
+          }
+          body.appendChild(grid);
+
+          setText('pitFoot0', tr('pitNewStint'));
+          setText('pitFoot1', tr('pitEditProf'));
+          setText('pitFoot2', ts.curLapFlag === 'INLAP' ? tr('pitInlapOn') : tr('pitMarkInlap'));
+        }
+      } else if (S.pitTab === 'TRACKS') {
+        const isEs = (S.uiLang === 'es');
+        const flt = S.pitTrackFilter || 'ALL';
+        const matchFlt = (t, key) => {
+          if (key === 'ALL') return true;
+          const ser = String(t.series || '').toUpperCase();
+          return ser.includes(key);
+        };
+        const filterRow = document.createElement('div');
+        filterRow.style.cssText = 'display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px;padding-bottom:6px;border-bottom:1px solid #27272a;flex:none;';
+        const filters = [
+          ['ALL', isEs ? 'TODOS' : 'ALL'],
+          ['SPAIN', isEs ? 'ESPAÑA' : 'SPAIN'],
+          ['FIA', 'FIA'],
+          ['IMSA', 'IMSA'],
+          ['WEC', 'WEC']
+        ];
+        filters.forEach(([key, lbl]) => {
+          const cnt = ts.tracks.filter((t) => matchFlt(t, key)).length;
+          const fb = document.createElement('button');
+          fb.type = 'button';
+          const on = (flt === key);
+          fb.className = on
+            ? 'h-[28px] rounded bg-cyan-400 text-slate-950 font-extrabold text-[13px] leading-none cursor-pointer whitespace-nowrap overflow-hidden'
+            : 'h-[28px] rounded bg-zinc-900 border border-zinc-700 text-zinc-300 font-extrabold text-[13px] leading-none cursor-pointer whitespace-nowrap overflow-hidden hover:border-zinc-500';
+          fb.textContent = `${lbl} (${cnt})`;
+          fb.onclick = (e) => {
+            if (e) e.stopPropagation();
+            S.pitTrackFilter = key;
+            S.pitFocusIdx = 0;
+            renderPitOverlay();
+          };
+          filterRow.appendChild(fb);
+        });
+        body.appendChild(filterRow);
+
+        const act = getActiveTrackSpec();
+        const hdrRow = document.createElement('div');
+        hdrRow.className = 'flex items-center justify-between gap-2 py-1 shrink-0';
+        const hdr = document.createElement('div');
+        hdr.className = 'text-[13px] font-extrabold text-emerald-300 truncate';
+        hdr.textContent = `${isEs ? 'ACTIVO' : 'ACTIVE'}: ${act.name} (${act.id}) · ${Number(act.length_km || 0).toFixed(3)} KM`;
+        const dirBtn = document.createElement('button');
+        dirBtn.type = 'button';
+        dirBtn.className = `px-2.5 py-0.5 rounded border text-[11px] font-extrabold shrink-0 cursor-pointer ${
+          S.trackReverseDir ? 'bg-fuchsia-950 border-fuchsia-400 text-fuchsia-300' : 'bg-emerald-950 border-emerald-500 text-emerald-300'
+        }`;
+        dirBtn.textContent = S.trackReverseDir
+          ? (isEs ? 'SENTIDO: INV 180°' : 'DIR: REV 180°')
+          : (isEs ? 'SENTIDO: NORMAL' : 'DIR: FWD');
+        dirBtn.onclick = (e) => {
+          if (e) e.stopPropagation();
+          S.trackReverseDir = !S.trackReverseDir;
+          renderPitOverlay();
+          showHudToast(S.trackReverseDir
+            ? (isEs ? 'SENTIDO: INVERSO (180°)' : 'TRACK DIR: REVERSE (180°)')
+            : (isEs ? 'SENTIDO: NORMAL' : 'TRACK DIR: FORWARD'),
+            S.trackReverseDir ? 'bg-fuchsia-500 text-slate-950' : 'bg-emerald-400 text-slate-950', 1200);
+        };
+        hdrRow.append(hdr, dirBtn);
+        body.appendChild(hdrRow);
+
+        const list = document.createElement('div');
+        list.style.cssText = 'flex:1 1 0%;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:5px;padding-right:3px;';
+        const filtIndices = [];
+        ts.tracks.forEach((t, i) => { if (matchFlt(t, flt)) filtIndices.push(i); });
+        const clampedFoc = filtIndices.length ? Math.max(0, Math.min(S.pitFocusIdx || 0, filtIndices.length - 1)) : 0;
+        let focusedBtnEl = null;
+        filtIndices.forEach((i, fPos) => {
+          const t = ts.tracks[i];
+          const isAct = t.id === ts.activeTrackId;
+          const isFoc = (fPos === clampedFoc);
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `px-2.5 py-1.5 rounded border-2 text-left flex items-center justify-between gap-2 cursor-pointer shrink-0 ${
+            isAct ? 'pit-card-act' : (isFoc ? 'pit-card-foc' : 'border-zinc-800 bg-zinc-950 hover:border-zinc-600')
+          }`;
+          btn.onclick = (e) => { S.pitFocusIdx = fPos; selectTrackGate(i, e); };
+          const left = document.createElement('div');
+          left.className = 'font-hud text-[17px] font-extrabold text-white truncate';
+          left.textContent = t.name;
+          const right = document.createElement('div');
+          right.className = 'flex items-center gap-2 shrink-0';
+          if (t.series) {
+            const serBadge = document.createElement('span');
+            serBadge.className = 'px-1.5 py-0.5 rounded bg-zinc-800 text-cyan-300 text-[11px] font-extrabold leading-none';
+            serBadge.textContent = String(t.series).replace(/SPAIN/g, 'ESP').replace(/,/g, '·');
+            right.appendChild(serBadge);
+          }
+          const meta = document.createElement('span');
+          meta.className = 'text-[13px] font-bold text-zinc-300 tabular-nums';
+          const secCnt = Array.isArray(t.sectors) ? t.sectors.length : 0;
+          meta.textContent = `${Number(t.length_km || 0).toFixed(2)}km · S${secCnt}`;
+          right.appendChild(meta);
+          btn.append(left, right);
+          list.appendChild(btn);
+          if (isFoc) focusedBtnEl = btn;
+        });
+        body.appendChild(list);
+        if (focusedBtnEl && typeof focusedBtnEl.scrollIntoView === 'function') {
+          try { focusedBtnEl.scrollIntoView({ block: 'nearest' }); } catch (_) {}
+        }
+
+        setText('pitFoot0', tr('pitSetSf'));
+        setText('pitFoot1', tr('pitRstBests'));
+        setText('pitFoot2', tr('pitOpenAp'));
+      } else {
+        const wrap = document.createElement('div');
+        wrap.className = 'flex-1 py-1.5 flex flex-col justify-between gap-2';
+
+        const card1 = document.createElement('div');
+        card1.className = 'p-3 rounded-lg border border-zinc-700 bg-zinc-950 flex flex-col gap-1';
+        const c1t = document.createElement('div');
+        c1t.className = 'text-[14px] font-extrabold text-cyan-300';
+        c1t.textContent = tr('flashTitle');
+        const c1b = document.createElement('div');
+        c1b.className = 'font-hud text-[22px] font-extrabold text-white';
+        c1b.textContent = `${tr('pendingLbl')}: ${ts.pendingLaps.length}   ·   ${tr('syncedLbl')}: ${ts.syncedLapsTotal}`;
+        card1.append(c1t, c1b);
+
+        const card2 = document.createElement('div');
+        card2.className = 'p-3 rounded-lg border border-zinc-700 bg-zinc-950 flex flex-col gap-1';
+        const c2t = document.createElement('div');
+        c2t.className = 'text-[14px] font-extrabold text-amber-300';
+        c2t.textContent = tr('webhookLbl');
+        const c2u = document.createElement('div');
+        c2u.className = 'text-[13px] font-bold text-zinc-300 truncate';
+        const wUrl = (ts.config && ts.config.webhookUrl || '').trim();
+        c2u.textContent = wUrl || tr('webhookUnset');
+        const c2s = document.createElement('div');
+        c2s.className = 'text-[13px] font-extrabold text-emerald-300 mt-1';
+        c2s.textContent = `STATUS: ${ts.lastSyncStatus || 'IDLE'} · READY`;
+        card2.append(c2t, c2u, c2s);
+
+        const card3 = document.createElement('div');
+        card3.className = 'p-2.5 rounded-lg border border-zinc-800 bg-zinc-950 text-[13px] font-bold text-zinc-400';
+        card3.textContent = `AP: RALLY-HUD-SETUP (rally1234) @ http://192.168.4.1`;
+
+        wrap.append(card1, card2, card3);
+        body.appendChild(wrap);
+
+        setText('pitFoot0', `${tr('syncSheets')} (${ts.pendingLaps.length})`);
+        setText('pitFoot1', ts.autoSyncEnabled ? tr('pitAutoOn') : tr('pitAutoOff'));
+        setText('pitFoot2', tr('pitOpenAp'));
+      }
+    }
+    window.renderPitOverlay = renderPitOverlay;
+
+    function onPitFooterClick(btnIdx, evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      const ts = S.trackSession;
+      if (S.pitTab === 'DRIVERS') {
+        if (btnIdx === 0) startNewDriverStint(evt);
+        else if (btnIdx === 1) {
+          if (S.driverEditorOpen) kbCancelProfile(evt);
+          else openDriverKeyboard(evt);
+        } else toggleInlapFlag(evt);
+      } else if (S.pitTab === 'TRACKS') {
+        if (btnIdx === 0) captureCustomSfHere(evt);
+        else if (btnIdx === 1) resetOverallSessionBests(evt);
+        else openPitApDialog(evt);
+      } else {
+        if (btnIdx === 0) triggerSheetsSync(evt);
+        else if (btnIdx === 1) {
+          ts.autoSyncEnabled = !ts.autoSyncEnabled;
+          ts.config.autoSync = ts.autoSyncEnabled;
+          saveTrackSessionState();
+          renderPitOverlay();
+          showHudToast(ts.autoSyncEnabled ? tr('pitAutoOn') : tr('pitAutoOff'), 'bg-cyan-400 text-slate-950', 950);
+        } else {
+          openPitApDialog(evt);
+        }
+      }
+    }
+    window.onPitFooterClick = onPitFooterClick;
+
+    function openPitApDialog(evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      const dlg = $('pitApDialog');
+      if (!dlg) return;
+      const ts = S.trackSession;
+      const rowsEl = $('pitApDriversRows');
+      if (rowsEl) {
+        rowsEl.replaceChildren();
+        ts.drivers.forEach((d, idx) => {
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;align-items:center;gap:6px;background:#0f172a;padding:6px;border-radius:6px;border:1px solid #334155;';
+          const num = document.createElement('span');
+          num.style.cssText = 'font-weight:800;font-size:12px;color:#34d399;width:22px;';
+          num.textContent = `D${idx + 1}`;
+          const nInp = document.createElement('input');
+          nInp.type = 'text';
+          nInp.maxLength = 15;
+          nInp.id = `apDrvName-${idx}`;
+          nInp.value = d.name;
+          nInp.style.cssText = 'flex:1;min-width:0;padding:4px 6px;border-radius:4px;background:#020617;border:1px solid #475569;color:#fff;font-size:13px;text-transform:uppercase;';
+          const tInp = document.createElement('input');
+          tInp.type = 'text';
+          tInp.maxLength = 3;
+          tInp.id = `apDrvTag-${idx}`;
+          tInp.value = d.tag;
+          tInp.style.cssText = 'width:52px;padding:4px 6px;border-radius:4px;background:#020617;border:1px solid #475569;color:#fde047;font-weight:800;font-size:13px;text-align:center;text-transform:uppercase;';
+          row.append(num, nInp, tInp);
+          rowsEl.appendChild(row);
+        });
+      }
+      if ($('inpPitSsid')) $('inpPitSsid').value = (ts.config && ts.config.wifiSsid) || '';
+      if ($('inpPitPass')) $('inpPitPass').value = (ts.config && ts.config.wifiPass) || '';
+      if ($('inpPitWebhook')) $('inpPitWebhook').value = (ts.config && ts.config.webhookUrl) || '';
+      if ($('chkPitAutoSync')) $('chkPitAutoSync').checked = ts.autoSyncEnabled !== false;
+      if ($('pitApQueuePreview')) {
+        $('pitApQueuePreview').textContent = ts.pendingLaps.length
+          ? ts.pendingLaps.slice(-4).map((r) => JSON.stringify(r)).join('\n')
+          : '(queue empty /queue/pending_laps.jsonl)';
+      }
+      if (typeof dlg.showModal === 'function') dlg.showModal();
+    }
+    window.openPitApDialog = openPitApDialog;
+
+    function savePitApDrivers() {
+      const ts = S.trackSession;
+      ts.drivers.forEach((d, idx) => {
+        const nEl = $(`apDrvName-${idx}`);
+        const tEl = $(`apDrvTag-${idx}`);
+        if (nEl && nEl.value.trim()) d.name = nEl.value.trim().toUpperCase().slice(0, 15);
+        if (tEl && tEl.value.trim()) {
+          d.tag = tEl.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 3).padEnd(3, 'X');
+        }
+      });
+      saveTrackSessionState();
+      updateDriverPills();
+      if (S.pitOverlayOpen) renderPitOverlay();
+      showHudToast('DRIVERS SAVED (/drivers.json + NVS)', 'bg-emerald-400 text-slate-950', 1200);
+    }
+    window.savePitApDrivers = savePitApDrivers;
+
+    function savePitApConfig() {
+      const ts = S.trackSession;
+      ts.config.wifiSsid = ($('inpPitSsid') ? $('inpPitSsid').value : '').trim();
+      ts.config.wifiPass = ($('inpPitPass') ? $('inpPitPass').value : '').trim();
+      ts.config.webhookUrl = ($('inpPitWebhook') ? $('inpPitWebhook').value : '').trim();
+      ts.config.autoSync = $('chkPitAutoSync') ? Boolean($('chkPitAutoSync').checked) : true;
+      ts.autoSyncEnabled = ts.config.autoSync;
+      saveTrackSessionState();
+      if (S.pitOverlayOpen) renderPitOverlay();
+      showHudToast('CONFIG SAVED (/config.json)', 'bg-amber-400 text-slate-950', 1200);
+    }
+    window.savePitApConfig = savePitApConfig;
+
+    function importPitApTrackJson() {
+      try {
+        const raw = ($('inpPitTrackJson') ? $('inpPitTrackJson').value : '').trim();
+        const obj = JSON.parse(raw);
+        if (!obj || !obj.name) throw new Error('Missing name');
+        const id = String(obj.id || obj.name).toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 16) || 'CUSTOM';
+        const rec = {
+          id,
+          name: String(obj.name).toUpperCase().slice(0, 22),
+          length_km: Number(obj.length_km) || 3.0,
+          target_lap_sec: Number(obj.target_lap_sec) || 90.0,
+          sf: obj.sf || { lat: 40.617, lon: -3.585, heading: 16, half_width_m: 14 },
+          sectors: Array.isArray(obj.sectors) ? obj.sectors.slice(0, 3) : []
+        };
+        const ts = S.trackSession;
+        const ei = ts.tracks.findIndex((t) => t.id === id);
+        if (ei >= 0) ts.tracks[ei] = rec;
+        else ts.tracks.push(rec);
+        ts.activeTrackId = id;
+        saveTrackSessionState();
+        if (S.pitOverlayOpen) renderPitOverlay();
+        showHudToast(`TRACK ADDED: ${rec.name}`, 'bg-cyan-400 text-slate-950', 1200);
+      } catch (e) {
+        showHudToast(`INVALID JSON: ${e.message}`, 'bg-rose-500 text-slate-950', 1400);
+      }
+    }
+    window.importPitApTrackJson = importPitApTrackJson;
+
+    function downloadPendingLapsJsonl() {
+      const ts = S.trackSession;
+      const lines = (ts.pendingLaps || []).map((r) => JSON.stringify(r)).join('\n');
+      const blob = new Blob([lines ? lines + '\n' : ''], { type: 'application/x-ndjson' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'pending_laps.jsonl';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    }
+    window.downloadPendingLapsJsonl = downloadPendingLapsJsonl;
 
     function switchMenuTab(tab, evt) {
       if (evt) evt.stopPropagation();
@@ -9521,14 +11056,22 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
         b0.textContent = STAGES[0].type;
         b0.className = `text-[18px] font-extrabold ${STAGES[0].type === 'TRACK' ? 'text-cyan-300' : 'text-emerald-400'}`;
       }
+      const isEs = (S.uiLang === 'es');
+      for (let i = 0; i < SETUP_DEFS.length; i++) {
+        setText(`setupLbl-${i}`, isEs ? SETUP_LABELS_ES[i] : SETUP_DEFS[i][0]);
+      }
+      for (let i = 0; i < DBG_DEFS.length; i++) {
+        setText(`dbgLbl-${i}`, isEs ? DBG_LABELS_ES[i] : DBG_DEFS[i][0]);
+      }
+      setText('btnHeaderLangToggle', tr('btnLangHdr'));
       const obdMode = S.dataSource === 'OBD_GPS';
       setText('setupVal-0', obdMode ? 'BLE OBD+GPS' : 'GPS ONLY');
       if (S.evMode) {
         const p = EV_VEHICLE_PRESETS[S.evPresetIdx];
-        setText('setupLbl-1', '2. EV PROFILE');
+        setText('setupLbl-1', isEs ? '2. PERFIL EV' : '2. EV PROFILE');
         setText('setupVal-1', p ? `${p.id} (${p.maxDriveKw}KW)` : `CUSTOM (${S.evMaxDriveKw}KW)`);
       } else {
-        setText('setupLbl-1', '2. REDLINE RPM');
+        setText('setupLbl-1', isEs ? '2. CORTE RPM' : '2. REDLINE RPM');
         setText('setupVal-1', `${S.redlineRpm} RPM`);
       }
       setText('setupVal-2', S.evMode
@@ -9589,7 +11132,12 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
         setText(`setupVal-${SETUP_IDX_BLE}`, 'OBD / PHONE / CAM');
       }
 
-      setText(`setupVal-${SETUP_IDX_SLEEP}`, 'SLEEP NOW');
+      setText(`setupVal-${SETUP_IDX_LANG}`, tr('langVal'));
+      setText(`setupVal-${SETUP_IDX_SLEEP}`, isEs ? 'REPOSO YA' : 'SLEEP NOW');
+      if ($('btnResSyncSheets')) {
+        const qn = (S.trackSession && S.trackSession.pendingLaps) ? S.trackSession.pendingLaps.length : 0;
+        $('btnResSyncSheets').textContent = qn > 0 ? `${tr('syncSheets')} (${qn})` : tr('syncSheets');
+      }
       updateAudioUiElements();
 
       setText('dbgVal-0', S.autoPhysics ? 'ON (BENCH SIM)' : 'OFF (SENSORS)');
@@ -9824,6 +11372,9 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
         else if (typeof window.openBleOverlay === 'function') window.openBleOverlay();
         else showHudToast('BLE OBD SCANNER OPENING', 'bg-sky-400 text-slate-950', 800);
         return;
+      } else if (actionIdx === SETUP_IDX_LANG) {
+        toggleUiLang(evt);
+        return;
       } else if (actionIdx === SETUP_IDX_SLEEP) {
         enterDeepSleep();
         return;
@@ -9938,7 +11489,7 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
         dbg.textContent =
           `GNSS ${HW.GNSS_NAME} ${S.gpsFixOk ? '3D' : 'LOST'} ${S.sats}/${HW.GNSS_MAX_SATS}SV HDOP ${S.hdop.toFixed(2)} @ ${HW.GNSS_HZ}Hz\n` +
           pwrLine +
-          `MIC ${HW.MIC_NAME} ${S.micMode === 2 ? 'OFF' : S.micDbFs.toFixed(1) + 'dBFS'}  SYNCS ${S.syncCount}  SD ${S.sdLogRows.length}r (${Math.round(hudHz)}Hz HUD)`;
+          `MIC ${HW.MIC_NAME} ${S.micMode === 2 ? 'OFF' : S.micDbFs.toFixed(1) + 'dBFS'}  SYNCS ${S.syncCount}  FLASH ${S.sdLogRows.length}r (${Math.round(hudHz)}Hz HUD)`;
       }
     }
 
@@ -10006,6 +11557,11 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
         if (id === 3) return { tone: 'rose', target: 'ENTER DEEP SLEEP' };
         return { tone: 'zinc', target: 'NO HOLD ACTION NOW' };
       }
+      if (S.pitOverlayOpen) {
+        if (id === 1) return { tone: 'emerald', target: S.uiLang === 'es' ? 'ELEMENTO ANTERIOR (BOX)' : 'PREV ITEM (PIT HUB)' };
+        if (id === 2) return { tone: 'amber', target: S.uiLang === 'es' ? 'APLICAR / SINCRONIZAR' : 'SELECT / SYNC SHEETS' };
+        return { tone: 'sky', target: S.uiLang === 'es' ? 'CERRAR BOX AL HUD' : 'CLOSE PIT HUB' };
+      }
       if (S.menuOpen) {
         if (id === 1) {
           const prevIdx = (S.menuFocusIdx - 1 + menuItemCount()) % menuItemCount();
@@ -10016,6 +11572,7 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
           if (S.menuTab === 'STAGES') return { tone: 'amber', target: `LOAD STAGE: ${itemName}` };
           if (S.menuTab === 'SETUP' && S.menuFocusIdx === SETUP_IDX_VOLUME) return { tone: 'emerald', target: `CYCLE VOLUME (${getAudioVolumePct()}%)` };
           if (S.menuTab === 'SETUP' && S.menuFocusIdx === SETUP_IDX_BLE) return { tone: 'amber', target: 'OPEN BLE OPTIONS HUB' };
+          if (S.menuTab === 'SETUP' && S.menuFocusIdx === SETUP_IDX_LANG) return { tone: 'emerald', target: S.uiLang === 'es' ? 'CAMBIAR IDIOMA (EN/ES)' : 'TOGGLE LANGUAGE (EN/ES)' };
           if (S.menuTab === 'SETUP' && S.menuFocusIdx === SETUP_IDX_SLEEP) return { tone: 'rose', target: 'POWER OFF HUD (SLEEP)' };
           if (S.menuTab === 'SETUP') return { tone: 'amber', target: `APPLY · ${itemName}` };
           return { tone: 'amber', target: `RUN: ${itemName}` };
@@ -10167,6 +11724,38 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
         } else if (id === 3) abortStartCountdown();
         return;
       }
+      if (S.pitOverlayOpen) {
+        const getFltTrackIdx = () => {
+          const flt = S.pitTrackFilter || 'ALL';
+          const out = [];
+          (S.trackSession.tracks || []).forEach((t, i) => {
+            if (flt === 'ALL' || String(t.series || '').toUpperCase().includes(flt)) out.push(i);
+          });
+          return out;
+        };
+        if (id === 1) {
+          if (S.driverEditorOpen) { S.kbFocusIdx = (S.kbFocusIdx + 1) % 41; }
+          else if (S.pitTab === 'DRIVERS') { S.pitFocusIdx = (S.pitFocusIdx + 1) % 8; }
+          else if (S.pitTab === 'TRACKS') { const fi = getFltTrackIdx(); S.pitFocusIdx = (S.pitFocusIdx + 1) % Math.max(1, fi.length); }
+          renderPitOverlay();
+        } else if (id === 2) {
+          if (S.driverEditorOpen) kbActivateFocusKey(S.kbFocusIdx, evt);
+          else if (S.pitTab === 'DRIVERS') selectDriverProfile(S.pitFocusIdx);
+          else if (S.pitTab === 'TRACKS') { const fi = getFltTrackIdx(); if (fi.length) selectTrackGate(fi[Math.max(0, Math.min(S.pitFocusIdx, fi.length - 1))]); }
+          else triggerSheetsSync();
+        } else {
+          if (S.driverEditorOpen) {
+            if (S.editField === 'NAME') { S.editField = 'TAG'; renderPitOverlay(); }
+            else kbSaveProfile(evt);
+            return;
+          }
+          const pt = ['DRIVERS', 'TRACKS', 'SYNC'];
+          const pi = pt.indexOf(S.pitTab);
+          if (pi === pt.length - 1) closePitOverlay();
+          else switchPitTab(pt[pi + 1]);
+        }
+        return;
+      }
       if (S.menuOpen) {
         if (id === 1) {
           S.menuFocusIdx = (S.menuFocusIdx + 1) % menuItemCount();
@@ -10207,6 +11796,24 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
         if (id === 3) enterDeepSleep();
         return;
       }
+      if (S.pitOverlayOpen) {
+        if (id === 1) {
+          if (S.driverEditorOpen) { S.kbFocusIdx = (S.kbFocusIdx + 40) % 41; }
+          else if (S.pitTab === 'DRIVERS') { S.pitFocusIdx = (S.pitFocusIdx + 7) % 8; }
+          else if (S.pitTab === 'TRACKS') {
+            const flt = S.pitTrackFilter || 'ALL';
+            const n = Math.max(1, (S.trackSession.tracks || []).filter((t) => flt === 'ALL' || String(t.series || '').toUpperCase().includes(flt)).length);
+            S.pitFocusIdx = (S.pitFocusIdx + n - 1) % n;
+          }
+          renderPitOverlay();
+        } else if (id === 2) {
+          executeIp67ShortTap(2);
+        } else {
+          if (S.driverEditorOpen) kbCancelProfile(evt);
+          else closePitOverlay();
+        }
+        return;
+      }
       if (S.menuOpen) {
         if (id === 1) {
           S.menuFocusIdx = (S.menuFocusIdx - 1 + menuItemCount()) % menuItemCount();
@@ -10238,6 +11845,7 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
       else if (isTimeslip) ctx = 'TIMESLIP';
       else if (S.resultsTimerSec > 0) ctx = 'RESULTS';
       else if (S.wrcStartTimerSec > 0) ctx = 'START';
+      else if (S.pitOverlayOpen) ctx = 'PIT';
       else if (S.menuOpen) ctx = 'MENU';
       else if (S.recce && S.recce.on) ctx = 'RECCE';
       else if (isDrag) ctx = 'DRAG';
@@ -10290,6 +11898,7 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
           3: ['ABORT', '', isDrag ? 'TAP: ABORT TREE' : 'TAP: ABORT', 'HOLD: SLEEP']
         },
         MENU: { 1: ['NEXT', 'ITEM', 'TAP: NEXT ITEM', 'HOLD: PREV ITEM'], 2: ['APPLY', '', 'TAP: APPLY', 'HOLD: APPLY'], 3: ['TAB', 'HOLD EXIT', 'TAP: NEXT TAB', 'HOLD: EXIT'] },
+        PIT: { 1: ['NEXT', 'ITEM', 'TAP: NEXT', 'HOLD: PREV'], 2: ['SELECT', 'SYNC', 'TAP: SELECT', 'HOLD: APPLY'], 3: ['PIT TAB', 'HOLD EXIT', 'TAP: NEXT TAB', 'HOLD: CLOSE'] },
         RECCE: { 1: [S.recce && S.recce.tab === 'LIVE' ? '+MARK' : 'NEXT', 'HOLD EXIT', S.recce && S.recce.tab === 'LIVE' ? 'TAP: +MARK' : 'TAP: NEXT', 'HOLD: EXIT RECCE'], 2: [S.recce && S.recce.tab === 'LIVE' ? (S.recce.rec === 'REC' ? 'PAUSE' : 'REC') : 'APPLY', 'HOLD UNDO', S.recce && S.recce.tab === 'LIVE' ? 'TAP: REC/PAUSE' : 'TAP: SELECT', 'HOLD: UNDO'], 3: ['TAB', 'HOLD EXIT', 'TAP: NEXT TAB', 'HOLD: EXIT RECCE'] },
         RUN: { 1: ['NEXT', 'VIEW', 'TAP: NEXT VIEW', 'HOLD: RECCE'], 2: ['PREV', 'VIEW', 'TAP: PREV VIEW', isF1 ? 'HOLD: 5 LIGHTS' : 'HOLD: WRC 5s'], 3: ['STAGE', 'HOLD OFF', 'TAP: STAGES', 'HOLD: SLEEP'] }
       }[ctx];
@@ -10302,7 +11911,7 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
 
     function onScreenPointerDown(evt) {
       if (S.powerPhase === 'SLEEP') return;
-      if (evt.target.closest('#btOverlay') || evt.target.closest('#recceOverlay') || evt.target.closest('#paddockMenuModal')) return;
+      if (evt.target.closest('#btOverlay') || evt.target.closest('#recceOverlay') || evt.target.closest('#paddockMenuModal') || evt.target.closest('#pitOverlayModal')) return;
       const scr = $('scr');
       const rect = scr.getBoundingClientRect();
       const k = (rect.width / scr.offsetWidth) || 1;
@@ -10399,6 +12008,7 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
 
         if (S.turnSplashTimer > 0) S.turnSplashTimer = Math.max(0, S.turnSplashTimer - teleDt);
         if (S.lapHoldSec > 0) S.lapHoldSec = Math.max(0, S.lapHoldSec - teleDt);
+        if (S.overallBadgeTimerSec > 0) S.overallBadgeTimerSec = Math.max(0, S.overallBadgeTimerSec - teleDt);
 
         if (S.powerPhase === 'BOOT_POST') {
           S.bootTimerSec += teleDt;
@@ -10485,12 +12095,43 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
       selectDrivingView(0);
       computeEvPowerAndBraking(S.longG, S.speedKph);
       syncDeltaSliderUI();
-      refreshSettingsUI();
+      applyUiLanguage();
+      updateDriverPills();
       updateHardwareHeaderAndButtonLabels(true);
+
+      // Clear native dialog.returnValue on close + progressive Safari closedby="any" light-dismiss fallback
+      const apDlg = $('pitApDialog');
+      if (apDlg) {
+        apDlg.addEventListener('close', () => { apDlg.returnValue = ''; });
+        if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
+          const outside = (ev) => {
+            const r = apDlg.getBoundingClientRect();
+            return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+          };
+          let pressedOut = false;
+          apDlg.addEventListener('pointerdown', (ev) => { pressedOut = outside(ev); });
+          apDlg.addEventListener('pointerup', (ev) => { if (pressedOut && outside(ev)) apDlg.close(); });
+        }
+      }
       setScaleMode('fit');
       window.addEventListener('resize', applyScale);
 
       window.addEventListener('keydown', (e) => {
+        if (S.pitOverlayOpen && S.pitTab === 'DRIVERS' && S.driverEditorOpen) {
+          const apOpen = $('pitApDialog') && $('pitApDialog').open;
+          if (!apOpen) {
+            if (e.key === 'Escape') { e.preventDefault(); kbCancelProfile(e); return; }
+            if (e.key === 'Enter') { e.preventDefault(); kbSaveProfile(e); return; }
+            if (e.key === 'Tab') { e.preventDefault(); S.editField = (S.editField === 'NAME') ? 'TAG' : 'NAME'; renderPitOverlay(); return; }
+            if (e.key === 'Backspace') { e.preventDefault(); kbBackspace(e); return; }
+            if (e.key === ' ') { e.preventDefault(); kbPressChar(' ', e); return; }
+            if (e.key.length === 1 && /^[a-zA-Z0-9]$/.test(e.key)) {
+              e.preventDefault();
+              kbPressChar(e.key.toUpperCase(), e);
+              return;
+            }
+          }
+        }
         if (e.key === 'Escape' && (S.activeHoldPreviewBtn || S.btnDownTime[1] > 0 || S.btnDownTime[2] > 0 || S.btnDownTime[3] > 0)) {
           e.preventDefault();
           [1, 2, 3].forEach((b) => {
@@ -11055,6 +12696,7 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
       el.addEventListener('click', (e) => e.stopPropagation());
 
       // Setup Menu Card 10 (BLE OPTIONS: OBD, CAR AUDIO, CAMERA BLE)
+      window.openOverlay = openOverlay;
       window.openBleOverlay = openOverlay;
       window.openCarBtOverlay = () => openOverlay(false, 'CAR');
       window.openCamBleOverlay = () => openOverlay(false, 'CAM');
@@ -14277,6 +15919,65 @@ function setLedSlot(id, hexColor, intensity = 1.0) {
       applyRaceNotes(S.stageIdx);
     })();
   </script>
+
+  <!-- PIT WI-FI AP SIMULATOR MODAL (NATIVE TOP-LAYER DIALOG · RALLY-HUD-SETUP @ 192.168.4.1) -->
+  <dialog id="pitApDialog" closedby="any" aria-labelledby="pitApDialogTitle" class="font-tech">
+    <div style="background:#0f172a;border-bottom:2px solid #1e293b;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
+      <div>
+        <div id="pitApDialogTitle" style="font-size:18px;font-weight:800;color:#22d3ee;line-height:1.1;">PIT WI-FI AP PORTAL · 192.168.4.1</div>
+        <div id="pitApDialogSub" style="font-size:12px;color:#94a3b8;margin-top:2px;">SSID: RALLY-HUD-SETUP (rally1234) · Internal Flash LittleFS (/config.json, /drivers.json, /tracks/*.json)</div>
+      </div>
+      <form method="dialog" style="margin:0;">
+        <button id="btnPitApClose" type="submit" value="close" style="padding:6px 14px;border-radius:6px;background:#e11d48;color:#fff;font-weight:800;font-size:14px;cursor:pointer;border:none;">✕ CLOSE</button>
+      </form>
+    </div>
+    <div style="padding:14px 16px;overflow-y:auto;display:flex;flex-direction:column;gap:16px;flex:1;">
+      <section style="border:1px solid #1e293b;background:#020617;border-radius:8px;padding:12px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+          <h3 id="pitApDriversTitle" style="font-size:14px;font-weight:800;color:#34d399;margin:0;">1. 8 DRIVER PROFILES (/drivers.json + NVS)</h3>
+          <button id="btnPitApSaveDrivers" type="button" onclick="savePitApDrivers()" style="padding:5px 12px;border-radius:6px;background:#10b981;color:#020617;font-weight:800;font-size:13px;cursor:pointer;border:none;">SAVE DRIVERS</button>
+        </div>
+        <div id="pitApDriversRows" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;"></div>
+      </section>
+
+      <section style="border:1px solid #1e293b;background:#020617;border-radius:8px;padding:12px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+          <h3 id="pitApConfigTitle" style="font-size:14px;font-weight:800;color:#fbbf24;margin:0;">2. GOOGLE SHEETS WEBHOOK &amp; PIT WI-FI (/config.json)</h3>
+          <button id="btnPitApSaveConfig" type="button" onclick="savePitApConfig()" style="padding:5px 12px;border-radius:6px;background:#f59e0b;color:#020617;font-weight:800;font-size:13px;cursor:pointer;border:none;">SAVE CONFIG</button>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;font-size:13px;">
+          <label style="display:flex;flex-direction:column;gap:3px;color:#cbd5e1;">
+            <span>Wi-Fi SSID</span>
+            <input id="inpPitSsid" type="text" placeholder="Hotspot SSID" style="padding:6px 8px;border-radius:6px;background:#0f172a;border:1px solid #334155;color:#fff;font-size:13px;" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;color:#cbd5e1;">
+            <span>Wi-Fi Password</span>
+            <input id="inpPitPass" type="password" placeholder="Hotspot Password" style="padding:6px 8px;border-radius:6px;background:#0f172a;border:1px solid #334155;color:#fff;font-size:13px;" />
+          </label>
+          <label style="grid-column:span 2;display:flex;flex-direction:column;gap:3px;color:#cbd5e1;">
+            <span>Google Apps Script Web App URL (https://script.google.com/macros/s/.../exec)</span>
+            <input id="inpPitWebhook" type="url" placeholder="https://script.google.com/macros/s/.../exec (leave blank for offline demo sync)" style="padding:6px 8px;border-radius:6px;background:#0f172a;border:1px solid #334155;color:#fff;font-size:13px;" />
+          </label>
+          <label style="grid-column:span 2;display:flex;align-items:center;gap:8px;color:#e2e8f0;cursor:pointer;">
+            <input id="chkPitAutoSync" type="checkbox" style="width:16px;height:16px;accent-color:#22d3ee;" />
+            <span id="lblPitAutoSync">Auto-sync pending laps when stationary (&lt; 3 km/h)</span>
+          </label>
+        </div>
+      </section>
+
+      <section style="border:1px solid #1e293b;background:#020617;border-radius:8px;padding:12px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+          <h3 id="pitApTrackTitle" style="font-size:14px;font-weight:800;color:#38bdf8;margin:0;">3. TRACK GATES (/tracks/*.json) &amp; QUEUE (/queue/pending_laps.jsonl)</h3>
+          <div style="display:flex;gap:6px;">
+            <button id="btnPitApDownloadQueue" type="button" onclick="downloadPendingLapsJsonl()" style="padding:5px 10px;border-radius:6px;background:#1e293b;color:#e2e8f0;font-weight:700;font-size:12px;cursor:pointer;border:1px solid #475569;">EXPORT JSONL</button>
+            <button id="btnPitApImportTrack" type="button" onclick="importPitApTrackJson()" style="padding:5px 10px;border-radius:6px;background:#38bdf8;color:#020617;font-weight:800;font-size:12px;cursor:pointer;border:none;">ADD TRACK JSON</button>
+          </div>
+        </div>
+        <textarea id="inpPitTrackJson" rows="3" style="width:100%;padding:6px 8px;border-radius:6px;background:#0f172a;border:1px solid #334155;color:#e2e8f0;font-family:monospace;font-size:12px;">{"id":"CUSTOM1","name":"CIRCUITO TEST","length_km":3.25,"sf":{"lat":40.617,"lon":-3.585,"heading":16,"half_width_m":14}}</textarea>
+        <div id="pitApQueuePreview" style="margin-top:8px;font-family:monospace;font-size:11px;color:#94a3b8;max-height:76px;overflow-y:auto;white-space:pre;"></div>
+      </section>
+    </div>
+  </dialog>
 </body>
 
 </html>

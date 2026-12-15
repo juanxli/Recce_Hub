@@ -22,6 +22,9 @@ class MainScreenViewModelTest {
     assertEquals(12, PhoneRemoteOpcode.ABORT_COUNTDOWN)
     assertEquals(13, PhoneRemoteOpcode.CYCLE_FREE_TYPE)
     assertEquals(14, PhoneRemoteOpcode.TOGGLE_GATE_MODE)
+    assertEquals(15, PhoneRemoteOpcode.OPEN_TRACK_MAP)
+    assertEquals(16, PhoneRemoteOpcode.SELECT_DRIVER)
+    assertEquals(17, PhoneRemoteOpcode.TOGGLE_REVERSE)
   }
 
   @Test

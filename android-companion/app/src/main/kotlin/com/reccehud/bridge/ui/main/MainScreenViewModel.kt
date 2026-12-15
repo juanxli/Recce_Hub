@@ -112,6 +112,39 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 
   fun sendCmd(opcode: Int, arg: Int = 0) = withClient { it.sendCmd(opcode, arg) }
 
+  fun resetGnssJitter() = withClient { it.resetGnssJitter() }
+
+  fun downloadHudData() = withClient { it.downloadHudData() }
+
+  fun cancelHudDataDownload() = withClient { it.cancelHudDataDownload() }
+
+  fun uploadDriversToHud(json: String) = withClient { it.uploadJsonToHud(1, "drivers.json", json) }
+
+  fun uploadCustomTrackToHud(fileName: String, json: String) =
+    withClient { it.uploadJsonToHud(2, fileName, json) }
+
+  fun refreshLocalDownloads() = withClient { it.listLocalDownloadedFiles() }
+
+  fun clearLocalDownloads() = withClient { it.clearLocalDownloads() }
+
+  fun readDownloadedFilesBase64Json(): String =
+    boundService?.bleClient?.readDownloadedFilesBase64Json() ?: "[]"
+
+  fun getLocalDownloadedFiles(): List<String> =
+    boundService?.bleClient?.listLocalDownloadedFiles() ?: emptyList()
+
+  fun readDownloadedFileBase64(name: String): String? =
+    boundService?.bleClient?.readDownloadedFileBase64(name)
+
+  fun readDownloadedTextFile(name: String): String? {
+    val b64 = readDownloadedFileBase64(name) ?: return null
+    return try {
+      String(android.util.Base64.decode(b64, android.util.Base64.DEFAULT), Charsets.UTF_8)
+    } catch (_: Exception) {
+      null
+    }
+  }
+
   override fun onCleared() {
     stateCollectorJob?.cancel()
     pendingActions.clear()

@@ -58,7 +58,7 @@ class HudBridgeService : Service() {
     serviceScope.launch {
       bleClient.state.collectLatest { st ->
         when (st.linkState) {
-          BleLinkState.CONNECTING, BleLinkState.LINKED -> {
+          BleLinkState.CONNECTING, BleLinkState.LINKED, BleLinkState.RECONNECTING -> {
             promoteForeground(st)
           }
           BleLinkState.DISCONNECTED, BleLinkState.SCANNING -> {
@@ -157,6 +157,7 @@ class HudBridgeService : Service() {
     val contentText = when (linkState) {
       BleLinkState.LINKED -> "Linked to $devName (0xFF10)"
       BleLinkState.CONNECTING -> "Connecting to $devName..."
+      BleLinkState.RECONNECTING -> "Reconnecting to $devName (out of range)..."
       BleLinkState.SCANNING -> "Scanning for T4S3_HUD..."
       BleLinkState.DISCONNECTED -> "Preparing RECCE HUD bridge..."
     }

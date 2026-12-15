@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "hud_logic_pure.h"
+#include "hud_i18n.h"
 #include "codriver_soundbank.h"
 
 void setUp(void) {}
@@ -172,6 +173,737 @@ void test_soundbank_parse_modifiers_to_cues(void) {
     TEST_ASSERT_EQUAL(CUE_JUMP, cues[1]);
 }
 
+void test_utf8_spanish_glyph_decoder(void) {
+    const char* s = "A\xC2\xB0\xC2\xB7\xC2\xA1\xC2\xBF"
+                    "\xC3\x81\xC3\x89\xC3\x8D\xC3\x91\xC3\x93\xC3\x9A\xC3\x9C"
+                    "\xC3\xA1\xC3\xA9\xC3\xAD\xC3\xB1\xC3\xB3\xC3\xBA\xC3\xBC"
+                    "Z";
+    const char* p = s;
+    const uint8_t expected[] = {
+        'A', 127, 128, 129, 130,
+        131, 132, 133, 134, 135, 136, 137,
+        138, 139, 140, 141, 142, 143, 144,
+        'Z', 0
+    };
+    for (size_t i = 0; i < sizeof(expected); i++) {
+        uint8_t got = hud_pure::decodeUtf8FontCode(p);
+        TEST_ASSERT_EQUAL_UINT8(expected[i], got);
+    }
+
+    // Lone high byte must not hang and advances safely
+    const char bad[2] = { (char)0xFF, '\0' };
+    const char* bp = bad;
+    (void)hud_pure::decodeUtf8FontCode(bp);
+    TEST_ASSERT_EQUAL_UINT8(0, hud_pure::decodeUtf8FontCode(bp));
+}
+
+void test_gate_line_2d_and_crossing_interpolation(void) {
+    // Heading 0 deg (North) at lat=40.617, lon=-3.585, halfWidth=15m
+    const hud_pure::GateLine2D gate = hud_pure::makePerpGateFromPoint(40.617, -3.585, 0.0f, 15.0f);
+    TEST_ASSERT_TRUE(gate.valid);
+    TEST_ASSERT_TRUE(gate.hasHeading);
+    TEST_ASSERT_TRUE(fabs(gate.lonA - gate.lonB) > 0.0001);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, (float)gate.latA, (float)gate.latB);
+
+    // Move due North across gate midpoint from t=10.00s to t=10.04s (25 Hz fix)
+    float crossT = 0.0f;
+    float frac = 0.0f;
+    const bool hit = hud_pure::checkGateCrossing2D(
+        40.61691, -3.585, 10.00f,
+        40.61709, -3.585, 10.04f,
+        gate, crossT, frac);
+    TEST_ASSERT_TRUE(hit);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 0.50f, frac);
+    TEST_ASSERT_FLOAT_WITHIN(0.005f, 10.02f, crossT);
+
+    // Opposite heading crossing (due South through Northbound gate) must be rejected
+    const bool revHit = hud_pure::checkGateCrossing2D(
+        40.61709, -3.585, 11.00f,
+        40.61691, -3.585, 11.04f,
+        gate, crossT, frac);
+    TEST_ASSERT_FALSE(revHit);
+
+    // Missed gate far to the East must be rejected
+    const bool missHit = hud_pure::checkGateCrossing2D(
+        40.61691, -3.5840, 12.00f,
+        40.61709, -3.5840, 12.04f,
+        gate, crossT, frac);
+    TEST_ASSERT_FALSE(missHit);
+}
+
+void test_pure_json_helpers_and_escape(void) {
+    const char* sample =
+        "{\"name\":\"Circuit \\\"Jarama\\\"\",\"length_km\":3.85,\"auto_sync\":false,"
+        "\"sf\":{\"lat\":40.617,\"lon\":-3.585,\"heading\":16}}";
+
+    char nameBuf[48] = "";
+    TEST_ASSERT_TRUE(hud_pure::jsonGetString(sample, "name", nameBuf, sizeof(nameBuf)));
+    TEST_ASSERT_EQUAL_STRING("Circuit \"Jarama\"", nameBuf);
+
+    double lenKm = 0.0;
+    TEST_ASSERT_TRUE(hud_pure::jsonGetDouble(sample, "length_km", lenKm));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 3.85f, (float)lenKm);
+
+    bool autoSync = true;
+    TEST_ASSERT_TRUE(hud_pure::jsonGetBool(sample, "auto_sync", autoSync));
+    TEST_ASSERT_FALSE(autoSync);
+
+    const char* sfObj = nullptr;
+    size_t sfLen = 0;
+    TEST_ASSERT_TRUE(hud_pure::jsonExtractObjectForKey(sample, "sf", sfObj, sfLen));
+    double lon = 0.0;
+    TEST_ASSERT_TRUE(hud_pure::jsonGetDoubleSpan(sfObj, sfLen, "lon", lon));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, -3.585f, (float)lon);
+
+    char esc[32] = "";
+    hud_pure::jsonEscapeCopy("A\"B\\C\nD", esc, sizeof(esc));
+    TEST_ASSERT_EQUAL_STRING("A\\\"B\\\\C D", esc);
+}
+
+void test_format_lap_time_and_dual_best_and_slug(void) {
+    char fmt[20] = "";
+    hud_pure::formatLapTimeMs(102.456f, fmt, sizeof(fmt));
+    TEST_ASSERT_EQUAL_STRING("1:42.456", fmt);
+
+    hud_pure::formatLapTimeMs(48.12f, fmt, sizeof(fmt));
+    TEST_ASSERT_EQUAL_STRING("48.120", fmt);
+
+    hud_pure::formatLapTimeMs(0.0f, fmt, sizeof(fmt));
+    TEST_ASSERT_EQUAL_STRING("--:--.---", fmt);
+
+    float drvBest = 0.0f;
+    float overallBest = 0.0f;
+    bool newDrv = false;
+    bool newOverall = false;
+
+    // Invalid lap never updates bests
+    hud_pure::evaluateDriverAndOverallBest(99.5f, false, drvBest, overallBest, newDrv, newOverall);
+    TEST_ASSERT_FALSE(newDrv);
+    TEST_ASSERT_FALSE(newOverall);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, drvBest);
+
+    // First valid lap sets both driver and overall best
+    hud_pure::evaluateDriverAndOverallBest(105.2f, true, drvBest, overallBest, newDrv, newOverall);
+    TEST_ASSERT_TRUE(newDrv);
+    TEST_ASSERT_TRUE(newOverall);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 105.2f, drvBest);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 105.2f, overallBest);
+
+    // Second driver starts with drvBest = 0 while overallBest = 105.2 -> 106.0 beats personal best only
+    float drv2Best = 0.0f;
+    hud_pure::evaluateDriverAndOverallBest(106.0f, true, drv2Best, overallBest, newDrv, newOverall);
+    TEST_ASSERT_TRUE(newDrv);
+    TEST_ASSERT_FALSE(newOverall);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 106.0f, drv2Best);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 105.2f, overallBest);
+
+    char slug[20] = "";
+    hud_pure::sanitizeFileSlug("Circuito Jarama (S/F)", slug, sizeof(slug), 16);
+    TEST_ASSERT_EQUAL_STRING("CIRCUITO_JARAMA", slug);
+}
+
+void test_i18n_catalog_integrity(void) {
+    TEST_ASSERT_TRUE(STR_COUNT >= 315);
+    for (uint16_t i = 0; i < STR_COUNT; i++) {
+        TEST_ASSERT_NOT_NULL(kHudStrKeys[i]);
+        TEST_ASSERT_TRUE(strlen(kHudStrKeys[i]) > 0);
+        TEST_ASSERT_NOT_NULL(kHudStrEn[i]);
+        TEST_ASSERT_TRUE(strlen(kHudStrEn[i]) > 0);
+        TEST_ASSERT_NOT_NULL(kHudStrEs[i]);
+        TEST_ASSERT_TRUE(strlen(kHudStrEs[i]) > 0);
+        for (uint16_t j = i + 1; j < STR_COUNT; j++) {
+            TEST_ASSERT_TRUE(strcmp(kHudStrKeys[i], kHudStrKeys[j]) != 0);
+        }
+    }
+    HudI18n::instance().clearOverrides();
+    TEST_ASSERT_EQUAL_STRING(kHudStrEn[STR_PIT_TITLE], hudTr(STR_PIT_TITLE, LANG_EN));
+    TEST_ASSERT_EQUAL_STRING(kHudStrEs[STR_PIT_TITLE], hudTr(STR_PIT_TITLE, LANG_ES));
+    TEST_ASSERT_EQUAL_STRING(kHudStrEn[STR_LANG_VAL], hudTr(STR_LANG_VAL, LANG_EN));
+    TEST_ASSERT_EQUAL_STRING(kHudStrEs[STR_LANG_VAL], hudTr(STR_LANG_VAL, LANG_ES));
+    TEST_ASSERT_EQUAL_STRING("3. SINC.", hudTr(STR_PIT_TAB_SYNC, LANG_ES));
+    TEST_ASSERT_EQUAL_STRING("EDIT PROFILE", hudTr(STR_EDIT_TAG, LANG_EN));
+    TEST_ASSERT_EQUAL_STRING("EDITAR PERFIL", hudTr(STR_EDIT_TAG, LANG_ES));
+    TEST_ASSERT_EQUAL_STRING("V. BOX: ON", hudTr(STR_INLAP_ON, LANG_ES));
+
+    // Single-pass O(N) double-buffered override load & clear
+    const char* ovJson = "{\"pit_title\":\"CUSTOM PIT\",\"unknown_key\":\"SKIP\",\"inlap_on\":\"BOX ON\"}";
+    TEST_ASSERT_TRUE(HudI18n::instance().loadFromJsonBuffer(ovJson, strlen(ovJson), LANG_ES));
+    TEST_ASSERT_EQUAL_STRING("CUSTOM PIT", hudTr(STR_PIT_TITLE, LANG_ES));
+    TEST_ASSERT_EQUAL_STRING("BOX ON", hudTr(STR_INLAP_ON, LANG_ES));
+    // Non-overridden ES key falls back to compiled table; EN unaffected
+    TEST_ASSERT_EQUAL_STRING("3. SINC.", hudTr(STR_PIT_TAB_SYNC, LANG_ES));
+    TEST_ASSERT_EQUAL_STRING("TRACK-DAY & PIT HUB", hudTr(STR_PIT_TITLE, LANG_EN));
+    HudI18n::instance().clearOverrides();
+    TEST_ASSERT_EQUAL_STRING("BOXES Y PISTA", hudTr(STR_PIT_TITLE, LANG_ES));
+
+    // Malformed JSON containing stray closing brackets must terminate cleanly (no infinite loop)
+    const char* badI18n = "{] \"pit_title\":\"SHOULD_NOT_HANG\"}";
+    (void)HudI18n::instance().loadFromJsonBuffer(badI18n, strlen(badI18n), LANG_EN);
+    HudI18n::instance().clearOverrides();
+}
+
+void test_null_island_and_mode_filtered_views(void) {
+    TEST_ASSERT_TRUE(hud_pure::isNullIslandCoord(0.0, 0.0));
+    TEST_ASSERT_TRUE(hud_pure::isNullIslandCoord(0.00005, -0.00005));
+    TEST_ASSERT_TRUE(hud_pure::isNullIslandCoord(NAN, -3.585));
+    TEST_ASSERT_TRUE(hud_pure::isNullIslandCoord(40.617, INFINITY));
+    TEST_ASSERT_FALSE(hud_pure::isNullIslandCoord(40.617, -3.585));
+    TEST_ASSERT_FALSE(hud_pure::isNullIslandCoord(0.0, -3.585));
+
+    // DASH (stageType=3): [0, 3, 4]
+    TEST_ASSERT_EQUAL_UINT8(3, hud_pure::nextDrivingView(0, 3, +1));
+    TEST_ASSERT_EQUAL_UINT8(4, hud_pure::nextDrivingView(3, 3, +1));
+    TEST_ASSERT_EQUAL_UINT8(0, hud_pure::nextDrivingView(4, 3, +1));
+    TEST_ASSERT_EQUAL_UINT8(4, hud_pure::nextDrivingView(0, 3, -1));
+    TEST_ASSERT_EQUAL_UINT8(0, hud_pure::nextDrivingView(2, 3, +1)); // invalid view resets to 0
+
+    // TRACK (stageType=1): [0, 1, 3, 4] (skips View 2)
+    TEST_ASSERT_EQUAL_UINT8(1, hud_pure::nextDrivingView(0, 1, +1));
+    TEST_ASSERT_EQUAL_UINT8(3, hud_pure::nextDrivingView(1, 1, +1));
+    TEST_ASSERT_EQUAL_UINT8(4, hud_pure::nextDrivingView(3, 1, +1));
+    TEST_ASSERT_EQUAL_UINT8(0, hud_pure::nextDrivingView(4, 1, +1));
+    TEST_ASSERT_EQUAL_UINT8(1, hud_pure::nextDrivingView(3, 1, -1));
+
+    // RALLY (0) & DRAG (2): [0, 1, 2, 3, 4]
+    TEST_ASSERT_EQUAL_UINT8(2, hud_pure::nextDrivingView(1, 0, +1));
+    TEST_ASSERT_EQUAL_UINT8(2, hud_pure::nextDrivingView(1, 2, +1));
+    TEST_ASSERT_EQUAL_UINT8(4, hud_pure::nextDrivingView(0, 0, -1));
+}
+
+void test_microsector_scoring_and_sanitizers(void) {
+    bool hasBest = false;
+    float bestSec = 0.0f;
+    // Lap 1 baseline -> Cyan (4)
+    TEST_ASSERT_EQUAL_UINT8(4, hud_pure::scoreMicroSector(8.00f, false, hasBest, bestSec, 0.08f));
+    TEST_ASSERT_TRUE(hasBest);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 8.00f, bestSec);
+    // Lap 2 significantly faster -> Purple (2) & updates best
+    TEST_ASSERT_EQUAL_UINT8(2, hud_pure::scoreMicroSector(7.80f, true, hasBest, bestSec, 0.08f));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 7.80f, bestSec);
+    // Lap 3 slightly faster / within 0.02s -> Green (1)
+    TEST_ASSERT_EQUAL_UINT8(1, hud_pure::scoreMicroSector(7.79f, true, hasBest, bestSec, 0.08f));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 7.79f, bestSec);
+    // Lap 4 slower -> Amber (3)
+    TEST_ASSERT_EQUAL_UINT8(3, hud_pure::scoreMicroSector(8.10f, true, hasBest, bestSec, 0.08f));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 7.79f, bestSec);
+
+    // Driver name & tag sanitization against quotes, backslashes & control chars
+    char nameOut[16] = "";
+    char tagOut[4] = "";
+    hud_pure::sanitizeDriverName("  \"Juan\\ \n  S.\" ", nameOut, sizeof(nameOut), 0);
+    TEST_ASSERT_EQUAL_STRING("JUAN S.", nameOut);
+    hud_pure::sanitizeDriverName("\"\x01\\   ", nameOut, sizeof(nameOut), 2);
+    TEST_ASSERT_EQUAL_STRING("DRIVER 3", nameOut);
+    hud_pure::sanitizeDriverTag("\"a\\b", "FALLBACK", tagOut, sizeof(tagOut));
+    TEST_ASSERT_EQUAL_STRING("ABX", tagOut);
+    hud_pure::sanitizeDriverTag("\"\\", "Juan", tagOut, sizeof(tagOut));
+    TEST_ASSERT_EQUAL_STRING("JUA", tagOut);
+}
+
+void test_portal_security_and_track_upload_validation(void) {
+    // Allowlist check
+    TEST_ASSERT_TRUE(hud_pure::isAllowedPortalDownloadPath("/logs/2026-01-01_JUA.csv"));
+    TEST_ASSERT_TRUE(hud_pure::isAllowedPortalDownloadPath("/recce/T4S3_STAGE_P1_PN.csv"));
+    TEST_ASSERT_TRUE(hud_pure::isAllowedPortalDownloadPath("/tracks/jarama.json"));
+    TEST_ASSERT_TRUE(hud_pure::isAllowedPortalDownloadPath("/queue/pending_laps.jsonl"));
+
+    // Must block secrets, traversal & directories
+    TEST_ASSERT_FALSE(hud_pure::isAllowedPortalDownloadPath("/config.json"));
+    TEST_ASSERT_FALSE(hud_pure::isAllowedPortalDownloadPath("/drivers.json"));
+    TEST_ASSERT_FALSE(hud_pure::isAllowedPortalDownloadPath("/logs/../config.json"));
+    TEST_ASSERT_FALSE(hud_pure::isAllowedPortalDownloadPath("/tracks/"));
+    TEST_ASSERT_FALSE(hud_pure::isAllowedPortalDownloadPath("tracks/jarama.json"));
+    TEST_ASSERT_FALSE(hud_pure::isAllowedPortalDownloadPath("/logs/a\\b.csv"));
+
+    // Upload slug strips .json case-insensitively before truncating to 24 chars
+    char slug[28] = "";
+    TEST_ASSERT_TRUE(hud_pure::sanitizeTrackUploadSlug("/dir/Circuit_De_Barcelona_Catalunya.JSON", slug, sizeof(slug)));
+    TEST_ASSERT_EQUAL_STRING("circuit_de_barcelona_cat", slug);
+    TEST_ASSERT_FALSE(hud_pure::sanitizeTrackUploadSlug(".json", slug, sizeof(slug)));
+    TEST_ASSERT_FALSE(hud_pure::sanitizeTrackUploadSlug("///", slug, sizeof(slug)));
+
+    // Track JSON validator
+    const char* goodTrk = " {\"id\":\"JRM\",\"name\":\"JARAMA\",\"length_km\":3.85} ";
+    const char* noNameTrk = "{\"id\":\"JRM\",\"length_km\":3.85}";
+    const char* badWrap = "[\"name\":\"JARAMA\"]";
+    const char* malformedBracket = "{\"a\":], \"id\":\"BAD\"}";
+    TEST_ASSERT_TRUE(hud_pure::isValidTrackUploadJson(goodTrk, strlen(goodTrk)));
+    TEST_ASSERT_FALSE(hud_pure::isValidTrackUploadJson(noNameTrk, strlen(noNameTrk)));
+    TEST_ASSERT_FALSE(hud_pure::isValidTrackUploadJson(badWrap, strlen(badWrap)));
+    TEST_ASSERT_FALSE(hud_pure::isValidTrackUploadJson(malformedBracket, strlen(malformedBracket)));
+}
+
+void test_imu_gravity_removal_static_tilted_and_dynamic(void) {
+    hud_pure::ImuGravityFilter f;
+    // 1. Flat upright & flat inverted resting states produce zero horizontal G
+    f.resetFromRestingSample(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, true);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, f.longG);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, f.latG);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 0.0f, f.tiltDeg);
+
+    f.resetFromRestingSample(0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f, true);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, f.longG);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, f.latG);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 0.0f, f.tiltDeg);
+
+    // 2. Pitched 45 deg & 80 deg (steep windshield mount) at rest -> zero G leak + accurate tilt
+    const float kDeg2Rad = 3.1415926535f / 180.0f;
+    float s45 = sinf(45.0f * kDeg2Rad), c45 = cosf(45.0f * kDeg2Rad);
+    f.resetFromRestingSample(-s45, 0.0f, c45, 0.0f, 0.0f, 0.0f, true);
+    for (int i = 0; i < 40; i++) {
+        f.step(-s45, 0.0f, c45, 0.0f, 0.0f, 0.0f, 0.005f, 0.0f);
+    }
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, f.longG);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, f.latG);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 45.0f, f.tiltDeg);
+
+    // 3. Pure +1.0g horizontal longitudinal acceleration while pitched 45 deg
+    // At gHat = (-s45, 0, c45), eLong = eLat x gHat = (0,1,0) x (-s45,0,c45) = (c45, 0, s45)
+    f.step(-s45 + c45, 0.0f, c45 + s45, 0.0f, 0.0f, 0.0f, 0.005f, 40.0f);
+    TEST_ASSERT_FLOAT_WITHIN(0.03f, 1.0f, f.longG);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, f.latG);
+
+    // 80 deg steep mount at rest -> zero leak
+    float s80 = sinf(80.0f * kDeg2Rad), c80 = cosf(80.0f * kDeg2Rad);
+    f.resetFromRestingSample(-s80, 0.0f, c80, 0.0f, 0.0f, 0.0f, true);
+    f.step(-s80, 0.0f, c80, 0.0f, 0.0f, 0.0f, 0.005f, 0.0f);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, f.longG);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, f.latG);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 80.0f, f.tiltDeg);
+
+    // 4. Dynamic 30 deg rotation in hand over 0.5s (pure rotation, zero linear accel)
+    f.resetFromRestingSample(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, true);
+    const float targetAngle = 30.0f * kDeg2Rad;
+    const float rateX = targetAngle / 0.5f; // +X rotation tilts g into +Y
+    for (int k = 1; k <= 100; k++) {
+        float ang = targetAngle * ((float)k / 100.0f);
+        f.step(0.0f, sinf(ang), cosf(ang), rateX, 0.0f, 0.0f, 0.005f, 0.0f);
+        TEST_ASSERT_TRUE(fabsf(f.longG) < 0.05f);
+        TEST_ASSERT_TRUE(fabsf(f.latG) < 0.05f);
+    }
+
+    // 5. Sustained 1.0g cornering while driving (80 kph, yaw = 0.4 rad/s) for 3.0s
+    f.resetFromRestingSample(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, true);
+    f.settleSec = 0.0f; // Fast boot settle completed before turn
+    for (int k = 0; k < 600; k++) {
+        f.step(0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.4f, 0.005f, 80.0f);
+    }
+    TEST_ASSERT_TRUE(f.latG > 0.90f);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 0.0f, f.longG);
+
+    // 6. 3-Pose IMU orientation solver (identity, inverted/rotated, wrong-hand, too-close)
+    float rId[9] = {}, orthoErr = 99.0f;
+    const float idUp[3] = {0.0f, 0.0f, 1.0f};
+    const float idScr[3] = {1.0f, 0.0f, 0.0f};
+    const float idRight[3] = {0.0f, 1.0f, 0.0f};
+    TEST_ASSERT_EQUAL_UINT8(hud_pure::IMU_CAL_OK,
+                            hud_pure::solveImuOrientation3Pose(idUp, idScr, idRight, rId, &orthoErr));
+    TEST_ASSERT_TRUE(hud_pure::isValidImuRotMat(rId));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, orthoErr);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.0f, rId[0]);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.0f, rId[4]);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.0f, rId[8]);
+
+    float rInv[9] = {};
+    const float invUp[3] = {0.0f, 0.0f, -1.0f};
+    const float invScr[3] = {1.0f, 0.0f, 0.0f};
+    const float invRight[3] = {0.0f, -1.0f, 0.0f};
+    TEST_ASSERT_EQUAL_UINT8(hud_pure::IMU_CAL_OK,
+                            hud_pure::solveImuOrientation3Pose(invUp, invScr, invRight, rInv, &orthoErr));
+    TEST_ASSERT_TRUE(hud_pure::isValidImuRotMat(rInv));
+    float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+    hud_pure::applyImuRotMat(rInv, invUp[0], invUp[1], invUp[2], ox, oy, oz);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, ox);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, oy);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 1.0f, oz);
+    hud_pure::applyImuRotMat(rInv, invScr[0], invScr[1], invScr[2], ox, oy, oz);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 1.0f, ox);
+    hud_pure::applyImuRotMat(rInv, invRight[0], invRight[1], invRight[2], ox, oy, oz);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 1.0f, oy);
+
+    TEST_ASSERT_EQUAL_UINT8(hud_pure::IMU_CAL_WRONG_HAND,
+                            hud_pure::solveImuOrientation3Pose(idUp, idScr, invRight, rInv, &orthoErr));
+    const float nearUp[3] = {0.1f, 0.0f, 0.995f};
+    TEST_ASSERT_EQUAL_UINT8(hud_pure::IMU_CAL_TOO_CLOSE,
+                            hud_pure::solveImuOrientation3Pose(idUp, nearUp, idRight, rInv, &orthoErr));
+}
+
+void test_gnss_jitter_tracker_and_hdop_stats(void) {
+    hud_pure::GnssJitterTracker jt;
+    const double baseLat = 36.8190;
+    const double baseLon = -5.0600;
+    const double metersPerDegLat = 111320.0;
+    const double metersPerDegLon = 111320.0 * cos(baseLat * hud_pure::GnssJitterTracker::kDegToRad);
+
+    // Push 20 points with alternating +-0.50 m East and +-0.50 m North around center
+    for (int i = 0; i < 20; i++) {
+        double de = ((i % 4) < 2) ? 0.50 : -0.50;
+        double dn = ((i % 2) == 0) ? 0.50 : -0.50;
+        jt.pushPositionFix(baseLat + dn / metersPerDegLat, baseLon + de / metersPerDegLon);
+    }
+    TEST_ASSERT_EQUAL_UINT8(20, jt.ptCount);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, jt.meanEastM);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, jt.meanNorthM);
+    // All points are at radius sqrt(0.5^2 + 0.5^2) ~= 0.7071 m
+    TEST_ASSERT_FLOAT_WITHIN(0.03f, 0.707f, jt.cep50M);
+    TEST_ASSERT_FLOAT_WITHIN(0.03f, 0.707f, jt.r95M);
+    TEST_ASSERT_FLOAT_WITHIN(0.03f, 0.707f, jt.rmsM);
+    TEST_ASSERT_FLOAT_WITHIN(0.03f, 0.707f, jt.maxRadM);
+
+    // Jump > 25m -> auto-reanchor resets scatter count to 1
+    jt.pushPositionFix(baseLat + 30.0 / metersPerDegLat, baseLon);
+    TEST_ASSERT_EQUAL_UINT8(1, jt.ptCount);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, jt.curNorthM);
+
+    // 1Hz HDOP history + quality tier thresholds
+    jt.pushHdopSample1Hz(0.82f, 0.95f);
+    jt.pushHdopSample1Hz(1.45f, 1.80f);
+    jt.pushHdopSample1Hz(2.40f, 3.10f);
+    TEST_ASSERT_EQUAL_UINT8(3, jt.histCount);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.82f, jt.hdopMin);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 2.40f, jt.hdopMax);
+    TEST_ASSERT_FLOAT_WITHIN(0.03f, 1.557f, jt.hdopAvg);
+
+    TEST_ASSERT_EQUAL_UINT8(0, hud_pure::GnssJitterTracker::hdopQualityTier(0.85f));
+    TEST_ASSERT_EQUAL_UINT8(1, hud_pure::GnssJitterTracker::hdopQualityTier(1.35f));
+    TEST_ASSERT_EQUAL_UINT8(2, hud_pure::GnssJitterTracker::hdopQualityTier(1.95f));
+    TEST_ASSERT_EQUAL_UINT8(3, hud_pure::GnssJitterTracker::hdopQualityTier(3.20f));
+    TEST_ASSERT_EQUAL_UINT8(4, hud_pure::GnssJitterTracker::hdopQualityTier(4.20f));
+    TEST_ASSERT_EQUAL_UINT8(4, hud_pure::GnssJitterTracker::hdopQualityTier(0.0f));
+}
+
+void test_dragy_validation_rollout_launch_and_insta360_be81(void) {
+    float slopePct = 0.0f, elevDeltaM = 0.0f;
+    // Slight uphill -> VALID
+    TEST_ASSERT_TRUE(hud_pure::evalDragSlopeValidity(100.0f, 102.0f, 402.336f, true, false, 1.8f, slopePct, elevDeltaM));
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 2.0f, elevDeltaM);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.497f, slopePct);
+    // Steep downhill < -1.0% -> INVALID
+    TEST_ASSERT_FALSE(hud_pure::evalDragSlopeValidity(100.0f, 94.0f, 402.336f, true, false, 1.8f, slopePct, elevDeltaM));
+    TEST_ASSERT_TRUE(slopePct < -1.0f);
+    // Poor vertical accuracy (> 5m) -> INVALID
+    TEST_ASSERT_FALSE(hud_pure::evalDragSlopeValidity(100.0f, 100.5f, 402.336f, true, false, 6.2f, slopePct, elevDeltaM));
+    // Red-light foul or simulated run -> INVALID
+    TEST_ASSERT_FALSE(hud_pure::evalDragSlopeValidity(100.0f, 100.5f, 402.336f, true, true, 1.5f, slopePct, elevDeltaM));
+    TEST_ASSERT_FALSE(hud_pure::evalDragSlopeValidity(100.0f, 100.5f, 402.336f, false, false, 1.5f, slopePct, elevDeltaM));
+
+    // 1-Foot Rollout adjustment
+    TEST_ASSERT_FLOAT_WITHIN(0.005f, 10.98f, hud_pure::applyOneFootRollout(11.20f, 0.22f, true));
+    TEST_ASSERT_FLOAT_WITHIN(0.005f, 11.20f, hud_pure::applyOneFootRollout(11.20f, 0.22f, false));
+    TEST_ASSERT_FLOAT_WITHIN(0.005f, 0.15f, hud_pure::applyOneFootRollout(0.15f, 0.22f, true));
+
+    // IMU 200Hz launch lead time
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.035f, hud_pure::estimateImuLaunchLeadSec(1000000LL, 1035000LL));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.080f, hud_pure::estimateImuLaunchLeadSec(1000000LL, 1200000LL));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, hud_pure::estimateImuLaunchLeadSec(0LL, 1200000LL));
+
+    // UTC to Unix epoch ms (2026-11-26 12:00:00.500 -> 1795694400500)
+    TEST_ASSERT_TRUE(hud_pure::utcToEpochMs(2026, 11, 26, 12, 0, 0, 500000000) == 1795694400500LL);
+    TEST_ASSERT_TRUE(hud_pure::utcToEpochMs(2019, 12, 31, 23, 59, 59, 0) == 0LL);
+
+    // Insta360 BE81 Direct-Link UPLOAD_GPS (0x0035) 71-byte packet
+    uint8_t gpsPkt[80] = {};
+    size_t gpsLen = hud_pure::buildInstaGpsPacket(gpsPkt, sizeof(gpsPkt), 7, 1795694400500LL,
+                                                  true, 40.416775, -3.703790, 27.5, 182.5, 650.0);
+    TEST_ASSERT_EQUAL_UINT32(71, (uint32_t)gpsLen);
+    TEST_ASSERT_EQUAL_UINT8(71, gpsPkt[0]);
+    TEST_ASSERT_EQUAL_UINT8(0x04, gpsPkt[4]);
+    TEST_ASSERT_EQUAL_UINT8(0x35, gpsPkt[7]);
+    TEST_ASSERT_EQUAL_UINT8(0x00, gpsPkt[8]);
+    TEST_ASSERT_EQUAL_UINT8(7, gpsPkt[10]);
+    TEST_ASSERT_EQUAL_UINT8(0x0A, gpsPkt[16]);
+    TEST_ASSERT_EQUAL_UINT8(0x35, gpsPkt[17]);
+    TEST_ASSERT_EQUAL_UINT8('A', gpsPkt[28]);
+    TEST_ASSERT_EQUAL_UINT8('N', gpsPkt[37]);
+    TEST_ASSERT_EQUAL_UINT8('W', gpsPkt[46]);
+
+    // Insta360 BE81 Direct-Link SET_KEY_TIME_POINT (0x0056) highlight packet
+    uint8_t hiPkt[80] = {};
+    size_t hiLen = hud_pure::buildInstaHighlightPacket(hiPkt, sizeof(hiPkt), 9, 12345LL);
+    TEST_ASSERT_TRUE(hiLen >= 48);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)hiLen, hiPkt[0]);
+    TEST_ASSERT_EQUAL_UINT8(0x56, hiPkt[7]);
+    TEST_ASSERT_EQUAL_UINT8(0x00, hiPkt[8]);
+    TEST_ASSERT_EQUAL_UINT8(9, hiPkt[10]);
+    TEST_ASSERT_NOT_NULL(strstr((const char*)&hiPkt[hiLen - 30], "com.insta360.keyTime.highlight"));
+}
+
+void test_sensor_fusion_velocity_yaw_and_dr(void) {
+    // 1. 200Hz Velocity Kalman Filter (negative longG == forward accel)
+    hud_pure::VelocityFusionFilter vf;
+    vf.reset(10.0f);
+    const float aFwdMps2 = 0.5f * 9.80665f;
+    float trueVel = 10.0f;
+    for (int i = 1; i <= 400; i++) { // 2.0s @ 200Hz
+        vf.predict(-0.5f, 0.005f, false);
+        trueVel += aFwdMps2 * 0.005f;
+        if (i % 20 == 0) {
+            TEST_ASSERT_TRUE(vf.updateGnss(trueVel, 0.25f));
+        }
+    }
+    TEST_ASSERT_FLOAT_WITHIN(0.35f, trueVel, vf.vMps);
+    // Reject single huge multipath speed spike
+    TEST_ASSERT_FALSE(vf.updateGnss(trueVel + 22.0f, 0.3f));
+    TEST_ASSERT_FLOAT_WITHIN(0.45f, trueVel, vf.vMps);
+    // Zero-velocity stationary clamp & ZUPT against sustained tilt drift
+    vf.reset(0.20f);
+    for (int i = 0; i < 200; i++) vf.predict(0.0f, 0.005f, true);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, vf.vMps);
+
+    vf.reset(1.5f);
+    for (int i = 0; i < 200; i++) { // 1.0s stationary with 0.05G tilt error
+        vf.predict(-0.05f, 0.005f, false);
+        if (i % 20 == 0) {
+            TEST_ASSERT_TRUE(vf.updateGnss(0.0f, 4.0f));
+        }
+        vf.updateStationaryZupt(0.0f, 0.05f, 0.5f, 0.005f);
+    }
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, vf.vMps);
+    // Releases ZUPT immediately when moving
+    vf.updateStationaryZupt(15.0f, 0.25f, 0.0f, 0.02f);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, vf.stationarySec);
+    TEST_ASSERT_TRUE(vf.updateGnss(5.0f, 0.3f));
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.5f, vf.vMps);
+
+    // 2. Auto Mounting-Yaw Estimator (+30 deg angled mount toward driver)
+    hud_pure::ImuMountYawEstimator ye;
+    const float kDeg2Rad = 3.1415926535f / 180.0f;
+    const float trueYawRad = 30.0f * kDeg2Rad;
+    const float trueLong = -0.45f; // 0.45G forward acceleration
+    // Raw sensor rotated by -30 deg relative to car forward axis
+    const float rawLong = trueLong * cosf(-trueYawRad);
+    const float rawLat  = -trueLong * sinf(-trueYawRad);
+    for (int i = 0; i < 20; i++) { // 2.0s @ 10Hz
+        ye.observeStraightAccel(rawLong, rawLat, 0.45f, 55.0f, 0.5f, 0.10f);
+    }
+    TEST_ASSERT_TRUE(ye.locked);
+    TEST_ASSERT_FLOAT_WITHIN(2.0f, 30.0f, ye.yawDeg());
+    float corrL = 0.0f, corrLat = 0.0f;
+    ye.applyYaw(rawLong, rawLat, corrL, corrLat);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, -0.45f, corrL);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, corrLat);
+
+    // 3. Short-Outage Dead-Reckoner (propagates heading/pos, hard stops at 4.5s)
+    hud_pure::ShortDeadReckoner dr;
+    double lat = 36.8000, lon = -5.0000;
+    float hdg = 90.0f; // due East
+    dr.syncFromGnss(lat, lon, hdg);
+    for (int i = 0; i < 40; i++) { // 2.0s @ 20Hz at 20 m/s = 40m East
+        TEST_ASSERT_TRUE(dr.stepOutage(20.0f, 0.0f, 0.05f, lat, lon, hdg));
+    }
+    TEST_ASSERT_TRUE(dr.active);
+    const double dEastM = (lon - (-5.0000)) * 111320.0 * cos(36.8000 * hud_pure::ShortDeadReckoner::kDegToRad);
+    TEST_ASSERT_FLOAT_WITHIN(1.0f, 40.0f, (float)dEastM);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 36.8000f, (float)lat);
+    // Advance past 4.5s limit -> auto-expires
+    bool stillActive = true;
+    for (int i = 0; i < 60; i++) {
+        stillActive = dr.stepOutage(20.0f, 0.0f, 0.05f, lat, lon, hdg);
+    }
+    TEST_ASSERT_FALSE(stillActive);
+    TEST_ASSERT_FALSE(dr.active);
+}
+
+void test_cockpit_ux_and_gnss_assist(void) {
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 100.0f, hud_pure::stabilizeDisplaySpeed(100.2f, 100.0f, 0.30f));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 100.4f, hud_pure::stabilizeDisplaySpeed(100.4f, 100.0f, 0.30f));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.2f, hud_pure::stabilizeDisplaySpeed(0.2f, 2.0f, 0.30f));
+
+    TEST_ASSERT_EQUAL_UINT16(5320, hud_pure::gearAdaptiveShiftStartRpm(5740, 7000, 1));
+    TEST_ASSERT_EQUAL_UINT16(5530, hud_pure::gearAdaptiveShiftStartRpm(5740, 7000, 2));
+    TEST_ASSERT_EQUAL_UINT16(5740, hud_pure::gearAdaptiveShiftStartRpm(5740, 7000, 3));
+
+    const float bSec[3] = {25.10f, 31.20f, 22.00f};
+    const float cSec[3] = {25.40f, 31.30f, 22.05f};
+    const auto opt = hud_pure::computeOptimalLapSummary(bSec, cSec, 78.90f);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 78.30f, opt.optimalLapSec);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.60f, opt.potentialGainSec);
+    TEST_ASSERT_EQUAL_INT8(0, opt.topOppSecIdx);
+
+    uint8_t mga[20] = {};
+    TEST_ASSERT_EQUAL_UINT32(20, (uint32_t)hud_pure::buildUbxMgaIniPosLlh(40.416775, -3.703790, 650.0f, 500000UL, mga));
+    TEST_ASSERT_EQUAL_UINT8(0x01, mga[0]);
+
+    uint8_t mgaUtc[24] = {};
+    TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)hud_pure::buildUbxMgaIniTimeUtc(2019, 12, 2, 15, 30, 45, 5, mgaUtc));
+    TEST_ASSERT_EQUAL_UINT32(24, (uint32_t)hud_pure::buildUbxMgaIniTimeUtc(2026, 12, 2, 15, 30, 45, 5, mgaUtc));
+    TEST_ASSERT_EQUAL_UINT8(0x10, mgaUtc[0]);
+    TEST_ASSERT_EQUAL_UINT8(0x80, mgaUtc[3]);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)(2026U & 0xFFU), mgaUtc[4]);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)(2026U >> 8), mgaUtc[5]);
+    TEST_ASSERT_EQUAL_UINT8(12, mgaUtc[6]);
+    TEST_ASSERT_EQUAL_UINT8(2, mgaUtc[7]);
+    TEST_ASSERT_EQUAL_UINT8(15, mgaUtc[8]);
+    TEST_ASSERT_EQUAL_UINT8(30, mgaUtc[9]);
+    TEST_ASSERT_EQUAL_UINT8(45, mgaUtc[10]);
+    TEST_ASSERT_EQUAL_UINT8(5, mgaUtc[16]);
+
+    // Fix hysteresis rejects 2D fix, locks <= 3.8/12m, holds <= 5.0/20m, drops above
+    TEST_ASSERT_FALSE(hud_pure::evaluateGnssFixHysteresis(false, true, 2, 6, 1.5f, 5.0f));
+    TEST_ASSERT_FALSE(hud_pure::evaluateGnssFixHysteresis(false, true, 3, 6, 4.1f, 8.0f));
+    TEST_ASSERT_TRUE(hud_pure::evaluateGnssFixHysteresis(false, true, 3, 5, 3.5f, 9.0f));
+    TEST_ASSERT_TRUE(hud_pure::evaluateGnssFixHysteresis(true, true, 3, 5, 4.6f, 16.0f));
+    TEST_ASSERT_FALSE(hud_pure::evaluateGnssFixHysteresis(true, true, 3, 5, 5.4f, 10.0f));
+    TEST_ASSERT_FALSE(hud_pure::evaluateGnssFixHysteresis(true, true, 3, 5, 2.5f, 22.0f));
+}
+
+void test_rally_stage_enhancements(void) {
+    TEST_ASSERT_FLOAT_WITHIN(0.1f, 105.0f, hud_pure::codriverLeadMeters(30.0f, 0));
+    TEST_ASSERT_FLOAT_WITHIN(0.1f, 84.0f,  hud_pure::codriverLeadMeters(30.0f, 1));
+    TEST_ASSERT_FLOAT_WITHIN(0.1f, 63.0f,  hud_pure::codriverLeadMeters(30.0f, 2));
+
+    const float nDist[2] = {120.0f, 340.0f};
+    const double nLat[2] = {36.8010, 36.8030};
+    const double nLon[2] = {-5.0000, -5.0000};
+    float synced = 0.0f;
+    TEST_ASSERT_TRUE(hud_pure::syncStageDistToGpsNote(105.0f, 36.8010, -5.0000, nDist, nLat, nLon, 2, 0, synced));
+    TEST_ASSERT_FLOAT_WITHIN(0.2f, 114.75f, synced);
+
+    const float refGhost[4] = {0.0f, 2.0f, 4.0f, 6.0f};
+    float delta = 0.0f;
+    TEST_ASSERT_TRUE(hud_pure::evalStageGhostDelta(37.5f, 2.75f, refGhost, 4, 25.0f, delta));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, -0.25f, delta);
+
+    char d[10] = {}, m[64] = {};
+    hud_pure::flipRecceDir("L", d, sizeof(d));
+    TEST_ASSERT_EQUAL_STRING("R", d);
+    hud_pure::flipRecceDir("HP_R", d, sizeof(d));
+    TEST_ASSERT_EQUAL_STRING("HP_L", d);
+    hud_pure::flipRecceMods("TIGHTENS|CUT|KEEP OUT|DANGER", m, sizeof(m));
+    TEST_ASSERT_EQUAL_STRING("OPENS|CUT|KEEP IN|DANGER", m);
+}
+
+void test_friends_mode_v2_helpers(void) {
+    float moveSec = 0.0f, stopSec = 0.0f;
+    // Paddock walk at 12 km/h for 10s must NOT auto-start
+    for (int i = 0; i < 100; i++) {
+        TEST_ASSERT_EQUAL_INT8(0, hud_pure::stepFriendsAutoRun(true, false, true, 12.0f, 0.1f, moveSec, stopSec, false));
+    }
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, moveSec);
+
+    // Leaving pit lane at 25 km/h starts after 2.5s
+    int8_t act = 0;
+    for (int i = 0; i < 24; i++) {
+        act = hud_pure::stepFriendsAutoRun(true, false, true, 25.0f, 0.1f, moveSec, stopSec, false);
+        TEST_ASSERT_EQUAL_INT8(0, act);
+    }
+    act = hud_pure::stepFriendsAutoRun(true, false, true, 25.0f, 0.15f, moveSec, stopSec, false);
+    TEST_ASSERT_EQUAL_INT8(+1, act);
+
+    // Drop below 14 km/h resets auto-start debounce
+    moveSec = 0.0f;
+    TEST_ASSERT_EQUAL_INT8(0, hud_pure::stepFriendsAutoRun(true, false, true, 25.0f, 1.5f, moveSec, stopSec, false));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 1.5f, moveSec);
+    TEST_ASSERT_EQUAL_INT8(0, hud_pure::stepFriendsAutoRun(true, false, true, 10.0f, 0.1f, moveSec, stopSec, false));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, moveSec);
+
+    // Auto-stop: 45s when hasCompletedLap == false
+    stopSec = 0.0f;
+    for (int i = 0; i < 44; i++) {
+        TEST_ASSERT_EQUAL_INT8(0, hud_pure::stepFriendsAutoRun(true, true, true, 0.0f, 1.0f, moveSec, stopSec, false));
+    }
+    TEST_ASSERT_EQUAL_INT8(-1, hud_pure::stepFriendsAutoRun(true, true, true, 0.0f, 1.2f, moveSec, stopSec, false));
+
+    // Auto-stop: 75s when hasCompletedLap == true (stays active past 50s!)
+    stopSec = 0.0f;
+    for (int i = 0; i < 50; i++) {
+        TEST_ASSERT_EQUAL_INT8(0, hud_pure::stepFriendsAutoRun(true, true, true, 0.0f, 1.0f, moveSec, stopSec, true));
+    }
+    for (int i = 0; i < 24; i++) {
+        TEST_ASSERT_EQUAL_INT8(0, hud_pure::stepFriendsAutoRun(true, true, true, 0.0f, 1.0f, moveSec, stopSec, true));
+    }
+    TEST_ASSERT_EQUAL_INT8(-1, hud_pure::stepFriendsAutoRun(true, true, true, 0.0f, 1.2f, moveSec, stopSec, true));
+
+    // Junk run discard logic
+    TEST_ASSERT_TRUE(hud_pure::shouldDiscardFriendsRun(0, 120.0f, 30.0f));
+    TEST_ASSERT_FALSE(hud_pure::shouldDiscardFriendsRun(1, 120.0f, 30.0f));
+    TEST_ASSERT_FALSE(hud_pure::shouldDiscardFriendsRun(0, 400.0f, 30.0f));
+
+    // Ranked track day leaderboard sorting (skips 0.0f, respects maxOut)
+    const float bests[6] = { 0.0f, 94.50f, 89.10f, 0.0f, 91.20f, 88.45f };
+    uint8_t ranked[3] = { 99, 99, 99 };
+    const uint8_t nRanked = hud_pure::buildFriendsLeaderboard(bests, 6, ranked, 3);
+    TEST_ASSERT_EQUAL_UINT8(3, nRanked);
+    TEST_ASSERT_EQUAL_UINT8(5, ranked[0]);
+    TEST_ASSERT_EQUAL_UINT8(2, ranked[1]);
+    TEST_ASSERT_EQUAL_UINT8(4, ranked[2]);
+}
+
+void test_audit_regression_guards(void) {
+    // 1. Null-island and NaN coordinate rejection
+    TEST_ASSERT_TRUE(hud_pure::isNullIslandCoord(0.0, 0.0));
+    TEST_ASSERT_TRUE(hud_pure::isNullIslandCoord(NAN, -3.7));
+    TEST_ASSERT_TRUE(hud_pure::isNullIslandCoord(43.4, NAN));
+    TEST_ASSERT_FALSE(hud_pure::isNullIslandCoord(43.479688, -3.794671));
+
+    // 2. Micro-sector scoring: baseline (4), slower (3), green (1), purple (2)
+    bool hasBest = false;
+    float bestSec = 0.0f;
+    TEST_ASSERT_EQUAL_UINT8(4, hud_pure::scoreMicroSector(8.50f, false, hasBest, bestSec, 0.15f));
+    TEST_ASSERT_TRUE(hasBest);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 8.50f, bestSec);
+    TEST_ASSERT_EQUAL_UINT8(3, hud_pure::scoreMicroSector(8.90f, true, hasBest, bestSec, 0.15f));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 8.50f, bestSec);
+    TEST_ASSERT_EQUAL_UINT8(1, hud_pure::scoreMicroSector(8.42f, true, hasBest, bestSec, 0.15f));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 8.42f, bestSec);
+    TEST_ASSERT_EQUAL_UINT8(2, hud_pure::scoreMicroSector(8.10f, true, hasBest, bestSec, 0.15f));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 8.10f, bestSec);
+
+    // 3. IMU launch lead clamping [0..0.080s]
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, hud_pure::estimateImuLaunchLeadSec(0, 100000));
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, hud_pure::estimateImuLaunchLeadSec(200000, 150000));
+    TEST_ASSERT_FLOAT_WITHIN(0.0005f, 0.045f, hud_pure::estimateImuLaunchLeadSec(100000, 145000));
+    TEST_ASSERT_FLOAT_WITHIN(0.0005f, 0.080f, hud_pure::estimateImuLaunchLeadSec(100000, 350000));
+
+    // 4. Uploaded track JSON validation guards
+    const char *goodTrk = "{\"id\":\"T1\",\"name\":\"JARAMA\",\"length_km\":3.85}";
+    TEST_ASSERT_TRUE(hud_pure::isValidTrackUploadJson(goodTrk, strlen(goodTrk)));
+    const char *noName = "{\"id\":\"T1\",\"length_km\":3.85}";
+    TEST_ASSERT_FALSE(hud_pure::isValidTrackUploadJson(noName, strlen(noName)));
+    const char *trunc = "{\"id\":\"T1\",\"name\":\"JARAMA\"";
+    TEST_ASSERT_FALSE(hud_pure::isValidTrackUploadJson(trunc, strlen(trunc)));
+}
+
+void test_friends_created_driver_cycling(void) {
+    // Slot 0 is always considered created when non-empty
+    TEST_ASSERT_TRUE(hud_pure::isDriverSlotCreated(0, "JUAN", "JUA", 0, 0.0f));
+    TEST_ASSERT_TRUE(hud_pure::isDriverSlotCreated(0, "DRIVER 1", "DR1", 0, 0.0f));
+
+    // Unedited default slots (> 0) with zero laps are NOT created
+    TEST_ASSERT_FALSE(hud_pure::isDriverSlotCreated(1, "DRIVER 2", "DR2", 0, 0.0f));
+    TEST_ASSERT_FALSE(hud_pure::isDriverSlotCreated(9, "DRIVER 10", "D10", 0, 0.0f));
+    TEST_ASSERT_FALSE(hud_pure::isDriverSlotCreated(4, "driver 5", "dr5", 0, 0.0f));
+
+    // Custom name, custom tag, or recorded laps/best makes a slot created
+    TEST_ASSERT_TRUE(hud_pure::isDriverSlotCreated(1, "CARLOS", "CAR", 0, 0.0f));
+    TEST_ASSERT_TRUE(hud_pure::isDriverSlotCreated(2, "DRIVER 3", "BOB", 0, 0.0f));
+    TEST_ASSERT_TRUE(hud_pure::isDriverSlotCreated(3, "DRIVER 4", "DR4", 2, 0.0f));
+    TEST_ASSERT_TRUE(hud_pure::isDriverSlotCreated(4, "DRIVER 5", "DR5", 0, 88.4f));
+
+    // Build filtered list and step forward/backward strictly over created indices
+    const bool flags[8] = { true, false, true, false, false, true, false, false };
+    uint8_t list[8] = {};
+    const uint8_t cnt = hud_pure::buildCreatedDriverList(flags, 8, list, 8);
+    TEST_ASSERT_EQUAL_UINT8(3, cnt);
+    TEST_ASSERT_EQUAL_UINT8(0, list[0]);
+    TEST_ASSERT_EQUAL_UINT8(2, list[1]);
+    TEST_ASSERT_EQUAL_UINT8(5, list[2]);
+
+    TEST_ASSERT_EQUAL_UINT8(2, hud_pure::stepCreatedDriver(list, cnt, 0, +1));
+    TEST_ASSERT_EQUAL_UINT8(5, hud_pure::stepCreatedDriver(list, cnt, 2, +1));
+    TEST_ASSERT_EQUAL_UINT8(0, hud_pure::stepCreatedDriver(list, cnt, 5, +1));
+    TEST_ASSERT_EQUAL_UINT8(5, hud_pure::stepCreatedDriver(list, cnt, 0, -1));
+    // Uncreated active slot snaps cleanly to first created driver
+    TEST_ASSERT_EQUAL_UINT8(0, hud_pure::stepCreatedDriver(list, cnt, 4, +1));
+
+    // All-false fallback returns {0}
+    const bool none[4] = { false, false, false, false };
+    uint8_t fb[4] = { 9, 9, 9, 9 };
+    TEST_ASSERT_EQUAL_UINT8(1, hud_pure::buildCreatedDriverList(none, 4, fb, 4));
+    TEST_ASSERT_EQUAL_UINT8(0, fb[0]);
+    TEST_ASSERT_EQUAL_UINT8(0, hud_pure::stepCreatedDriver(fb, 1, 0, +1));
+}
+
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -185,5 +917,22 @@ int main(int argc, char** argv) {
     RUN_TEST(test_drag_interp_linear_clamped);
     RUN_TEST(test_ble_exponential_backoff);
     RUN_TEST(test_soundbank_parse_modifiers_to_cues);
+    RUN_TEST(test_utf8_spanish_glyph_decoder);
+    RUN_TEST(test_gate_line_2d_and_crossing_interpolation);
+    RUN_TEST(test_pure_json_helpers_and_escape);
+    RUN_TEST(test_format_lap_time_and_dual_best_and_slug);
+    RUN_TEST(test_i18n_catalog_integrity);
+    RUN_TEST(test_null_island_and_mode_filtered_views);
+    RUN_TEST(test_microsector_scoring_and_sanitizers);
+    RUN_TEST(test_portal_security_and_track_upload_validation);
+    RUN_TEST(test_imu_gravity_removal_static_tilted_and_dynamic);
+    RUN_TEST(test_gnss_jitter_tracker_and_hdop_stats);
+    RUN_TEST(test_dragy_validation_rollout_launch_and_insta360_be81);
+    RUN_TEST(test_sensor_fusion_velocity_yaw_and_dr);
+    RUN_TEST(test_cockpit_ux_and_gnss_assist);
+    RUN_TEST(test_rally_stage_enhancements);
+    RUN_TEST(test_friends_mode_v2_helpers);
+    RUN_TEST(test_audit_regression_guards);
+    RUN_TEST(test_friends_created_driver_cycling);
     return UNITY_END();
 }

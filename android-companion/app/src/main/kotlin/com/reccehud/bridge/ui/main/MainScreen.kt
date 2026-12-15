@@ -1,9 +1,15 @@
 package com.reccehud.bridge.ui.main
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -30,6 +36,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -37,7 +44,13 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -139,6 +153,16 @@ fun MainScreen(
     onHfpRouteSelected = { viewModel.setHfpRoute(it) },
     onTestAudio = { viewModel.testAudio() },
     onSendCmd = { op, arg -> viewModel.sendCmd(op, arg) },
+    onResetGnssJitter = { viewModel.resetGnssJitter() },
+    onDownloadHudData = { viewModel.downloadHudData() },
+    onCancelDownload = { viewModel.cancelHudDataDownload() },
+    onClearDownloads = { viewModel.clearLocalDownloads() },
+    getLocalFiles = { viewModel.getLocalDownloadedFiles() },
+    readFileBase64 = { name -> viewModel.readDownloadedFileBase64(name) },
+    readDownloadedTextFile = { name -> viewModel.readDownloadedTextFile(name) },
+    onUploadDrivers = { json -> viewModel.uploadDriversToHud(json) },
+    onUploadCustomTrack = { name, json -> viewModel.uploadCustomTrackToHud(name, json) },
+    readDownloadedFilesJson = { viewModel.readDownloadedFilesBase64Json() },
   )
 }
 
@@ -159,18 +183,28 @@ internal fun HudCompanionContent(
   onHfpRouteSelected: (Boolean) -> Unit = {},
   onTestAudio: () -> Unit = {},
   onSendCmd: (Int, Int) -> Unit = { _, _ -> },
+  onResetGnssJitter: () -> Unit = {},
+  onDownloadHudData: () -> Unit = {},
+  onCancelDownload: () -> Unit = {},
+  onClearDownloads: () -> Unit = {},
+  getLocalFiles: () -> List<String> = { emptyList() },
+  readFileBase64: (String) -> String? = { null },
+  readDownloadedTextFile: (String) -> String? = { null },
+  onUploadDrivers: (String) -> Unit = {},
+  onUploadCustomTrack: (String, String) -> Unit = { _, _ -> },
+  readDownloadedFilesJson: () -> String = { "[]" },
 ) {
   val linked = state.linkState == BleLinkState.LINKED
   val tel = state.telemetry
   val stage = HudProtocol.stageFor(tel)
   val unifiedSf = if (tel.stageIdx == 0) !tel.freeGateSeparated else stage.type == StageType.TRACK
+  var activeTab by remember { mutableIntStateOf(0) } // 0 = BRIDGE, 1 = TRACKS, 2 = GPS, 3 = ANALYZER
 
   Column(
     modifier = modifier
       .fillMaxSize()
       .background(HudBg)
       .safeDrawingPadding()
-      .verticalScroll(rememberScrollState())
       .padding(horizontal = 12.dp, vertical = 10.dp),
     verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
@@ -178,7 +212,7 @@ internal fun HudCompanionContent(
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(bottom = 4.dp),
+        .padding(bottom = 2.dp),
       horizontalArrangement = Arrangement.SpaceBetween,
       verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -200,16 +234,102 @@ internal fun HudCompanionContent(
         text = when (state.linkState) {
           BleLinkState.LINKED -> "LINKED · ${state.connectedName.ifEmpty { "T4S3_HUD" }}"
           BleLinkState.CONNECTING -> "CONNECTING..."
+          BleLinkState.RECONNECTING -> "RECONNECTING..."
           BleLinkState.SCANNING -> "SCANNING BLE..."
           BleLinkState.DISCONNECTED -> "DISCONNECTED"
         },
         accent = when (state.linkState) {
           BleLinkState.LINKED -> HudEmerald
-          BleLinkState.CONNECTING, BleLinkState.SCANNING -> HudAmber
+          BleLinkState.CONNECTING, BleLinkState.RECONNECTING, BleLinkState.SCANNING -> HudAmber
           BleLinkState.DISCONNECTED -> HudMuted
         },
       )
     }
+
+    // Segmented BRIDGE | TRACKS | GPS | ANALYZER Bar
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .clip(RoundedCornerShape(10.dp))
+        .background(HudPanel)
+        .border(1.dp, HudBorder, RoundedCornerShape(10.dp))
+        .padding(4.dp),
+      horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+      val tabs = listOf(
+        Triple("BRIDGE", activeTab == 0, 0.9f),
+        Triple("TRACKS", activeTab == 1, 0.9f),
+        Triple("GPS", activeTab == 2, 0.72f),
+        Triple("DATA (${state.transfer.downloadedFiles.size})", activeTab == 3, 1.08f),
+      )
+      tabs.forEachIndexed { idx, (label, selected, w) ->
+        Surface(
+          shape = RoundedCornerShape(8.dp),
+          color = if (selected) Color(0xFF0B2942) else Color.Transparent,
+          border = if (selected) BorderStroke(1.dp, HudCyan) else null,
+          modifier = Modifier
+            .weight(w)
+            .clickable { activeTab = idx },
+        ) {
+          Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+          ) {
+            Text(
+              text = label,
+              color = if (selected) HudCyan else HudMuted,
+              fontWeight = FontWeight.Bold,
+              fontSize = 11.sp,
+              letterSpacing = 0.4.sp,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+      }
+    }
+
+    if (activeTab == 1) {
+      TrackModePane(
+        state = state,
+        getLocalFiles = getLocalFiles,
+        readDownloadedTextFile = readDownloadedTextFile,
+        onDownloadHudData = onDownloadHudData,
+        onUploadDrivers = onUploadDrivers,
+        onUploadCustomTrack = onUploadCustomTrack,
+        onSendCmd = onSendCmd,
+        modifier = Modifier
+          .weight(1f)
+          .fillMaxWidth(),
+      )
+    } else if (activeTab == 2) {
+      GpsDebugPane(
+        state = state,
+        onCycleRate = { onSendCmd(PhoneRemoteOpcode.CYCLE_GNSS_RATE, 255) },
+        onResetJitter = onResetGnssJitter,
+        modifier = Modifier
+          .weight(1f)
+          .fillMaxWidth(),
+      )
+    } else if (activeTab == 3) {
+      AnalyzerWebViewPane(
+        state = state,
+        getLocalFiles = getLocalFiles,
+        readFileBase64 = readFileBase64,
+        onClearDownloads = onClearDownloads,
+        onUploadCustomTrack = onUploadCustomTrack,
+        modifier = Modifier
+          .weight(1f)
+          .fillMaxWidth(),
+      )
+    } else {
+      Column(
+        modifier = Modifier
+          .weight(1f)
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
 
     // Permission / Bluetooth Warning Banner
     if (!state.hasPermissions || !state.bluetoothEnabled) {
@@ -249,6 +369,24 @@ internal fun HudCompanionContent(
       }
     }
 
+    // Reconnecting Range-Loss Banner
+    if (state.linkState == BleLinkState.RECONNECTING) {
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xFF271B05),
+        border = BorderStroke(1.dp, HudAmber),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Text(
+          text = "Connection lost (out of range). Auto-reconnecting to ${state.savedName.ifEmpty { "T4S3_HUD" }}...",
+          color = Color(0xFFFDE68A),
+          fontSize = 13.sp,
+          fontWeight = FontWeight.SemiBold,
+          modifier = Modifier.padding(12.dp),
+        )
+      }
+    }
+
     // 1. Bluetooth Link & Offline Soundbank
     HudCard(title = "1. BLUETOOTH LINK (0xFF10) & CO-DRIVER BANK") {
       Row(
@@ -259,6 +397,16 @@ internal fun HudCompanionContent(
           BleLinkState.CONNECTING -> {
             ActionButton(
               label = "CANCEL CONNECT",
+              container = Color(0xFF3F0D1C),
+              content = HudRose,
+              border = HudRose,
+              modifier = Modifier.weight(1.3f),
+              onClick = onDisconnect,
+            )
+          }
+          BleLinkState.RECONNECTING -> {
+            ActionButton(
+              label = "CANCEL RECONNECT",
               container = Color(0xFF3F0D1C),
               content = HudRose,
               border = HudRose,
@@ -292,7 +440,8 @@ internal fun HudCompanionContent(
           container = HudPanelAlt,
           content = HudCyan,
           border = HudCyan,
-          enabled = state.hasPermissions && state.bluetoothEnabled && !linked && state.linkState != BleLinkState.CONNECTING,
+          enabled = state.hasPermissions && state.bluetoothEnabled && !linked &&
+            state.linkState != BleLinkState.CONNECTING && state.linkState != BleLinkState.RECONNECTING,
           modifier = Modifier.weight(0.9f),
           onClick = onScanToggle,
         )
@@ -418,6 +567,68 @@ internal fun HudCompanionContent(
       }
     }
 
+    // 1B. BLE Data Download (0xFF14/0xFF15)
+    val xfer = state.transfer
+    HudCard(title = "HUD DATA DOWNLOAD (BLE 0xFF14/15)") {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        if (xfer.downloading) {
+          ActionButton(
+            label = "■ CANCEL DOWNLOAD",
+            container = Color(0xFF3F0D1C),
+            content = HudRose,
+            border = HudRose,
+            modifier = Modifier.weight(1.2f),
+            onClick = onCancelDownload,
+          )
+        } else {
+          ActionButton(
+            label = "⬇ DOWNLOAD VIA BLE",
+            container = Color(0xFF052E23),
+            content = HudEmerald,
+            border = HudEmerald,
+            enabled = linked && xfer.dataServiceReady,
+            modifier = Modifier.weight(1.2f),
+            onClick = onDownloadHudData,
+          )
+        }
+        ActionButton(
+          label = "ANALYZER (${xfer.downloadedFiles.size})",
+          container = Color(0xFF082F49),
+          content = HudCyan,
+          border = HudCyan,
+          enabled = true,
+          modifier = Modifier.weight(0.9f),
+          onClick = { activeTab = 3 },
+        )
+      }
+      if (xfer.downloading && xfer.bytesTotal > 0L) {
+        LinearProgressIndicator(
+          progress = { (xfer.bytesDone.toFloat() / xfer.bytesTotal.toFloat()).coerceIn(0f, 1f) },
+          color = HudCyan,
+          trackColor = Color(0xFF161D29),
+          modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+        )
+      }
+      Text(
+        text = when {
+          xfer.downloading -> "${xfer.statusText} (${xfer.bytesDone}/${xfer.bytesTotal} B)"
+          xfer.statusText.isNotEmpty() -> xfer.statusText
+          !linked -> "Connect T4S3_HUD to sync laps, rally stages & telemetry over BLE."
+          !xfer.dataServiceReady -> "0xFF14/0xFF15 data service subscribing..."
+          xfer.downloadedFiles.isEmpty() -> "Ready to sync LAPS / STAGES / TLOG / RECCE via BLE."
+          else -> "Local files ready: ${xfer.downloadedFiles.joinToString(", ")}"
+        },
+        color = HudMuted,
+        fontSize = 11.5.sp,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+
     // 2. Live 10Hz Telemetry
     HudCard(title = "2. LIVE 10HZ TELEMETRY (0xFF12)") {
       Row(
@@ -443,6 +654,7 @@ internal fun HudCompanionContent(
           accent = when (stage.type) {
             StageType.TRACK -> HudRose
             StageType.DRAG -> HudAmber
+            StageType.DASH -> HudCyan
             StageType.RALLY -> HudEmerald
           },
         )
@@ -451,6 +663,7 @@ internal fun HudCompanionContent(
       val purpleThresh = when (stage.type) {
         StageType.TRACK -> 1.0f
         StageType.DRAG -> 0.2f
+        StageType.DASH -> 5.0f
         StageType.RALLY -> 5.0f
       }
       val deltaCol = when {
@@ -699,6 +912,55 @@ internal fun HudCompanionContent(
           onClick = { onSendCmd(PhoneRemoteOpcode.CYCLE_AUDIO_MODE, 0) },
         )
       }
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        val friendsLocked = state.gnssDebug.friendsLocked
+        StatusPill(
+          text = if (friendsLocked) "FRIENDS: LOCKED" else "FRIENDS: OFF",
+          accent = if (friendsLocked) HudAmber else HudMuted,
+        )
+        ActionButton(
+          label = "LOCK FRIENDS",
+          container = if (friendsLocked) Color(0xFF422006) else HudPanelAlt,
+          content = if (friendsLocked) HudAmber else HudText,
+          border = if (friendsLocked) HudAmber else HudBorder,
+          enabled = linked && !friendsLocked,
+          modifier = Modifier.weight(1f),
+          onClick = { onSendCmd(PhoneRemoteOpcode.SET_FRIENDS_MODE, 1) },
+        )
+        ActionButton(
+          label = "UNLOCK",
+          container = Color(0xFF052E23),
+          content = HudEmerald,
+          border = HudEmerald,
+          enabled = linked && friendsLocked,
+          modifier = Modifier.weight(0.8f),
+          onClick = { onSendCmd(PhoneRemoteOpcode.SET_FRIENDS_MODE, 0) },
+        )
+      }
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        val friendsChase = state.gnssDebug.friendsChaseLeader
+        StatusPill(
+          text = if (friendsChase) "TARGET: P1" else "TARGET: OWN PB",
+          accent = if (friendsChase) HudPurple else HudEmerald,
+        )
+        ActionButton(
+          label = if (friendsChase) "DELTA: CHASE P1" else "DELTA: VS PB",
+          container = if (friendsChase) Color(0xFF2E1065) else Color(0xFF052E23),
+          content = if (friendsChase) HudPurple else HudEmerald,
+          border = if (friendsChase) HudPurple else HudEmerald,
+          enabled = linked,
+          modifier = Modifier.weight(1f),
+          onClick = { onSendCmd(PhoneRemoteOpcode.SET_FRIENDS_CHASE, 2) },
+        )
+      }
     }
 
     // 5. Co-Driver Cue & BLE Event Log
@@ -721,11 +983,151 @@ internal fun HudCompanionContent(
         )
       }
     }
+      }
+    }
+  }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun AnalyzerWebViewPane(
+  state: HudBridgeUiState,
+  getLocalFiles: () -> List<String>,
+  readFileBase64: (String) -> String?,
+  onClearDownloads: () -> Unit,
+  onUploadCustomTrack: (String, String) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  var webViewRef by remember { mutableStateOf<WebView?>(null) }
+  var webReady by remember { mutableStateOf(false) }
+  val isLinkedState = rememberUpdatedState(state.linkState == BleLinkState.LINKED)
+  val uploadTrackCb = rememberUpdatedState(onUploadCustomTrack)
+
+  val jsBridge = remember(getLocalFiles, readFileBase64) {
+    val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    object {
+      @JavascriptInterface
+      fun getFileCount(): Int = getLocalFiles().size
+
+      @JavascriptInterface
+      fun getFileName(index: Int): String = getLocalFiles().getOrNull(index).orEmpty()
+
+      @JavascriptInterface
+      fun getFileBase64(index: Int): String {
+        val name = getLocalFiles().getOrNull(index) ?: return ""
+        return readFileBase64(name).orEmpty()
+      }
+
+      @JavascriptInterface
+      fun isBleConnected(): Boolean = isLinkedState.value
+
+      @JavascriptInterface
+      fun uploadTrackToHud(fileName: String, json: String): Boolean {
+        if (!isLinkedState.value) return false
+        val safeName = fileName.trim().ifEmpty { "custom_track.json" }.take(28)
+        val payloadBytes = json.toByteArray(Charsets.UTF_8)
+        if (payloadBytes.isEmpty() || payloadBytes.size > 32768) return false
+        mainHandler.post { uploadTrackCb.value(safeName, json) }
+        return true
+      }
+    }
+  }
+
+  fun pushFilesToWebView(wv: WebView?) {
+    val target = wv ?: return
+    target.evaluateJavascript(
+      "window.RecceHudApp && (window.RecceHudApp.ingestFromAndroidBridge ? window.RecceHudApp.ingestFromAndroidBridge() : null);",
+      null,
+    )
+  }
+
+  LaunchedEffect(webReady, state.transfer.downloadedFiles) {
+    if (webReady && state.transfer.downloadedFiles.isNotEmpty()) {
+      pushFilesToWebView(webViewRef)
+    }
+  }
+
+  DisposableEffect(Unit) {
+    onDispose {
+      webViewRef?.destroy()
+      webViewRef = null
+    }
+  }
+
+  Column(
+    modifier = modifier,
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      ActionButton(
+        label = "↻ RELOAD DATA",
+        container = Color(0xFF082F49),
+        content = HudCyan,
+        border = HudCyan,
+        modifier = Modifier.weight(1f),
+        onClick = { pushFilesToWebView(webViewRef) },
+      )
+      ActionButton(
+        label = "CLEAR",
+        container = Color(0xFF3F0D1C),
+        content = HudRose,
+        border = HudRose,
+        modifier = Modifier.weight(0.6f),
+        onClick = {
+          onClearDownloads()
+          webViewRef?.evaluateJavascript("window.RecceHudApp && window.RecceHudApp.clearAll();", null)
+        },
+      )
+      StatusPill(
+        text = "${state.transfer.downloadedFiles.size} FILES",
+        accent = if (state.transfer.downloadedFiles.isNotEmpty()) HudEmerald else HudMuted,
+      )
+    }
+
+    Box(
+      modifier = Modifier
+        .weight(1f)
+        .fillMaxWidth()
+        .clip(RoundedCornerShape(10.dp))
+        .border(1.dp, HudBorder, RoundedCornerShape(10.dp)),
+    ) {
+      AndroidView(
+        factory = { ctx ->
+          WebView(ctx).apply {
+            layoutParams = ViewGroup.LayoutParams(
+              ViewGroup.LayoutParams.MATCH_PARENT,
+              ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setBackgroundColor(0xFF0A0D14.toInt())
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.allowFileAccess = true
+            @Suppress("DEPRECATION")
+            settings.allowFileAccessFromFileURLs = false
+            addJavascriptInterface(jsBridge, "AndroidHudFiles")
+            webChromeClient = WebChromeClient()
+            webViewClient = object : WebViewClient() {
+              override fun onPageFinished(view: WebView?, url: String?) {
+                webReady = true
+                pushFilesToWebView(view)
+              }
+            }
+            loadUrl("file:///android_asset/analyzer/usb_data_parser.html")
+            webViewRef = this
+          }
+        },
+        modifier = Modifier.fillMaxSize(),
+      )
+    }
   }
 }
 
 @Composable
-private fun HudCard(
+internal fun HudCard(
   title: String,
   content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -780,7 +1182,7 @@ private fun MetricBox(
 }
 
 @Composable
-private fun StatusPill(
+internal fun StatusPill(
   text: String,
   accent: Color,
 ) {
@@ -802,7 +1204,7 @@ private fun StatusPill(
 }
 
 @Composable
-private fun ActionButton(
+internal fun ActionButton(
   label: String,
   container: Color,
   content: Color,

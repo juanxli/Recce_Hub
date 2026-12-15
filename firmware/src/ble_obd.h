@@ -37,7 +37,6 @@ public:
 
     void begin() {
         if (initialized_) return;
-        rxMutex_ = xSemaphoreCreateMutex();
         cmdMutex_ = xSemaphoreCreateMutex();
         charMutex_ = xSemaphoreCreateMutex();
 
@@ -173,23 +172,27 @@ public:
         withDataLock([&]() { S.bleState = BLE_CONNECTING; });
     }
 
+    bool isSleepParked() const {
+        return !initialized_ || sleepParked_.load(std::memory_order_acquire);
+    }
+
     void forgetBond() {
         char macBuf[20] = "";
         uint8_t aType = bondedAddrType_;
-        bool hasPeerId = false;
-        NimBLEAddress peerIdAddr(std::string(""));
-        if (pClient_ && pClient_->isConnected()) {
-            NimBLEConnInfo ci = pClient_->getConnInfo();
-            peerIdAddr = ci.getIdAddress();
-            hasPeerId = true;
-        }
         withDataLock([&]() {
             strncpy(macBuf, S.bleBondedMac, sizeof(macBuf) - 1);
             macBuf[sizeof(macBuf) - 1] = '\0';
         });
-        disconnectClient();
-        if (hasPeerId) NimBLEDevice::deleteBond(peerIdAddr);
-        BleRadioCoordinator::deleteBondForMac(macBuf, aType);
+        if (cmdMutex_ && xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(30)) == pdTRUE) {
+            connectReq_ = false;
+            manualDial_ = false;
+            strncpy(forgetMac_, macBuf, sizeof(forgetMac_) - 1);
+            forgetMac_[sizeof(forgetMac_) - 1] = '\0';
+            forgetAddrType_ = aType;
+            xSemaphoreGive(cmdMutex_);
+        }
+        BleRadioCoordinator::instance().setManualDialPending(DIAL_OWNER_OBD, false);
+        BleRadioCoordinator::instance().setObdAutoDialPending(false);
         Preferences p;
         if (p.begin("ble_obd", false)) {
             p.clear();
@@ -203,7 +206,27 @@ public:
             S.bleBondedName[0] = '\0';
             S.bleState = BLE_UNPAIRED;
             S.obdOk = false;
+            S.rpm = 0;
+            S.obdSpeedKph = 0.0f;
+            if (!S.gpsFixOk && !S.demoSimOn) S.speedKph = 0.0f;
+            S.gear = 0;
+            S.boostBar = 0.0f;
+            S.ectC = 0;
+            S.sensorValidMask = 0;
+            S.obdPidMapLoaded = false;
+            S.obdSupported01_20 = 0;
+            S.obdSupported21_40 = 0;
+            S.obdSupported41_60 = 0;
+            S.evCanPowerRxMs = 0;
+            S.evPowerKw = 0.0f;
+            S.evRegenKw = 0.0f;
+            S.dtcCount = 0;
         });
+        if (taskHandle_ && xTaskGetCurrentTaskHandle() == taskHandle_) {
+            executeForgetBondOnTask();
+        } else {
+            forgetBondReq_.store(true, std::memory_order_release);
+        }
         pushLog("[NVS] Forgot bonded OBD adapter");
     }
 
@@ -219,20 +242,6 @@ public:
         dropPending_ = false;
         BleRadioCoordinator::instance().setManualDialPending(DIAL_OWNER_OBD, false);
         BleRadioCoordinator::instance().setObdAutoDialPending(false);
-        if (pClient_ && pClient_->isConnected()) {
-            pClient_->disconnect();
-        }
-        if (charMutex_ && xSemaphoreTake(charMutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
-            pWriteChar_ = nullptr;
-            pNotifyChar_ = nullptr;
-            xSemaphoreGive(charMutex_);
-        } else {
-            pWriteChar_ = nullptr;
-            pNotifyChar_ = nullptr;
-        }
-        confirmedDtcCount_ = 0;
-        pendingDtcCount_ = 0;
-        udsMissCount_ = 0;
         withDataLock([&]() {
             S.obdOk = false;
             S.rpm = 0;
@@ -251,6 +260,11 @@ public:
             S.evRegenKw = 0.0f;
             S.dtcCount = 0;
         });
+        if (taskHandle_ && xTaskGetCurrentTaskHandle() == taskHandle_) {
+            executeDisconnectOnTask();
+        } else {
+            disconnectReq_.store(true, std::memory_order_release);
+        }
     }
 
     static bool isLikelyObdName(const char* name) {
@@ -269,7 +283,7 @@ private:
 
     bool initialized_ = false;
     TaskHandle_t taskHandle_ = nullptr;
-    SemaphoreHandle_t rxMutex_ = nullptr;
+    mutable portMUX_TYPE rxMux_ = portMUX_INITIALIZER_UNLOCKED;
     SemaphoreHandle_t cmdMutex_ = nullptr;
     SemaphoreHandle_t charMutex_ = nullptr;
 
@@ -281,16 +295,26 @@ private:
     volatile bool manualDial_ = false;
     volatile bool promptReady_ = false;
     volatile bool dropPending_ = false;
+    std::atomic<bool> disconnectReq_{false};
+    std::atomic<bool> forgetBondReq_{false};
+    std::atomic<bool> sleepParked_{false};
 
     char targetMac_[20] = "";
     char targetName_[36] = "ELM327 OBD";
     uint8_t targetAddrType_ = 0;
+    char forgetMac_[20] = "";
+    uint8_t forgetAddrType_ = 0;
     bool hasBonded_ = false;
     uint8_t bondedAddrType_ = 0;
 
     char rxBuf_[512] = "";
     size_t rxLen_ = 0;
     char lastLine_[512] = "";
+    char atRspBuf_[512] = "";
+    char udsRspBuf_[384] = "";
+    VehicleDtc dtcParsedBuf_[MAX_ACTIVE_DTCS] = {};
+    char dtcBlockHex_[512] = "";
+    char dtcCleanLine_[160] = "";
     uint32_t nextReconnectMs_ = 0;
     uint8_t reconnectFails_ = 0;
     uint8_t pidCycle_ = 0;
@@ -345,24 +369,53 @@ private:
 
     ClientCallbacks clientCb_;
 
-    void onNimbleDisconnect() {
-        // NimBLE host task callback: never block on xDataMutex or GATT I/O.
-        if (charMutex_ && xSemaphoreTake(charMutex_, 0) == pdTRUE) {
+    void executeDisconnectOnTask() {
+        dropPending_ = false;
+        if (charMutex_ && xSemaphoreTake(charMutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
             pWriteChar_ = nullptr;
             pNotifyChar_ = nullptr;
             xSemaphoreGive(charMutex_);
         }
+        if (pClient_ && pClient_->isConnected()) {
+            pClient_->disconnect();
+        }
+        confirmedDtcCount_ = 0;
+        pendingDtcCount_ = 0;
+        udsMissCount_ = 0;
+    }
+
+    void executeForgetBondOnTask() {
+        char macBuf[20] = "";
+        uint8_t aType = 0;
+        if (cmdMutex_ && xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(30)) == pdTRUE) {
+            strncpy(macBuf, forgetMac_, sizeof(macBuf) - 1);
+            macBuf[sizeof(macBuf) - 1] = '\0';
+            aType = forgetAddrType_;
+            forgetMac_[0] = '\0';
+            xSemaphoreGive(cmdMutex_);
+        }
+        bool hasPeerId = false;
+        NimBLEAddress peerIdAddr(std::string(""));
+        if (pClient_ && pClient_->isConnected()) {
+            NimBLEConnInfo ci = pClient_->getConnInfo();
+            peerIdAddr = ci.getIdAddress();
+            hasPeerId = true;
+        }
+        executeDisconnectOnTask();
+        if (hasPeerId) NimBLEDevice::deleteBond(peerIdAddr);
+        BleRadioCoordinator::deleteBondForMac(macBuf, aType);
+    }
+
+    void onNimbleDisconnect() {
+        // NimBLE host task callback: lock-free, never block on mutexes or GATT I/O.
         dropPending_ = true;
     }
 
     void handleDisconnect() {
-        if (charMutex_ && xSemaphoreTake(charMutex_, pdMS_TO_TICKS(30)) == pdTRUE) {
+        if (charMutex_ && xSemaphoreTake(charMutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
             pWriteChar_ = nullptr;
             pNotifyChar_ = nullptr;
             xSemaphoreGive(charMutex_);
-        } else {
-            pWriteChar_ = nullptr;
-            pNotifyChar_ = nullptr;
         }
         confirmedDtcCount_ = 0;
         pendingDtcCount_ = 0;
@@ -445,29 +498,29 @@ private:
     }
 
     void onNotifyData(const uint8_t* data, size_t len) {
-        if (!data || len == 0 || !rxMutex_) return;
-        if (xSemaphoreTake(rxMutex_, pdMS_TO_TICKS(10)) == pdTRUE) {
-            for (size_t i = 0; i < len; i++) {
-                char c = (char)data[i];
-                if (c == '>') {
-                    rxBuf_[rxLen_] = '\0';
-                    strncpy(lastLine_, rxBuf_, sizeof(lastLine_) - 1);
-                    lastLine_[sizeof(lastLine_) - 1] = '\0';
-                    rxLen_ = 0;
-                    promptReady_ = true;
-                } else if (c != '\0') {
-                    if (rxLen_ < sizeof(rxBuf_) - 1) {
-                        rxBuf_[rxLen_++] = c;
-                    }
+        if (!data || len == 0) return;
+        portENTER_CRITICAL(&rxMux_);
+        for (size_t i = 0; i < len; i++) {
+            char c = (char)data[i];
+            if (c == '>') {
+                rxBuf_[rxLen_] = '\0';
+                strncpy(lastLine_, rxBuf_, sizeof(lastLine_) - 1);
+                lastLine_[sizeof(lastLine_) - 1] = '\0';
+                rxLen_ = 0;
+                promptReady_ = true;
+            } else if (c != '\0') {
+                if (rxLen_ < sizeof(rxBuf_) - 1) {
+                    rxBuf_[rxLen_++] = c;
                 }
             }
-            xSemaphoreGive(rxMutex_);
         }
+        portEXIT_CRITICAL(&rxMux_);
     }
 
     static uint8_t estimateGear(float speedKph, uint16_t rpm) {
-        if (speedKph < 5.0f || rpm < 900) return 1;
+        if (!isfinite(speedKph) || speedKph < 5.0f || rpm < 900) return 1;
         float ratio = (float)rpm / speedKph;
+        if (!isfinite(ratio)) return 1;
         if (ratio > 115.0f) return 1;
         if (ratio > 76.0f)  return 2;
         if (ratio > 54.0f)  return 3;
@@ -546,11 +599,13 @@ private:
 
     bool decodeMultiEcuObdDtcs(const char* raw, uint8_t serviceResp) {
         if (!raw) return false;
-        VehicleDtc parsed[MAX_ACTIVE_DTCS] = {};
+        memset(dtcParsedBuf_, 0, sizeof(dtcParsedBuf_));
+        VehicleDtc* parsed = dtcParsedBuf_;
         uint8_t found = 0;
         bool sawResp = false;
 
-        char blockHex[512];
+        char* blockHex = dtcBlockHex_;
+        static constexpr size_t BLOCK_HEX_CAP = sizeof(dtcBlockHex_);
         size_t blockHexLen = 0;
         size_t pendingIsoTpLen = 0;
         size_t blockExpectedBytes = 0;
@@ -585,9 +640,9 @@ private:
             size_t lineStart = pos;
             while (pos < rawLen && raw[pos] != '\r' && raw[pos] != '\n') pos++;
 
-            char cleanLine[160];
+            char* cleanLine = dtcCleanLine_;
             size_t cl = 0;
-            for (size_t i = lineStart; i < pos && cl < sizeof(cleanLine) - 1; i++) {
+            for (size_t i = lineStart; i < pos && cl < sizeof(dtcCleanLine_) - 1; i++) {
                 char c = raw[i];
                 if (c == ' ' || c == '\t') continue;
                 cleanLine[cl++] = (char)toupper((unsigned char)c);
@@ -606,7 +661,7 @@ private:
                     pendingIsoTpLen = 0;
                 }
                 blockIsIsoTpCan = true;
-                for (size_t i = 0; i < hLen && blockHexLen < sizeof(blockHex) - 1; i++) {
+                for (size_t i = 0; i < hLen && blockHexLen < BLOCK_HEX_CAP - 1; i++) {
                     blockHex[blockHexLen++] = hexPart[i];
                 }
             } else {
@@ -629,7 +684,7 @@ private:
                     hexPart += 3; // Strip 11-bit CAN ID header (e.g. "7E8")
                     hLen -= 3;
                 }
-                for (size_t i = 0; i < hLen && blockHexLen < sizeof(blockHex) - 1; i++) {
+                for (size_t i = 0; i < hLen && blockHexLen < BLOCK_HEX_CAP - 1; i++) {
                     blockHex[blockHexLen++] = hexPart[i];
                 }
                 flushBlock();
@@ -748,10 +803,12 @@ private:
 
     // Extensible OEM UDS Mode 22 EV BMS Poller (resets ATSH7DF / ATCRA when complete)
     bool pollEvUdsBmsProfile(ObdEvProfileId reqProfile) {
-        char rsp[384] = "";
+        char* rsp = udsRspBuf_;
+        rsp[0] = '\0';
+        static constexpr size_t UDS_RSP_CAP = sizeof(udsRspBuf_);
         bool parsedOk = false;
         auto sendAtRefresh = [&](const char* cmd, uint32_t timeoutMs) -> bool {
-            if (!sendAtWait(cmd, timeoutMs, rsp, sizeof(rsp))) return false;
+            if (!sendAtWait(cmd, timeoutMs, rsp, UDS_RSP_CAP)) return false;
             if (strstr(rsp, "OK") && !strstr(rsp, "ERROR") && !strchr(rsp, '?')) {
                 withDataLock([&]() { S.obdLastRxMs = millis(); });
             }
@@ -761,7 +818,7 @@ private:
         auto probeHyundai = [&]() {
             sendAtRefresh("ATSH7E4", 250);
             sendAtRefresh("ATCRA7EC", 200);
-            if (sendAtWait("220101", 450, rsp, sizeof(rsp)) && !strstr(rsp, "NO DATA") && !strstr(rsp, "7F22")) {
+            if (sendAtWait("220101", 450, rsp, UDS_RSP_CAP) && !strstr(rsp, "NO DATA") && !strstr(rsp, "7F22")) {
                 uint8_t b[96];
                 size_t n = reassembleIsoTpPayload(rsp, b, sizeof(b));
                 hud_pure::HyundaiEvMetrics m = {};
@@ -793,7 +850,7 @@ private:
         auto probeVwMeb = [&]() {
             sendAtRefresh("ATSH7E5", 250);
             sendAtRefresh("ATCRA7ED", 200);
-            if (sendAtWait("22028C", 400, rsp, sizeof(rsp)) && !strstr(rsp, "NO DATA") && !strstr(rsp, "7F22")) {
+            if (sendAtWait("22028C", 400, rsp, UDS_RSP_CAP) && !strstr(rsp, "NO DATA") && !strstr(rsp, "7F22")) {
                 uint8_t b[48];
                 size_t n = reassembleIsoTpPayload(rsp, b, sizeof(b));
                 float soc = 0.0f;
@@ -832,12 +889,12 @@ private:
 
     bool sendAtWait(const char* cmd, uint32_t timeoutMs, char* outBuf = nullptr, size_t outCap = 0) {
         if (outBuf && outCap > 0) outBuf[0] = '\0';
-        if (dropPending_ || !pClient_ || !pClient_->isConnected()) return false;
-        if (!rxMutex_ || xSemaphoreTake(rxMutex_, pdMS_TO_TICKS(50)) != pdTRUE) return false;
+        if (S.powerPhase == PHASE_SLEEP || dropPending_ || !pClient_ || !pClient_->isConnected()) return false;
+        portENTER_CRITICAL(&rxMux_);
         rxLen_ = 0;
         lastLine_[0] = '\0';
         promptReady_ = false;
-        xSemaphoreGive(rxMutex_);
+        portEXIT_CRITICAL(&rxMux_);
 
         char tx[40];
         snprintf(tx, sizeof(tx), "%s\r", cmd);
@@ -857,12 +914,15 @@ private:
 
         uint32_t startMs = millis();
         while ((millis() - startMs) < timeoutMs) {
-            if (dropPending_ || !pClient_ || !pClient_->isConnected() || S.bleState == BLE_SCANNING) return false;
+            if (S.powerPhase == PHASE_SLEEP || dropPending_ || disconnectReq_.load(std::memory_order_acquire) ||
+                forgetBondReq_.load(std::memory_order_acquire) || !pClient_ || !pClient_->isConnected() ||
+                S.bleState == BLE_SCANNING) return false;
             if (promptReady_) {
-                if (outBuf && outCap > 0 && rxMutex_ && xSemaphoreTake(rxMutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
+                if (outBuf && outCap > 0) {
+                    portENTER_CRITICAL(&rxMux_);
                     strncpy(outBuf, lastLine_, outCap - 1);
                     outBuf[outCap - 1] = '\0';
-                    xSemaphoreGive(rxMutex_);
+                    portEXIT_CRITICAL(&rxMux_);
                 }
                 return true;
             }
@@ -905,9 +965,6 @@ private:
                 pWriteChar_ = nullptr;
                 pNotifyChar_ = nullptr;
                 xSemaphoreGive(charMutex_);
-            } else {
-                pWriteChar_ = nullptr;
-                pNotifyChar_ = nullptr;
             }
         };
 
@@ -955,9 +1012,11 @@ private:
             pClient_->setConnectTimeout(6);
         }
         if (pClient_->isConnected()) pClient_->disconnect();
+        BleRadioCoordinator::waitGapConnIdle(600);
 
         NimBLEAddress addr(std::string(dialMac), dialAddrType);
         if (!pClient_->connect(addr, true)) {
+            BleRadioCoordinator::waitGapConnIdle(600);
             withDataLock([&]() {
                 strncpy(S.bleFailMsg, "GATT CONNECT TIMEOUT", sizeof(S.bleFailMsg) - 1);
                 S.bleFailMsg[sizeof(S.bleFailMsg) - 1] = '\0';
@@ -1019,16 +1078,15 @@ private:
             pNotifyChar_ = nc;
             pWriteChar_ = wc;
             xSemaphoreGive(charMutex_);
-        } else {
-            pNotifyChar_ = nc;
-            pWriteChar_ = wc;
         }
 
         withDataLock([&]() { S.bleState = BLE_AT_INIT; });
-        char rsp[512] = "";
+        char* rsp = atRspBuf_;
+        rsp[0] = '\0';
+        static constexpr size_t AT_RSP_CAP = sizeof(atRspBuf_);
 
         pushLog("[AT] TX > ATZ");
-        if (!sendAtWait("ATZ", 1800, rsp, sizeof(rsp))) {
+        if (!sendAtWait("ATZ", 1800, rsp, AT_RSP_CAP)) {
             clearChars();
             withDataLock([&]() {
                 strncpy(S.bleFailMsg, "ATZ RESET TIMEOUT", sizeof(S.bleFailMsg) - 1);
@@ -1041,13 +1099,13 @@ private:
 
         const char* setupCmds[] = {"ATE0", "ATL0", "ATS0", "ATSP0"};
         for (int i = 0; i < 4; i++) {
-            sendAtWait(setupCmds[i], 900, rsp, sizeof(rsp));
+            sendAtWait(setupCmds[i], 900, rsp, AT_RSP_CAP);
         }
         pushLog("[AT] ATE0 ATL0 ATS0 ATSP0 OK");
 
         pushLog("[ECU] TX > 0100 (Supported PIDs)");
         bool stdObdOk = false;
-        if (sendAtWait("0100", 3000, rsp, sizeof(rsp)) &&
+        if (sendAtWait("0100", 3000, rsp, AT_RSP_CAP) &&
             !strstr(rsp, "NO DATA") && !strstr(rsp, "UNABLE") && !strstr(rsp, "ERROR")) {
             parseObdReply(rsp, 0x00);
             uint32_t m01 = 0;
@@ -1056,11 +1114,11 @@ private:
                 m01 = S.obdSupported01_20;
             });
             if (stdObdOk && (m01 & 0x00000001UL)) {
-                if (sendAtWait("0120", 1200, rsp, sizeof(rsp))) parseObdReply(rsp, 0x20);
+                if (sendAtWait("0120", 1200, rsp, AT_RSP_CAP)) parseObdReply(rsp, 0x20);
                 uint32_t m21 = 0;
                 withDataLock([&]() { m21 = S.obdSupported21_40; });
                 if (m21 & 0x00000001UL) {
-                    if (sendAtWait("0140", 1200, rsp, sizeof(rsp))) parseObdReply(rsp, 0x40);
+                    if (sendAtWait("0140", 1200, rsp, AT_RSP_CAP)) parseObdReply(rsp, 0x40);
                 }
             }
         }
@@ -1089,7 +1147,7 @@ private:
         }
 
         // Initial DTC scan on link-up (Mode 03 Confirmed)
-        if (sendAtWait("03", 1200, rsp, sizeof(rsp))) {
+        if (sendAtWait("03", 1200, rsp, AT_RSP_CAP)) {
             decodeMultiEcuObdDtcs(rsp, 0x43);
         }
 
@@ -1116,7 +1174,7 @@ private:
         });
         reconnectFails_ = 0;
         pushLog("[NVS] OBD LINKED · FAST PID STREAM");
-        showHudToast("BLE OBD-II LINKED", COLOR_EMERALD, 1400);
+        showHudToast(hudTr(STR_TOAST_OBD_LINKED, S.uiLang), COLOR_EMERALD, 1400);
         return true;
     }
 
@@ -1140,8 +1198,17 @@ private:
             });
 
             if (pPhase == PHASE_SLEEP) {
+                executeDisconnectOnTask();
+                sleepParked_.store(true, std::memory_order_release);
                 vTaskDelay(pdMS_TO_TICKS(100));
                 continue;
+            }
+
+            if (forgetBondReq_.exchange(false, std::memory_order_acq_rel)) {
+                disconnectReq_.store(false, std::memory_order_relaxed);
+                executeForgetBondOnTask();
+            } else if (disconnectReq_.exchange(false, std::memory_order_acq_rel)) {
+                executeDisconnectOnTask();
             }
 
             if (dropPending_) {
@@ -1279,9 +1346,11 @@ private:
                         m41 = S.obdSupported41_60;
                     });
 
-                    char rsp[512] = "";
+                    char* rsp = atRspBuf_;
+                    rsp[0] = '\0';
+                    static constexpr size_t AT_RSP_CAP = sizeof(atRspBuf_);
                     if (clearDtcReq) {
-                        if (sendAtWait("04", 1200, rsp, sizeof(rsp))) {
+                        if (sendAtWait("04", 1200, rsp, AT_RSP_CAP)) {
                             confirmedDtcCount_ = 0;
                             pendingDtcCount_ = 0;
                             withDataLock([&]() {
@@ -1289,7 +1358,7 @@ private:
                                 S.obdLastRxMs = millis();
                             });
                             pushLog("[ECU] TX > 04 (DTCs Cleared)");
-                            showHudToast("ECU DTCs CLEARED", COLOR_EMERALD, 1100);
+                            showHudToast(hudTr(STR_TOAST_DTC_CLEARED, S.uiLang), COLOR_EMERALD, 1100);
                         }
                     }
 
@@ -1317,7 +1386,7 @@ private:
                         }
                         pidCycle_ = (pidCycle_ + 1) & 0x03;
 
-                        if (pidCmd && sendAtWait(pidCmd, 280, rsp, sizeof(rsp))) {
+                        if (pidCmd && sendAtWait(pidCmd, 280, rsp, AT_RSP_CAP)) {
                             parseObdReply(rsp, expectedPid);
                         }
                     }
@@ -1350,7 +1419,7 @@ private:
                         lastDtcPollMs_ = now;
                         bool pollPending = (dtcModeToggle_++ & 1) != 0;
                         const char* dtcCmd = pollPending ? "07" : "03";
-                        if (sendAtWait(dtcCmd, 500, rsp, sizeof(rsp))) {
+                        if (sendAtWait(dtcCmd, 500, rsp, AT_RSP_CAP)) {
                             decodeMultiEcuObdDtcs(rsp, pollPending ? 0x47 : 0x43);
                         }
                     }

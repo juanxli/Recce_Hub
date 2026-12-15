@@ -1,0 +1,802 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>Recce HUD Track Map</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { width: 100%; height: 100%; background: #070a10; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; overflow: hidden; user-select: none; }
+  #map { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; display: block; }
+  .bar-top { position: absolute; top: 8px; left: 8px; right: 8px; display: flex; justify-content: space-between; align-items: flex-start; pointer-events: none; gap: 6px; }
+  .pill { pointer-events: auto; background: rgba(11, 16, 25, 0.90); border: 1px solid #1e293b; border-radius: 8px; padding: 5px 9px; font-size: 11px; font-weight: 700; color: #cbd5e1; }
+  .btn-group { pointer-events: auto; display: flex; gap: 4px; }
+  .btn { background: rgba(11, 16, 25, 0.92); border: 1px solid #334155; border-radius: 7px; padding: 6px 9px; font-size: 11px; font-weight: 800; color: #94a3b8; cursor: pointer; }
+  .btn.act { border-color: #38bdf8; color: #38bdf8; background: rgba(8, 47, 73, 0.94); }
+  .bar-bot { position: absolute; bottom: 8px; left: 8px; right: 8px; display: flex; justify-content: space-between; align-items: flex-end; pointer-events: none; }
+  .legend { display: flex; gap: 8px; background: rgba(11, 16, 25, 0.90); border: 1px solid #1e293b; border-radius: 8px; padding: 5px 9px; font-size: 10.5px; font-weight: 700; flex-wrap: wrap; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 99px; margin-right: 3px; vertical-align: middle; }
+  .pick-banner { position: absolute; top: 44px; left: 50%; transform: translateX(-50%); background: rgba(245, 158, 11, 0.96); color: #090d16; font-size: 11.5px; font-weight: 900; padding: 5px 12px; border-radius: 999px; pointer-events: none; display: none; box-shadow: 0 2px 10px rgba(0,0,0,0.45); }
+</style>
+</head>
+<body>
+<canvas id="map"></canvas>
+<div class="bar-top">
+  <div class="btn-group">
+    <button class="btn act" id="btnSat" onclick="setLayer('sat')">SAT</button>
+    <button class="btn" id="btnOsm" onclick="setLayer('osm')">MAP</button>
+    <button class="btn" id="btnGrid" onclick="setLayer('grid')">GRID</button>
+  </div>
+  <div class="pill" id="coordPill">--</div>
+  <div class="btn-group">
+    <button class="btn" onclick="zoomBy(1)">+</button>
+    <button class="btn" onclick="zoomBy(-1)">-</button>
+    <button class="btn act" onclick="fitTrack()">FIT</button>
+  </div>
+</div>
+<div class="pick-banner" id="pickBanner">TAP MAP TO SET GATE</div>
+<div class="bar-bot">
+  <div class="legend">
+    <span><i class="dot" style="background:#10b981"></i>S/F</span>
+    <span><i class="dot" style="background:#38bdf8"></i>SEC</span>
+    <span><i class="dot" style="background:#94a3b8"></i>EDG</span>
+    <span><i class="dot" style="background:#f59e0b"></i>PIT</span>
+    <span><i class="dot" style="background:#f43f5e"></i>FIN</span>
+    <span><i class="dot" style="background:#60a5fa"></i>PHN</span>
+    <span><i class="dot" style="background:#facc15"></i>HUD</span>
+  </div>
+  <div class="pill" id="scalePill">--</div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('map');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const coordPill = document.getElementById('coordPill');
+  const scalePill = document.getElementById('scalePill');
+  const pickBanner = document.getElementById('pickBanner');
+  const btnSat = document.getElementById('btnSat');
+  const btnOsm = document.getElementById('btnOsm');
+  const btnGrid = document.getElementById('btnGrid');
+
+  let dpr = Math.max(1, window.devicePixelRatio || 1);
+  let width = 300, height = 300;
+  let layer = 'sat';
+  let centerLat = 41.570034;
+  let centerLon = 2.261221;
+  let zoom = 15.2;
+  let track = null;
+  let placeMode = '';
+  let selectedGate = 'SF';
+  let phoneLoc = null; // { lat, lon }
+  let hudLoc = null;   // { lat, lon, sats }
+  let showEdges = true;
+  let showPit = true;
+  let strictMarginM = 1.5;
+  const tileCache = new Map();
+
+  let rafPending = false;
+  let velX = 0, velY = 0; // pixels/frame inertia
+  let inertiaActive = false;
+
+  function scheduleDraw() {
+    if (rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(() => {
+      rafPending = false;
+      draw();
+      if (inertiaActive) stepInertia();
+    });
+  }
+
+  function stepInertia() {
+    if (!inertiaActive) return;
+    if (Math.abs(velX) < 0.35 && Math.abs(velY) < 0.35) {
+      inertiaActive = false;
+      velX = velY = 0;
+      notifyCenter();
+      return;
+    }
+    const cx = lonToX(centerLon, zoom) - velX;
+    const cy = latToY(centerLat, zoom) - velY;
+    centerLon = xToLon(cx, zoom);
+    centerLat = yToLat(cy, zoom);
+    velX *= 0.90;
+    velY *= 0.90;
+    scheduleDraw();
+  }
+
+  function resize() {
+    dpr = Math.max(1, window.devicePixelRatio || 1);
+    width = canvas.clientWidth || window.innerWidth;
+    height = canvas.clientHeight || window.innerHeight;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    scheduleDraw();
+  }
+  window.addEventListener('resize', resize);
+
+  function lonToX(lon, z) { return ((lon + 180) / 360) * 256 * Math.pow(2, z); }
+  function latToY(lat, z) {
+    const rad = Math.max(-85, Math.min(85, lat)) * Math.PI / 180;
+    return (1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2 * 256 * Math.pow(2, z);
+  }
+  function xToLon(px, z) { return (px / (256 * Math.pow(2, z))) * 360 - 180; }
+  function yToLat(py, z) {
+    const n = Math.PI - (2 * Math.PI * py) / (256 * Math.pow(2, z));
+    return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+  }
+
+  function worldToScreen(lat, lon) {
+    const cx = lonToX(centerLon, zoom);
+    const cy = latToY(centerLat, zoom);
+    return {
+      x: width / 2 + (lonToX(lon, zoom) - cx),
+      y: height / 2 + (latToY(lat, zoom) - cy)
+    };
+  }
+
+  function screenToWorld(sx, sy) {
+    const cx = lonToX(centerLon, zoom) + (sx - width / 2);
+    const cy = latToY(centerLat, zoom) + (sy - height / 2);
+    return { lat: yToLat(cy, zoom), lon: xToLon(cx, zoom) };
+  }
+
+  function notifyCenter() {
+    if (window.AndroidTrackMap && window.AndroidTrackMap.onMapCenterChanged) {
+      window.AndroidTrackMap.onMapCenterChanged(centerLat, centerLon);
+    }
+  }
+
+  function tileUrl(lyr, z, x, y) {
+    if (lyr === 'sat') {
+      const s = Math.abs(x + y) % 4;
+      return `https://mt${s}.google.com/vt/lyrs=s&x=${x}&y=${y}&z=${z}`;
+    }
+    const sub = ['a', 'b', 'c', 'd'][Math.abs(x + y) % 4];
+    return `https://${sub}.basemaps.cartocdn.com/rastertiles/voyager/${z}/${x}/${y}.png`;
+  }
+
+  function buildEdgePolys(pathPts, extraMarginM, closedLoop) {
+    const n = pathPts.length;
+    const left = [], right = [];
+    if (n < 2) return { left, right };
+    const refLat = pathPts[0][0], refLon = pathPts[0][1];
+    const cosL = Math.max(0.1, Math.cos(refLat * Math.PI / 180));
+    const cxy = pathPts.map((p) => [(p[1] - refLon) * 111320 * cosL, (p[0] - refLat) * 110540]);
+    const lxy = [], rxy = [];
+    for (let i = 0; i < n; i++) {
+      const curr = cxy[i];
+      const hasPrev = closedLoop || i > 0;
+      const hasNext = closedLoop || i < n - 1;
+      const prev = cxy[(i - 1 + n) % n];
+      const next = cxy[(i + 1) % n];
+      let ax = hasPrev ? (curr[0] - prev[0]) : 0, ay = hasPrev ? (curr[1] - prev[1]) : 0;
+      let bx = hasNext ? (next[0] - curr[0]) : 0, by = hasNext ? (next[1] - curr[1]) : 0;
+      const al = Math.hypot(ax, ay), bl = Math.hypot(bx, by);
+      ax = al > 1e-4 ? ax / al : 0; ay = al > 1e-4 ? ay / al : 0;
+      bx = bl > 1e-4 ? bx / bl : 0; by = bl > 1e-4 ? by / bl : 0;
+      let tx = ax + bx, ty = ay + by;
+      let tl = Math.hypot(tx, ty);
+      if (tl < 1e-4) {
+        tx = bx || ax || 1;
+        ty = by || ay || 0;
+        tl = Math.hypot(tx, ty) || 1;
+      }
+      tx /= tl; ty /= tl;
+      const rx = ty, ry = -tx;
+      const wl = (Number(pathPts[i][2]) || 6.5) + extraMarginM;
+      const wr = (Number(pathPts[i][3]) || 6.5) + extraMarginM;
+      lxy.push([curr[0] - rx * wl, curr[1] - ry * wl]);
+      rxy.push([curr[0] + rx * wr, curr[1] + ry * wr]);
+    }
+    const segCnt = closedLoop ? n : n - 1;
+    for (const arr of [lxy, rxy]) {
+      for (let pass = 0; pass < 3; pass++) {
+        let changed = false;
+        for (let i = 0; i < segCnt; i++) {
+          const j = (i + 1) % n;
+          const cx = cxy[j][0] - cxy[i][0], cy = cxy[j][1] - cxy[i][1];
+          const ex = arr[j][0] - arr[i][0], ey = arr[j][1] - arr[i][1];
+          if (cx * ex + cy * ey < 0) {
+            const mx = 0.5 * (arr[i][0] + arr[j][0]), my = 0.5 * (arr[i][1] + arr[j][1]);
+            arr[i][0] = mx; arr[i][1] = my;
+            arr[j][0] = mx; arr[j][1] = my;
+            changed = true;
+          }
+        }
+        if (!changed) break;
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      left.push([refLat + lxy[i][1] / 110540, refLon + lxy[i][0] / (111320 * cosL)]);
+      right.push([refLat + rxy[i][1] / 110540, refLon + rxy[i][0] / (111320 * cosL)]);
+    }
+    return { left, right };
+  }
+
+  function lookupCached(lyr, z, x, y) {
+    const maxN = 1 << z;
+    const wx = ((x % maxN) + maxN) % maxN;
+    if (y < 0 || y >= maxN) return null;
+    const e = tileCache.get(`${lyr}:${z}:${wx}:${y}`);
+    return (e && e.status === 'ok') ? e : null;
+  }
+
+  function getTile(lyr, z, x, y) {
+    const maxN = 1 << z;
+    const wx = ((x % maxN) + maxN) % maxN;
+    if (y < 0 || y >= maxN) return null;
+    const key = `${lyr}:${z}:${wx}:${y}`;
+    let entry = tileCache.get(key);
+    if (!entry) {
+      entry = { status: 'loading', img: new Image() };
+      entry.img.onload = () => { entry.status = 'ok'; scheduleDraw(); };
+      entry.img.onerror = () => { entry.status = 'err'; };
+      if (tileCache.size > 380) {
+        const firstKey = tileCache.keys().next().value;
+        tileCache.delete(firstKey);
+      }
+      tileCache.set(key, entry);
+      entry.img.src = tileUrl(lyr, z, wx, y);
+    }
+    return entry;
+  }
+
+  function drawTileWithFallback(lyr, tz, tx, ty, sx, sy, tilePx) {
+    const t = getTile(lyr, tz, tx, ty);
+    if (t && t.status === 'ok') {
+      ctx.drawImage(t.img, sx, sy, tilePx + 0.6, tilePx + 0.6);
+      return true;
+    }
+    // Instant parent-tile fallback (prevents black flashes while panning/zooming)
+    for (let up = 1; up <= 2 && (tz - up) >= 2; up++) {
+      const pz = tz - up;
+      const div = 1 << up;
+      const px = Math.floor(tx / div);
+      const py = Math.floor(ty / div);
+      const p = lookupCached(lyr, pz, px, py);
+      if (p) {
+        const subW = 256 / div;
+        const ox = ((tx % div) + div) % div;
+        const oy = ((ty % div) + div) % div;
+        ctx.drawImage(p.img, ox * subW, oy * subW, subW, subW, sx, sy, tilePx + 0.6, tilePx + 0.6);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function gateEndpoints(g, reverse) {
+    const hDeg = (((g.heading || 0) + (reverse ? 180 : 0)) % 360 + 360) % 360;
+    const perpRad = ((hDeg + 90) * Math.PI) / 180;
+    const halfM = Math.max(3, g.half_width_m || 16);
+    const cosLat = Math.max(0.2, Math.cos((g.lat * Math.PI) / 180));
+    const dLat = (Math.cos(perpRad) * halfM) / 111320;
+    const dLon = (Math.sin(perpRad) * halfM) / (111320 * cosLat);
+    return {
+      a: { lat: g.lat - dLat, lon: g.lon - dLon },
+      b: { lat: g.lat + dLat, lon: g.lon + dLon },
+      headingRad: (hDeg * Math.PI) / 180,
+    };
+  }
+
+  function drawGate(g, color, label, reverse, extraScale, isSelected) {
+    if (!g || (g.lat === 0 && g.lon === 0)) return;
+    const ep = gateEndpoints(g, reverse);
+    const sa = worldToScreen(ep.a.lat, ep.a.lon);
+    const sb = worldToScreen(ep.b.lat, ep.b.lon);
+    const mid = worldToScreen(g.lat, g.lon);
+
+    let ax = sa.x, ay = sa.y, bx = sb.x, by = sb.y;
+    const curLen = Math.hypot(bx - ax, by - ay);
+    if (curLen < 22) {
+      const ux = curLen > 0.1 ? (bx - ax) / curLen : Math.cos(ep.headingRad + Math.PI / 2);
+      const uy = curLen > 0.1 ? (by - ay) / curLen : Math.sin(ep.headingRad + Math.PI / 2);
+      const half = 13 * (extraScale || 1);
+      ax = mid.x - ux * half; ay = mid.y - uy * half;
+      bx = mid.x + ux * half; by = mid.y + uy * half;
+    }
+
+    ctx.save();
+    if (isSelected) {
+      ctx.beginPath();
+      ctx.arc(mid.x, mid.y, 11, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    ctx.lineCap = 'round';
+    ctx.lineWidth = isSelected ? 7.5 : 6;
+    ctx.strokeStyle = 'rgba(7, 10, 16, 0.85)';
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+
+    ctx.lineWidth = isSelected ? 4.0 : 3.2;
+    ctx.strokeStyle = color;
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+
+    const dirLen = isSelected ? 24 : 16;
+    const dx = Math.sin(ep.headingRad) * dirLen;
+    const dy = -Math.cos(ep.headingRad) * dirLen;
+    ctx.lineWidth = isSelected ? 2.8 : 2.2;
+    ctx.beginPath(); ctx.moveTo(mid.x, mid.y); ctx.lineTo(mid.x + dx, mid.y + dy); ctx.stroke();
+    if (isSelected) {
+      const tipX = mid.x + dx, tipY = mid.y + dy;
+      const aRad = ep.headingRad;
+      ctx.beginPath();
+      ctx.moveTo(tipX, tipY);
+      ctx.lineTo(tipX - Math.sin(aRad - 0.5) * 7, tipY + Math.cos(aRad - 0.5) * 7);
+      ctx.lineTo(tipX - Math.sin(aRad + 0.5) * 7, tipY + Math.cos(aRad + 0.5) * 7);
+      ctx.closePath();
+      ctx.fillStyle = color;
+      ctx.fill();
+    }
+    ctx.beginPath();
+    ctx.arc(mid.x, mid.y, isSelected ? 5.2 : 4.5, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+
+    const hShown = Math.round((((g.heading || 0) + (reverse ? 180 : 0)) % 360 + 360) % 360);
+    const fullLabel = isSelected ? `${label} ${hShown}°` : label;
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    const tw = ctx.measureText(fullLabel).width;
+    const lx = mid.x + 8, ly = mid.y - 10;
+    ctx.fillStyle = 'rgba(7, 10, 16, 0.90)';
+    ctx.strokeStyle = isSelected ? '#f8fafc' : color;
+    ctx.lineWidth = isSelected ? 1.8 : 1.2;
+    ctx.beginPath();
+    ctx.roundRect(lx - 4, ly - 11, tw + 8, 16, 4);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(fullLabel, lx, ly + 1);
+    ctx.restore();
+  }
+
+  function drawLocationMarker(loc, fillCol, tagText) {
+    if (!loc || (Math.abs(loc.lat) < 1e-5 && Math.abs(loc.lon) < 1e-5)) return;
+    const sp = worldToScreen(loc.lat, loc.lon);
+    if (sp.x < -40 || sp.x > width + 40 || sp.y < -40 || sp.y > height + 40) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(sp.x, sp.y, 13, 0, Math.PI * 2);
+    ctx.fillStyle = fillCol + '33';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(sp.x, sp.y, 6, 0, Math.PI * 2);
+    ctx.fillStyle = fillCol;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+
+    ctx.font = 'bold 10px system-ui, sans-serif';
+    const tw = ctx.measureText(tagText).width;
+    ctx.fillStyle = 'rgba(7, 10, 16, 0.92)';
+    ctx.beginPath();
+    ctx.roundRect(sp.x - (tw + 8) / 2, sp.y - 25, tw + 8, 14, 4);
+    ctx.fill();
+    ctx.fillStyle = fillCol;
+    ctx.fillText(tagText, sp.x - tw / 2, sp.y - 14.5);
+    ctx.restore();
+  }
+
+  function drawGridOverlay() {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
+    ctx.lineWidth = 1;
+    const step = 48;
+    for (let x = (width / 2) % step; x < width; x += step) {
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke();
+    }
+    for (let y = (height / 2) % step; y < height; y += step) {
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function draw() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#070a10';
+    ctx.fillRect(0, 0, width, height);
+
+    if (layer === 'grid') {
+      drawGridOverlay();
+    } else {
+      const tz = Math.max(2, Math.min(21, Math.round(zoom)));
+      const scale = Math.pow(2, zoom - tz);
+      const tilePx = 256 * scale;
+      const cxWorld = lonToX(centerLon, tz);
+      const cyWorld = latToY(centerLat, tz);
+      const halfCols = Math.ceil(width / (2 * tilePx)) + 1;
+      const halfRows = Math.ceil(height / (2 * tilePx)) + 1;
+      const startCol = Math.floor(cxWorld / 256) - halfCols;
+      const endCol = Math.floor(cxWorld / 256) + halfCols;
+      const startRow = Math.floor(cyWorld / 256) - halfRows;
+      const endRow = Math.floor(cyWorld / 256) + halfRows;
+      let anyTile = false;
+      for (let ty = startRow; ty <= endRow; ty++) {
+        for (let tx = startCol; tx <= endCol; tx++) {
+          const sx = width / 2 + (tx * 256 - cxWorld) * scale;
+          const sy = height / 2 + (ty * 256 - cyWorld) * scale;
+          if (drawTileWithFallback(layer, tz, tx, ty, sx, sy, tilePx)) {
+            anyTile = true;
+          }
+        }
+      }
+      if (!anyTile) drawGridOverlay();
+      if (layer === 'sat') {
+        ctx.fillStyle = 'rgba(7, 10, 16, 0.16)';
+        ctx.fillRect(0, 0, width, height);
+      }
+    }
+
+    if (track) {
+      const rev = !!track.reverse;
+      const rawSecs = Array.isArray(track.sectors) ? track.sectors : [];
+      const secs = rev ? [...rawSecs].reverse() : rawSecs;
+      const customPath = Array.isArray(track.path)
+        ? track.path.filter(p => Array.isArray(p) && p.length >= 2)
+        : [];
+
+      if (customPath.length >= 2) {
+        const closedLoop = !track.fin && track.type !== 'stage' && customPath.length >= 3;
+        const defHw = Math.max(2.0, Math.min(20.0, (Number(track.width_m) || 12) * 0.5));
+        const edgeInput = customPath.map((p) => [p[0], p[1], Number(p[2]) || defHw, Number(p[3]) || defHw]);
+
+        if (showEdges) {
+          const road = buildEdgePolys(edgeInput, 0, closedLoop);
+          const lim = buildEdgePolys(edgeInput, strictMarginM, closedLoop);
+          ctx.save();
+          ctx.beginPath();
+          road.left.forEach((p, idx) => { const sp = worldToScreen(p[0], p[1]); idx === 0 ? ctx.moveTo(sp.x, sp.y) : ctx.lineTo(sp.x, sp.y); });
+          if (closedLoop) {
+            const sp0 = worldToScreen(road.left[0][0], road.left[0][1]);
+            ctx.lineTo(sp0.x, sp0.y);
+            road.right.slice().reverse().forEach((p, idx) => { const sp = worldToScreen(p[0], p[1]); idx === 0 ? ctx.moveTo(sp.x, sp.y) : ctx.lineTo(sp.x, sp.y); });
+            ctx.closePath();
+          } else {
+            road.right.slice().reverse().forEach((p) => { const sp = worldToScreen(p[0], p[1]); ctx.lineTo(sp.x, sp.y); });
+            ctx.closePath();
+          }
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.56)';
+          ctx.fill('evenodd');
+
+          const strokeEdge = (arr, col, w, dash) => {
+            ctx.beginPath();
+            arr.forEach((p, idx) => { const sp = worldToScreen(p[0], p[1]); idx === 0 ? ctx.moveTo(sp.x, sp.y) : ctx.lineTo(sp.x, sp.y); });
+            if (closedLoop) ctx.closePath();
+            ctx.strokeStyle = col;
+            ctx.lineWidth = w;
+            if (dash) ctx.setLineDash(dash); else ctx.setLineDash([]);
+            ctx.stroke();
+          };
+          strokeEdge(road.left, '#94a3b8', 1.4, null);
+          strokeEdge(road.right, '#94a3b8', 1.4, null);
+          strokeEdge(lim.left, '#ef4444', 1.2, [4, 4]);
+          strokeEdge(lim.right, '#ef4444', 1.2, [4, 4]);
+          ctx.setLineDash([]);
+          ctx.restore();
+        }
+
+        ctx.save();
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        customPath.forEach((p, idx) => {
+          const sp = worldToScreen(p[0], p[1]);
+          if (idx === 0) ctx.moveTo(sp.x, sp.y);
+          else ctx.lineTo(sp.x, sp.y);
+        });
+        if (closedLoop) ctx.closePath();
+        ctx.lineWidth = showEdges ? 4.5 : 6.5;
+        ctx.strokeStyle = 'rgba(7, 10, 16, 0.85)';
+        ctx.stroke();
+        ctx.lineWidth = showEdges ? 2.4 : 3.2;
+        ctx.strokeStyle = '#38bdf8';
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        const pts = [];
+        if (track.sf && (track.sf.lat || track.sf.lon)) pts.push({ lat: track.sf.lat, lon: track.sf.lon });
+        secs.forEach((s) => { if (s && (s.lat || s.lon)) pts.push({ lat: s.lat, lon: s.lon }); });
+        if (track.fin && (track.fin.lat || track.fin.lon)) pts.push({ lat: track.fin.lat, lon: track.fin.lon });
+
+        if (pts.length >= 2) {
+          ctx.save();
+          ctx.setLineDash([7, 6]);
+          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = 'rgba(226, 232, 240, 0.62)';
+          ctx.beginPath();
+          pts.forEach((p, idx) => {
+            const sp = worldToScreen(p.lat, p.lon);
+            if (idx === 0) ctx.moveTo(sp.x, sp.y);
+            else ctx.lineTo(sp.x, sp.y);
+          });
+          if (!track.fin) {
+            const sp0 = worldToScreen(pts[0].lat, pts[0].lon);
+            ctx.lineTo(sp0.x, sp0.y);
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      if (customPath.length > 0 && (placeMode === 'PATH' || track.custom)) {
+        ctx.save();
+        customPath.forEach((p, idx) => {
+          const sp = worldToScreen(p[0], p[1]);
+          const isLast = (idx === customPath.length - 1);
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, placeMode === 'PATH' ? (isLast ? 5 : 3.8) : 2.5, 0, Math.PI * 2);
+          ctx.fillStyle = (placeMode === 'PATH' && isLast) ? '#f59e0b' : '#e2e8f0';
+          ctx.fill();
+        });
+        ctx.restore();
+      }
+
+      if (showPit) {
+        const pitPts = Array.isArray(track.pit_path)
+          ? track.pit_path.filter(p => Array.isArray(p) && p.length >= 2)
+          : [];
+        if (pitPts.length >= 2) {
+          const pitHalf = Math.max(1.5, (Number(track.pit_width_m) || 8) * 0.5);
+          const pitRibbon = buildEdgePolys(pitPts.map(p => [p[0], p[1], pitHalf, pitHalf]), 0, false);
+          ctx.save();
+          ctx.beginPath();
+          pitRibbon.left.forEach((p, idx) => { const sp = worldToScreen(p[0], p[1]); idx === 0 ? ctx.moveTo(sp.x, sp.y) : ctx.lineTo(sp.x, sp.y); });
+          pitRibbon.right.slice().reverse().forEach((p) => { const sp = worldToScreen(p[0], p[1]); ctx.lineTo(sp.x, sp.y); });
+          ctx.closePath();
+          ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(245, 158, 11, 0.65)';
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+
+          ctx.beginPath();
+          pitPts.forEach((p, idx) => { const sp = worldToScreen(p[0], p[1]); idx === 0 ? ctx.moveTo(sp.x, sp.y) : ctx.lineTo(sp.x, sp.y); });
+          ctx.setLineDash([6, 4]);
+          ctx.strokeStyle = '#f59e0b';
+          ctx.lineWidth = 2.6;
+          ctx.stroke();
+          ctx.setLineDash([]);
+          if (placeMode === 'PIT_PATH') {
+            pitPts.forEach((p, idx) => {
+              const sp = worldToScreen(p[0], p[1]);
+              ctx.beginPath();
+              ctx.arc(sp.x, sp.y, idx === pitPts.length - 1 ? 5 : 3.5, 0, Math.PI * 2);
+              ctx.fillStyle = idx === pitPts.length - 1 ? '#2dd4bf' : '#fbbf24';
+              ctx.fill();
+            });
+          }
+          ctx.restore();
+        } else if (pitPts.length === 1 && placeMode === 'PIT_PATH') {
+          const sp = worldToScreen(pitPts[0][0], pitPts[0][1]);
+          ctx.fillStyle = '#fbbf24';
+          ctx.beginPath(); ctx.arc(sp.x, sp.y, 5, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+
+      if (track.sf) drawGate(track.sf, '#10b981', rev ? 'S/F (REV)' : (track.fin ? 'START' : 'S/F'), rev, 1.15, selectedGate === 'SF');
+      secs.forEach((s, i) => {
+        const lbl = s.target_sec ? `S${i + 1} · ${Number(s.target_sec).toFixed(1)}s` : `S${i + 1}`;
+        const origKey = rev ? `S${rawSecs.length - i}` : `S${i + 1}`;
+        drawGate(s, i === 1 ? '#f59e0b' : '#38bdf8', lbl, rev, 1.0, selectedGate === origKey);
+      });
+      if (track.fin) drawGate(track.fin, '#f43f5e', 'FIN', rev, 1.15, selectedGate === 'FIN');
+      if (showPit) {
+        if (track.pit_in) drawGate(track.pit_in, '#f59e0b', 'PIT IN', false, 0.95, selectedGate === 'PIT_IN');
+        if (track.pit_out) drawGate(track.pit_out, '#2dd4bf', 'PIT OUT', false, 0.95, selectedGate === 'PIT_OUT');
+      }
+    }
+
+    drawLocationMarker(phoneLoc, '#60a5fa', 'PHONE');
+    if (hudLoc) {
+      drawLocationMarker(hudLoc, '#facc15', hudLoc.sats ? `HUD ${hudLoc.sats}SV` : 'HUD');
+    }
+
+    const mPerPx = (156543.03392 * Math.cos((centerLat * Math.PI) / 180)) / Math.pow(2, zoom);
+    const barM = Math.round(mPerPx * 60);
+    scalePill.textContent = barM >= 1000 ? `${(barM / 1000).toFixed(1)} km` : `${barM} m`;
+    coordPill.textContent = `${centerLat.toFixed(5)}, ${centerLon.toFixed(5)}`;
+  }
+
+  window.setLayer = function(l) {
+    layer = l;
+    btnSat.className = 'btn' + (l === 'sat' ? ' act' : '');
+    btnOsm.className = 'btn' + (l === 'osm' ? ' act' : '');
+    btnGrid.className = 'btn' + (l === 'grid' ? ' act' : '');
+    scheduleDraw();
+  };
+
+  window.zoomBy = function(d) {
+    inertiaActive = false;
+    zoom = Math.max(3, Math.min(21.0, zoom + d * 0.8));
+    scheduleDraw();
+  };
+
+  window.fitTrack = function() {
+    inertiaActive = false;
+    if (!track) return;
+    const pts = [];
+    if (track.sf && (track.sf.lat || track.sf.lon)) pts.push(track.sf);
+    if (Array.isArray(track.sectors)) track.sectors.forEach(s => { if (s && (s.lat || s.lon)) pts.push(s); });
+    if (track.fin && (track.fin.lat || track.fin.lon)) pts.push(track.fin);
+    if (track.pit_in && (track.pit_in.lat || track.pit_in.lon)) pts.push(track.pit_in);
+    if (track.pit_out && (track.pit_out.lat || track.pit_out.lon)) pts.push(track.pit_out);
+    if (Array.isArray(track.path)) track.path.forEach(p => { if (Array.isArray(p) && p.length >= 2) pts.push({ lat: p[0], lon: p[1] }); });
+    if (Array.isArray(track.pit_path)) track.pit_path.forEach(p => { if (Array.isArray(p) && p.length >= 2) pts.push({ lat: p[0], lon: p[1] }); });
+    if (pts.length === 0) return;
+
+    let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+    pts.forEach(p => {
+      if (p.lat < minLat) minLat = p.lat;
+      if (p.lat > maxLat) maxLat = p.lat;
+      if (p.lon < minLon) minLon = p.lon;
+      if (p.lon > maxLon) maxLon = p.lon;
+    });
+    centerLat = (minLat + maxLat) / 2;
+    centerLon = (minLon + maxLon) / 2;
+    if (pts.length === 1) {
+      zoom = 16.5;
+    } else {
+      let bestZ = 16.5;
+      for (let z = 17.5; z >= 4; z -= 0.25) {
+        const dx = Math.abs(lonToX(maxLon, z) - lonToX(minLon, z));
+        const dy = Math.abs(latToY(maxLat, z) - latToY(minLat, z));
+        if (dx < width * 0.68 && dy < height * 0.62) { bestZ = z; break; }
+      }
+      zoom = bestZ;
+    }
+    notifyCenter();
+    scheduleDraw();
+  };
+
+  let activePtrs = new Map();
+  let dragStart = null;
+  let lastPtrPos = null;
+  let lastMoveTime = 0;
+  let movedPx = 0;
+  let pinchStartDist = 0, pinchStartZoom = 15, pinchCenterLL = null;
+
+  canvas.addEventListener('pointerdown', (e) => {
+    inertiaActive = false;
+    velX = velY = 0;
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    activePtrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activePtrs.size === 1) {
+      dragStart = { x: e.clientX, y: e.clientY, cLat: centerLat, cLon: centerLon };
+      lastPtrPos = { x: e.clientX, y: e.clientY };
+      lastMoveTime = performance.now();
+      movedPx = 0;
+    } else if (activePtrs.size === 2) {
+      const [p1, p2] = [...activePtrs.values()];
+      pinchStartDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      pinchStartZoom = zoom;
+      const rect = canvas.getBoundingClientRect();
+      pinchCenterLL = screenToWorld((p1.x + p2.x) / 2 - rect.left, (p1.y + p2.y) / 2 - rect.top);
+    }
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!activePtrs.has(e.pointerId)) return;
+    activePtrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activePtrs.size === 2 && pinchStartDist > 10) {
+      const [p1, p2] = [...activePtrs.values()];
+      const d = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      zoom = Math.max(3, Math.min(21.0, pinchStartZoom + Math.log2(d / pinchStartDist)));
+      if (pinchCenterLL) {
+        const rect = canvas.getBoundingClientRect();
+        const midSx = (p1.x + p2.x) / 2 - rect.left;
+        const midSy = (p1.y + p2.y) / 2 - rect.top;
+        const cx = lonToX(pinchCenterLL.lon, zoom) - (midSx - width / 2);
+        const cy = latToY(pinchCenterLL.lat, zoom) - (midSy - height / 2);
+        centerLon = xToLon(cx, zoom);
+        centerLat = yToLat(cy, zoom);
+      }
+      scheduleDraw();
+    } else if (activePtrs.size === 1 && dragStart) {
+      const dx = e.clientX - dragStart.x;
+      const dy = e.clientY - dragStart.y;
+      movedPx = Math.max(movedPx, Math.hypot(dx, dy));
+      const newCx = lonToX(dragStart.cLon, zoom) - dx;
+      const newCy = latToY(dragStart.cLat, zoom) - dy;
+      centerLon = xToLon(newCx, zoom);
+      centerLat = yToLat(newCy, zoom);
+
+      const now = performance.now();
+      const dt = Math.max(4, now - lastMoveTime);
+      if (lastPtrPos && dt < 120) {
+        velX = (e.clientX - lastPtrPos.x) * (16 / dt);
+        velY = (e.clientY - lastPtrPos.y) * (16 / dt);
+      }
+      lastPtrPos = { x: e.clientX, y: e.clientY };
+      lastMoveTime = now;
+      scheduleDraw();
+    }
+  });
+
+  function endPtr(e) {
+    const wasSingle = (activePtrs.size === 1);
+    activePtrs.delete(e.pointerId);
+    if (activePtrs.size < 2) {
+      pinchStartDist = 0;
+      pinchCenterLL = null;
+    }
+    if (wasSingle && dragStart) {
+      if (movedPx < 8 && placeMode && window.AndroidTrackMap) {
+        const rect = canvas.getBoundingClientRect();
+        const ll = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        window.AndroidTrackMap.onMapPointPicked(placeMode, ll.lat, ll.lon);
+      } else if (movedPx >= 10 && (Math.abs(velX) > 1.2 || Math.abs(velY) > 1.2) && (performance.now() - lastMoveTime) < 80) {
+        inertiaActive = true;
+        scheduleDraw();
+      } else {
+        notifyCenter();
+      }
+    }
+    if (activePtrs.size === 0) dragStart = null;
+  }
+  canvas.addEventListener('pointerup', endPtr);
+  canvas.addEventListener('pointercancel', endPtr);
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    zoomBy(e.deltaY < 0 ? 1 : -1);
+  }, { passive: false });
+
+  window.TrackMapApi = {
+    setTrack(jsonStr) {
+      try {
+        const next = JSON.parse(jsonStr);
+        const sameId = track && next && track.id === next.id;
+        track = next;
+        if (!sameId) window.fitTrack();
+        else scheduleDraw();
+      } catch (_) {}
+    },
+    setPlaceMode(mode) {
+      placeMode = mode || '';
+      if (placeMode === 'PATH') {
+        pickBanner.style.display = 'block';
+        pickBanner.textContent = 'TAP MAP TO ADD TRACK SHAPE POINTS';
+      } else if (placeMode === 'PIT_PATH') {
+        pickBanner.style.display = 'block';
+        pickBanner.textContent = 'TAP MAP TO DRAW PIT LANE POINTS';
+      } else if (placeMode) {
+        pickBanner.style.display = 'block';
+        pickBanner.textContent = `TAP MAP TO DROP ${placeMode}`;
+      } else {
+        pickBanner.style.display = 'none';
+      }
+      scheduleDraw();
+    },
+    setViewOptions(edges, pit, marginM) {
+      showEdges = !!edges;
+      showPit = !!pit;
+      strictMarginM = Number.isFinite(Number(marginM)) ? Number(marginM) : 1.5;
+      scheduleDraw();
+    },
+    setSelectedGate(key) {
+      selectedGate = key || 'SF';
+      scheduleDraw();
+    },
+    centerOn(lat, lon, targetZoom) {
+      if (Math.abs(lat) < 1e-5 && Math.abs(lon) < 1e-5) return;
+      inertiaActive = false;
+      centerLat = lat;
+      centerLon = lon;
+      if (targetZoom && targetZoom >= 3) zoom = targetZoom;
+      notifyCenter();
+      scheduleDraw();
+    },
+    setLocations(pLat, pLon, hLat, hLon, hSats) {
+      phoneLoc = (Math.abs(pLat) > 1e-5 || Math.abs(pLon) > 1e-5) ? { lat: pLat, lon: pLon } : null;
+      hudLoc = (Math.abs(hLat) > 1e-5 || Math.abs(hLon) > 1e-5) ? { lat: hLat, lon: hLon, sats: hSats || 0 } : null;
+      scheduleDraw();
+    }
+  };
+
+  resize();
+})();
+</script>
+</body>
+</html>

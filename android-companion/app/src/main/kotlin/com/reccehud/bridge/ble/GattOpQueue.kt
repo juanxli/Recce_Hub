@@ -8,6 +8,7 @@ internal sealed class GattOp {
   data object DiscoverServices : GattOp()
   data class EnableNotify(val charUuid: UUID) : GattOp()
   data class WriteCmd(val opcode: Int, val arg: Int) : GattOp()
+  data class WriteDataCtrl(val payload: ByteArray) : GattOp()
 }
 
 /**

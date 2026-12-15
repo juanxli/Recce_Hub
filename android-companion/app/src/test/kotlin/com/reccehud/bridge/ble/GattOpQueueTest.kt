@@ -82,4 +82,17 @@ class GattOpQueueTest {
     q.clear()
     assertNull(q.pollNextToStart())
   }
+
+  @Test
+  fun heartbeatAndReconnectDelay_behaveAsExpected() {
+    assertFalse(HudBleClient.isHeartbeatExpired(lastRxElapsedMs = 0L, nowElapsedMs = 10_000L))
+    assertFalse(HudBleClient.isHeartbeatExpired(lastRxElapsedMs = 5_000L, nowElapsedMs = 8_500L))
+    assertTrue(HudBleClient.isHeartbeatExpired(lastRxElapsedMs = 5_000L, nowElapsedMs = 8_501L))
+
+    assertEquals(1_500L, HudBleClient.reconnectDelayMs(0))
+    assertEquals(2_500L, HudBleClient.reconnectDelayMs(1))
+    assertEquals(4_500L, HudBleClient.reconnectDelayMs(3))
+    assertEquals(5_000L, HudBleClient.reconnectDelayMs(4))
+    assertEquals(5_000L, HudBleClient.reconnectDelayMs(20))
+  }
 }

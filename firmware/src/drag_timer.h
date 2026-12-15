@@ -7,14 +7,33 @@
 #include <math.h>
 #include "hud_types.h"
 #include "hud_logic_pure.h"
+#include "hud_i18n.h"
 #include "hud_fonts.h"
 #include "audio_engine.h"
+#include "track_session.h"
 // clang-format on
+
+#ifndef HUD_SEVERE_ALERT_DECLARED
+#define HUD_SEVERE_ALERT_DECLARED
+enum HudSevereIcon : uint8_t {
+  SEVERE_ICON_WARN = 0,
+  SEVERE_ICON_TRACK = 1,
+  SEVERE_ICON_GNSS = 2,
+  SEVERE_ICON_FLASH = 3,
+  SEVERE_ICON_BATT = 4
+};
+void showHudSevereAlert(const char *title, const char *subtitle,
+                        uint16_t accentCol, uint32_t durMs = 2000UL,
+                        uint8_t iconKind = SEVERE_ICON_WARN);
+void dismissHudSevereAlert();
+#endif
 
 struct RefTracePt {
   float distM;
   float timeSec;
   float speedKph;
+  double lat;
+  double lon;
 };
 
 class DragTimer {
@@ -26,8 +45,10 @@ public:
 
   void reset() {
     DragTreeType savedTree = S.drag.treeType;
+    bool savedRollout = S.drag.rollout1FtOn;
     S.drag = DragMetrics();
     S.drag.treeType = savedTree;
+    S.drag.rollout1FtOn = savedRollout;
     S.timeslipOpen = false;
     prevDistM_ = 0.0f;
     prevElapsed_ = 0.0f;
@@ -36,6 +57,7 @@ public:
     launchCaptured_ = false;
     portENTER_CRITICAL(&hudFastMux());
     S.pendingSyncTag[0] = '\0';
+    S.imuLaunchUs = 0;
     portEXIT_CRITICAL(&hudFastMux());
   }
 
@@ -58,7 +80,9 @@ public:
       S.boostBar = 1.25f;
     }
     AudioEngine::instance().enqueueTone(950, 50, 0.30f, 1, 0, false);
-    showHudToast("STAGED · TAP OR BTN 2 TO START", COLOR_CYAN, 1300);
+    showHudToast(S.uiLang == LANG_ES ? "EN POSICIÓN · TOCA O BTN 2"
+                                     : "STAGED · TAP OR BTN 2 TO START",
+                 COLOR_CYAN, 1300);
     hudNotifyCamEvent(CAM_EVT_TREE_ARM);
   }
 
@@ -73,8 +97,11 @@ public:
     S.drag.redLit = false;
     S.drag.greenHoldUntilMs = 0;
     AudioEngine::instance().enqueueTone(980, 45, 0.36f, 1, 0, false);
-    showHudToast(S.drag.treeType == TREE_PRO ? "PRO TREE (0.4s) DROPPING!"
-                                             : "SPORTSMAN (0.5s) DROPPING!",
+    showHudToast(S.drag.treeType == TREE_PRO
+                     ? (S.uiLang == LANG_ES ? "ÁRBOL PRO (0.4s) ¡YA!"
+                                            : "PRO TREE (0.4s) DROPPING!")
+                     : (S.uiLang == LANG_ES ? "ÁRBOL SPT (0.5s) ¡YA!"
+                                            : "SPORTSMAN (0.5s) DROPPING!"),
                  COLOR_AMBER, 950);
   }
 
@@ -106,7 +133,10 @@ public:
       S.drag.reactionTime = -earlySec;
       launchCaptured_ = true;
       AudioEngine::instance().triggerUrgentFalseStart();
-      showHudToast("FOUL! RED LIGHT START!", COLOR_RED, 2000);
+      showHudSevereAlert(S.uiLang == LANG_ES ? "SALIDA NULA" : "RED LIGHT FOUL",
+                         S.uiLang == LANG_ES ? "SALIDA ANTICIPADA (ROJA)"
+                                             : "FALSE START DETECTED",
+                         COLOR_RED, 2000UL, SEVERE_ICON_WARN);
       hudNotifyCamEvent(CAM_EVT_FOUL_LAUNCH);
     } else {
       S.drag.greenLit = true;
@@ -120,7 +150,8 @@ public:
       S.greenGoFlash = true;
       S.greenGoExpireMs = millis() + 900;
       AudioEngine::instance().enqueueCue(CUE_GO, false);
-      showHudToast("GREEN! LAUNCH!", COLOR_EMERALD, 1100);
+      showHudToast(S.uiLang == LANG_ES ? "¡VERDE! ¡SAL!" : "GREEN! LAUNCH!",
+                   COLOR_EMERALD, 1100);
       hudNotifyCamEvent(CAM_EVT_LAUNCH);
     }
 
@@ -128,6 +159,43 @@ public:
       S.longG = -1.18f;
       S.gear = 1;
     }
+    hudSetSyncTag("DRAG_LAUNCH");
+    hudStartTelemetryLog();
+  }
+
+  void launchFromAutoArm() {
+    int64_t imuLaunchUs = 0;
+    portENTER_CRITICAL(&hudFastMux());
+    imuLaunchUs = S.imuLaunchUs;
+    portEXIT_CRITICAL(&hudFastMux());
+    const int64_t nowUs = esp_timer_get_time();
+    const float leadSec =
+        (!S.demoSimOn) ? hud_pure::estimateImuLaunchLeadSec(imuLaunchUs, nowUs)
+                       : 0.0f;
+
+    reset();
+    S.runState = STATE_RUNNING;
+    S.drag.stage = DRAG_RUNNING;
+    S.drag.greenLit = true;
+    S.drag.hasReaction = false;
+    S.drag.reactionTime = 0.0f;
+    S.drag.autoArmed = false;
+    S.drag.stillSec = 0.0f;
+    S.drag.startAltM = S.gpsAltM;
+    S.drag.launchImuOffsetSec = leadSec;
+    S.elapsedSec = leadSec;
+    S.distMeters = 0.0f;
+    prevDistM_ = 0.0f;
+    prevElapsed_ = leadSec;
+    prevSpeedKph_ = 0.0f;
+    launchCaptured_ = true;
+    S.drag.runUsedLiveGnss = S.gpsFixOk;
+    S.greenGoFlash = true;
+    S.greenGoExpireMs = millis() + 900;
+    AudioEngine::instance().enqueueCue(CUE_GO, false);
+    showHudToast(S.uiLang == LANG_ES ? "¡SALIDA AUTO!" : "AUTO LAUNCH!",
+                 COLOR_EMERALD, 1100);
+    hudNotifyCamEvent(CAM_EVT_LAUNCH);
     hudSetSyncTag("DRAG_LAUNCH");
     hudStartTelemetryLog();
   }
@@ -218,9 +286,28 @@ public:
         S.drag.reactionTime = 0.072f + (float)(esp_random() % 65) / 1000.0f;
         launchCaptured_ = true;
       } else if (realMove) {
-        S.drag.hasReaction = true;
-        S.drag.reactionTime =
-            max(0.001f, (float)(esp_timer_get_time() - greenUs_) / 1000000.0f);
+        int64_t imuLaunchUs = 0;
+        portENTER_CRITICAL(&hudFastMux());
+        imuLaunchUs = S.imuLaunchUs;
+        portEXIT_CRITICAL(&hudFastMux());
+        const int64_t nowUs = esp_timer_get_time();
+        const int64_t launchUs = (imuLaunchUs > 0 && imuLaunchUs <= nowUs &&
+                                  (greenUs_ == 0 || imuLaunchUs >= greenUs_))
+                                     ? imuLaunchUs
+                                     : nowUs;
+        if (greenUs_ > 0) {
+          S.drag.hasReaction = true;
+          S.drag.reactionTime =
+              max(0.001f, (float)(launchUs - greenUs_) / 1000000.0f);
+        } else {
+          S.drag.hasReaction = false;
+          S.drag.reactionTime = 0.0f;
+        }
+        const float leadSec =
+            hud_pure::estimateImuLaunchLeadSec(imuLaunchUs, nowUs);
+        S.drag.launchImuOffsetSec = leadSec;
+        S.elapsedSec = leadSec;
+        S.drag.runUsedLiveGnss = S.gpsFixOk;
         launchCaptured_ = true;
       } else {
         S.drag.hasReaction = false;
@@ -228,7 +315,9 @@ public:
         launchCaptured_ = false;
 #if !HUD_TESTING_DISABLE_ERRORS
         if (!S.gpsFixOk && !S.obdOk) {
-          showHudToast("NO GPS/OBD TELEM", hudCol(COLOR_AMBER), 1400);
+          showHudToast(S.uiLang == LANG_ES ? "SIN TELEM. GPS/OBD"
+                                           : "NO GPS/OBD TELEM",
+                       hudCol(COLOR_AMBER), 1400);
         }
 #endif
       }
@@ -236,14 +325,36 @@ public:
   }
 
   void stepRunning(float dt) {
+    (void)dt;
     const StageDef st = hudResolveStage(S);
     float targetDistM = st.lengthKm * 1000.0f;
 
     if (!launchCaptured_ && (S.speedKph >= 2.5f || S.longG <= -0.20f)) {
+      int64_t imuLaunchUs = 0;
+      portENTER_CRITICAL(&hudFastMux());
+      imuLaunchUs = S.imuLaunchUs;
+      portEXIT_CRITICAL(&hudFastMux());
+      const int64_t nowUs = esp_timer_get_time();
+      const int64_t launchUs = (imuLaunchUs > 0 && imuLaunchUs <= nowUs &&
+                                (greenUs_ == 0 || imuLaunchUs >= greenUs_))
+                                   ? imuLaunchUs
+                                   : nowUs;
       launchCaptured_ = true;
-      S.drag.hasReaction = true;
-      S.drag.reactionTime =
-          max(0.001f, (float)(esp_timer_get_time() - greenUs_) / 1000000.0f);
+      if (greenUs_ > 0) {
+        S.drag.hasReaction = true;
+        S.drag.reactionTime =
+            max(0.001f, (float)(launchUs - greenUs_) / 1000000.0f);
+      } else {
+        S.drag.hasReaction = false;
+        S.drag.reactionTime = 0.0f;
+      }
+      const float leadSec =
+          (!S.demoSimOn)
+              ? hud_pure::estimateImuLaunchLeadSec(imuLaunchUs, nowUs)
+              : 0.0f;
+      S.drag.launchImuOffsetSec = leadSec;
+      S.elapsedSec = leadSec;
+      S.drag.runUsedLiveGnss = (!S.demoSimOn && S.gpsFixOk);
     }
     if (!launchCaptured_) {
       S.elapsedSec = 0.0f;
@@ -253,28 +364,45 @@ public:
       prevSpeedKph_ = 0.0f;
       return;
     }
+    if (!S.demoSimOn && S.gpsFixOk) {
+      S.drag.runUsedLiveGnss = true;
+    }
 
     auto interpTimeAtDist = [&](float d) -> float {
-      return hud_pure::interpLinearClamped(prevElapsed_, S.elapsedSec, prevDistM_, S.distMeters, d, 0.001f);
+      return hud_pure::interpLinearClamped(prevElapsed_, S.elapsedSec,
+                                           prevDistM_, S.distMeters, d, 0.001f);
     };
 
     auto interpSpeedAtDist = [&](float d) -> float {
-      return hud_pure::interpLinearClamped(prevSpeedKph_, S.speedKph, prevDistM_, S.distMeters, d, 0.001f);
+      return hud_pure::interpLinearClamped(prevSpeedKph_, S.speedKph,
+                                           prevDistM_, S.distMeters, d, 0.001f);
     };
 
     auto interpTimeAtSpeed = [&](float targetKph) -> float {
-      return hud_pure::interpLinearClamped(prevElapsed_, S.elapsedSec, prevSpeedKph_, S.speedKph, targetKph, 0.01f);
+      return hud_pure::interpLinearClamped(prevElapsed_, S.elapsedSec,
+                                           prevSpeedKph_, S.speedKph, targetKph,
+                                           0.01f);
     };
 
+    if (!S.drag.rolloutCaptured && S.distMeters >= 0.3048f) {
+      S.drag.rolloutSec = interpTimeAtDist(0.3048f);
+      S.drag.rolloutCaptured = true;
+    }
+    const bool use1Ft = S.drag.rollout1FtOn;
+    const float rollSec = S.drag.rolloutSec;
+
     if (S.drag.t0_60kph <= 0.0f && S.speedKph >= 60.0f) {
-      S.drag.t0_60kph = interpTimeAtSpeed(60.0f);
+      S.drag.t0_60kph = hud_pure::applyOneFootRollout(interpTimeAtSpeed(60.0f),
+                                                      rollSec, use1Ft);
     }
     if (S.drag.t0_60mph <= 0.0f && S.speedKph >= 96.56064f) {
-      S.drag.t0_60mph = interpTimeAtSpeed(96.56064f);
+      S.drag.t0_60mph = hud_pure::applyOneFootRollout(
+          interpTimeAtSpeed(96.56064f), rollSec, use1Ft);
     }
     if (S.drag.t0_100kph <= 0.0f && S.speedKph >= 100.0f) {
-      S.drag.t0_100kph = interpTimeAtSpeed(100.0f);
-      S.drag.t100StartSec = S.drag.t0_100kph;
+      float raw100 = interpTimeAtSpeed(100.0f);
+      S.drag.t100StartSec = raw100;
+      S.drag.t0_100kph = hud_pure::applyOneFootRollout(raw100, rollSec, use1Ft);
     }
     if (S.drag.t100_200kph <= 0.0f && S.drag.t100StartSec > 0.0f &&
         S.speedKph >= 200.0f) {
@@ -283,17 +411,21 @@ public:
     }
 
     if (S.drag.t60ft <= 0.0f && S.distMeters >= 18.288f) {
-      S.drag.t60ft = interpTimeAtDist(18.288f);
+      S.drag.t60ft = hud_pure::applyOneFootRollout(interpTimeAtDist(18.288f),
+                                                   rollSec, use1Ft);
     }
     if (S.drag.t330ft <= 0.0f && S.distMeters >= 100.584f) {
-      S.drag.t330ft = interpTimeAtDist(100.584f);
+      S.drag.t330ft = hud_pure::applyOneFootRollout(interpTimeAtDist(100.584f),
+                                                    rollSec, use1Ft);
     }
     if (S.drag.t1_8th <= 0.0f && S.distMeters >= 201.168f) {
-      S.drag.t1_8th = interpTimeAtDist(201.168f);
+      S.drag.t1_8th = hud_pure::applyOneFootRollout(interpTimeAtDist(201.168f),
+                                                    rollSec, use1Ft);
       S.drag.v1_8thKph = interpSpeedAtDist(201.168f);
     }
     if (S.drag.t1000ft <= 0.0f && S.distMeters >= 304.800f) {
-      S.drag.t1000ft = interpTimeAtDist(304.800f);
+      S.drag.t1000ft = hud_pure::applyOneFootRollout(interpTimeAtDist(304.800f),
+                                                     rollSec, use1Ft);
     }
 
     // Align S.splitTimes[0..splitCount-1] 1:1 with st.splitsKm[]
@@ -302,7 +434,8 @@ public:
     for (uint8_t i = 0; i + 1 < maxSplits; i++) {
       float splitM = st.splitsKm[i] * 1000.0f;
       if (splitM > 0.0f && S.splitTimes[i] <= 0.0f && S.distMeters >= splitM) {
-        S.splitTimes[i] = interpTimeAtDist(splitM);
+        S.splitTimes[i] = hud_pure::applyOneFootRollout(
+            interpTimeAtDist(splitM), rollSec, use1Ft);
       }
     }
 
@@ -327,26 +460,34 @@ public:
     if (gpsFinishHit || (!gpsFinishArmed && S.distMeters >= targetDistM)) {
       const float finDistM =
           gpsFinishHit ? max(1.0f, S.distMeters) : targetDistM;
-      S.drag.tQuarter = gpsFinishHit ? S.elapsedSec : interpTimeAtDist(finDistM);
+      const float rawFinishSec =
+          gpsFinishHit ? S.elapsedSec : interpTimeAtDist(finDistM);
+      S.drag.tQuarter =
+          hud_pure::applyOneFootRollout(rawFinishSec, rollSec, use1Ft);
       S.drag.trapKph = gpsFinishHit ? S.speedKph : interpSpeedAtDist(finDistM);
       if (maxSplits > 0) {
         S.splitTimes[maxSplits - 1] = S.drag.tQuarter;
       }
       S.elapsedSec = S.drag.tQuarter;
       S.distMeters = finDistM;
-      S.drag.slopePct =
-          (S.gpsFixOk && !S.demoSimOn)
-              ? constrain(((S.gpsAltM - S.drag.startAltM) / finDistM) *
-                              100.0f,
-                          -15.0f, 15.0f)
-              : -0.15f;
+      if (!S.demoSimOn) {
+        S.drag.slopeValid = hud_pure::evalDragSlopeValidity(
+            S.drag.startAltM, S.gpsAltM, finDistM,
+            S.drag.runUsedLiveGnss || S.gpsFixOk, S.drag.falseStart,
+            S.gnssRaw.vAccM, S.drag.slopePct, S.drag.elevDeltaM);
+      } else {
+        S.drag.slopePct = -0.15f;
+        S.drag.elevDeltaM = -0.0015f * finDistM;
+        S.drag.slopeValid = false;
+      }
       S.drag.stage = DRAG_FINISHED;
       S.runState = STATE_FINISHED;
       S.lastFinishSec = S.drag.tQuarter;
       S.lastFinishDelta = S.drag.tQuarter - st.targetSec;
-      if (!S.drag.falseStart && (S.bestTimeSec[S.stageIdx] <= 0.0f ||
-                                 S.drag.tQuarter < S.bestTimeSec[S.stageIdx])) {
-        S.bestTimeSec[S.stageIdx] = S.drag.tQuarter;
+      const uint8_t stIdx = (S.stageIdx < STAGE_COUNT) ? S.stageIdx : 0;
+      if (!S.drag.falseStart && (S.bestTimeSec[stIdx] <= 0.0f ||
+                                 S.drag.tQuarter < S.bestTimeSec[stIdx])) {
+        S.bestTimeSec[stIdx] = S.drag.tQuarter;
       }
       S.timeslipOpen = true;
       AudioEngine::instance().enqueueCue(CUE_FINISH, false);
@@ -360,29 +501,45 @@ public:
   }
 
   static void renderTreeOverlay(LGFX_Sprite &c, const HUDState &st = S) {
+    const UiLang lang = st.uiLang;
+    const bool isEs = (lang == LANG_ES);
+    auto nc = [&](uint16_t col) -> uint16_t {
+      return hudCol(col, st.nightStageOn);
+    };
     c.fillScreen(COLOR_BG);
-    c.fillRect(0, 0, SCREEN_WIDTH, 44, COLOR_AMBER);
-    hudDrawAaText(c, FONT_UI_MD,
-                  st.drag.treeType == TREE_PRO ? "NHRA PRO TREE (0.400s)"
-                                               : "NHRA SPORTSMAN TREE (0.500s)",
-                  14, 13, COLOR_BG, COLOR_AMBER, 0);
-    hudDrawAaText(c, FONT_UI_MD, hudResolveStage(st).name, SCREEN_WIDTH - 14, 13, COLOR_BG, COLOR_AMBER, 2);
+    c.fillRect(0, 0, SCREEN_WIDTH, 44, nc(COLOR_AMBER));
+    const char *treeHdr =
+        (st.drag.treeType == TREE_PRO)
+            ? (isEs ? "ÁRBOL PRO NHRA (0.400s)" : "NHRA PRO TREE (0.400s)")
+            : (isEs ? "ÁRBOL SPT NHRA (0.500s)"
+                    : "NHRA SPORTSMAN TREE (0.500s)");
+    hudDrawAaText(c, hudPickFitFont(FONT_UI_MD, treeHdr, 340), treeHdr, 14, 13,
+                  COLOR_BG, nc(COLOR_AMBER), 0);
+    hudDrawAaText(c, FONT_UI_MD, hudResolveStage(st).name, SCREEN_WIDTH - 14,
+                  13, COLOR_BG, nc(COLOR_AMBER), 2);
 
     // Left telemetry & button legend (x=14..186)
     char buf[24];
-    hudDrawAaText(c, FONT_UI_MD, "2-STEP RPM", 16, 62, COLOR_AMBER, COLOR_BG, 0);
+    hudDrawAaText(c, FONT_UI_MD, isEs ? "RPM SALIDA" : "2-STEP RPM", 16, 62,
+                  nc(COLOR_AMBER), COLOR_BG, 0);
     snprintf(buf, sizeof(buf), "%u", st.rpm);
-    hudDrawAaText(c, FONT_NUM_SM, buf, 16, 88, COLOR_WHITE, COLOR_BG, 0);
+    hudDrawAaText(c, FONT_NUM_SM, buf, 16, 88, nc(COLOR_WHITE), COLOR_BG, 0);
 
-    hudDrawAaText(c, FONT_UI_MD, "BOOST BAR", 16, 152, COLOR_CYAN, COLOR_BG, 0);
+    hudDrawAaText(c, FONT_UI_MD, isEs ? "PRESIÓN BAR" : "BOOST BAR", 16, 152,
+                  nc(COLOR_CYAN), COLOR_BG, 0);
     snprintf(buf, sizeof(buf), "+%.2f", st.boostBar);
-    hudDrawAaText(c, FONT_NUM_SM, buf, 16, 178, COLOR_WHITE, COLOR_BG, 0);
+    hudDrawAaText(c, FONT_NUM_SM, buf, 16, 178, nc(COLOR_WHITE), COLOR_BG, 0);
 
-    hudDrawAaText(c, FONT_UI_MD,
-                  st.drag.treeHoldWaiting ? "BTN2: START"
-                                          : (st.drag.greenLit ? "BTN2: GO!" : "BTN2: FOUL"),
-                  16, 250, st.drag.treeHoldWaiting ? COLOR_EMERALD : COLOR_CYAN, COLOR_BG, 0);
-    hudDrawAaText(c, FONT_UI_MD, "BTN3: ABORT", 16, 282, COLOR_GRAY, COLOR_BG, 0);
+    const char *b2Txt =
+        st.drag.treeHoldWaiting
+            ? (isEs ? "BTN2: INICIAR" : "BTN2: START")
+            : (st.drag.greenLit ? (isEs ? "BTN2: ¡YA!" : "BTN2: GO!")
+                                : (isEs ? "BTN2: NULA" : "BTN2: FOUL"));
+    hudDrawAaText(c, hudPickFitFont(FONT_UI_MD, b2Txt, 170), b2Txt, 16, 250,
+                  st.drag.treeHoldWaiting ? nc(COLOR_EMERALD) : nc(COLOR_CYAN),
+                  COLOR_BG, 0);
+    hudDrawAaText(c, FONT_UI_MD, isEs ? "BTN3: ABORTAR" : "BTN3: ABORT", 16,
+                  282, nc(COLOR_GRAY), COLOR_BG, 0);
 
     // Center vertical Christmas Tree gantry (cx=266, x=194..338)
     const int cx = 266;
@@ -391,103 +548,161 @@ public:
 
     // Pre-Stage & Stage cyan bulbs
     c.fillSmoothCircle(cx - 32, 82, 15,
-                       st.drag.preStageLit ? COLOR_CYAN : COLOR_DARK_GRAY);
+                       st.drag.preStageLit ? nc(COLOR_CYAN) : COLOR_DARK_GRAY);
     c.fillSmoothCircle(cx + 32, 82, 15,
-                       st.drag.stageLit ? COLOR_CYAN : COLOR_DARK_GRAY);
-    hudDrawAaText(c, FONT_UI_SM, "PRE", cx - 32, 104, COLOR_GRAY, COLOR_PANEL, 1);
-    hudDrawAaText(c, FONT_UI_SM, "STAGE", cx + 32, 104, COLOR_GRAY, COLOR_PANEL, 1);
+                       st.drag.stageLit ? nc(COLOR_CYAN) : COLOR_DARK_GRAY);
+    hudDrawAaText(c, FONT_UI_SM, isEs ? "PREV" : "PRE", cx - 32, 104,
+                  nc(COLOR_GRAY), COLOR_PANEL, 1);
+    hudDrawAaText(c, FONT_UI_SM, isEs ? "LISTO" : "STAGE", cx + 32, 104,
+                  nc(COLOR_GRAY), COLOR_PANEL, 1);
 
     // 3 Amber bulbs
     for (int i = 0; i < 3; i++) {
       int by = 148 + i * 52;
-      uint16_t bCol = st.drag.amberLit[i] ? COLOR_YELLOW : COLOR_DARK_GRAY;
+      uint16_t bCol = st.drag.amberLit[i] ? nc(COLOR_YELLOW) : COLOR_DARK_GRAY;
       c.fillSmoothCircle(cx, by, 20, bCol);
       c.drawCircle(cx, by, 21, COLOR_BORDER);
     }
 
     // Bottom Green vs Foul Red bulbs
     c.fillSmoothCircle(cx - 32, 326, 21,
-                       st.drag.greenLit ? COLOR_EMERALD : COLOR_DARK_GRAY);
+                       st.drag.greenLit ? nc(COLOR_EMERALD) : COLOR_DARK_GRAY);
     c.drawCircle(cx - 32, 326, 22,
-                 st.drag.greenLit ? COLOR_WHITE : COLOR_BORDER);
+                 st.drag.greenLit ? nc(COLOR_WHITE) : COLOR_BORDER);
     c.fillSmoothCircle(cx + 32, 326, 21,
-                       st.drag.redLit ? COLOR_RED : COLOR_DARK_GRAY);
-    c.drawCircle(cx + 32, 326, 22, st.drag.redLit ? COLOR_WHITE : COLOR_BORDER);
-    hudDrawAaText(c, FONT_UI_SM, "GREEN", cx - 32, 356, COLOR_GRAY, COLOR_PANEL, 1);
-    hudDrawAaText(c, FONT_UI_SM, "FOUL", cx + 32, 356, COLOR_GRAY, COLOR_PANEL, 1);
+                       st.drag.redLit ? nc(COLOR_RED) : COLOR_DARK_GRAY);
+    c.drawCircle(cx + 32, 326, 22,
+                 st.drag.redLit ? nc(COLOR_WHITE) : COLOR_BORDER);
+    hudDrawAaText(c, FONT_UI_SM, isEs ? "VERDE" : "GREEN", cx - 32, 356,
+                  nc(COLOR_GRAY), COLOR_PANEL, 1);
+    hudDrawAaText(c, FONT_UI_SM, hudTr(STR_FOUL, lang), cx + 32, 356,
+                  nc(COLOR_GRAY), COLOR_PANEL, 1);
 
     // Right touchscreen controls column (x=348..586, w=238)
     // 1. Tree Light Mode Segmented Selector (Sportsman 0.5s vs Pro 0.4s)
     c.fillRoundRect(348, 54, 238, 98, 8, COLOR_PANEL);
     c.drawRoundRect(348, 54, 238, 98, 8,
-                    st.drag.treeHoldWaiting ? COLOR_CYAN : COLOR_BORDER);
-    hudDrawAaText(c, FONT_UI_MD, "TREE LIGHT MODE", 358, 60, COLOR_GRAY, COLOR_PANEL, 0);
+                    st.drag.treeHoldWaiting ? nc(COLOR_CYAN) : COLOR_BORDER);
+    hudDrawAaText(c, FONT_UI_MD, hudTr(STR_DT_MODE_HDR, lang), 358, 60,
+                  nc(COLOR_GRAY), COLOR_PANEL, 0);
 
     const bool isPro = (st.drag.treeType == TREE_PRO);
-    c.fillRoundRect(356, 86, 108, 42, 6, !isPro ? COLOR_CYAN : COLOR_BG);
-    c.drawRoundRect(356, 86, 108, 42, 6, !isPro ? COLOR_WHITE : COLOR_BORDER);
-    hudDrawAaText(c, FONT_UI_MD, "SPT 0.5s", 410, 98, !isPro ? COLOR_BG : COLOR_GRAY, !isPro ? COLOR_CYAN : COLOR_BG, 1);
+    c.fillRoundRect(356, 86, 108, 42, 6, !isPro ? nc(COLOR_CYAN) : COLOR_BG);
+    c.drawRoundRect(356, 86, 108, 42, 6,
+                    !isPro ? nc(COLOR_WHITE) : COLOR_BORDER);
+    hudDrawAaText(c, FONT_UI_MD, "SPT 0.5s", 410, 98,
+                  !isPro ? COLOR_BG : nc(COLOR_GRAY),
+                  !isPro ? nc(COLOR_CYAN) : COLOR_BG, 1);
 
-    c.fillRoundRect(470, 86, 108, 42, 6, isPro ? COLOR_YELLOW : COLOR_BG);
-    c.drawRoundRect(470, 86, 108, 42, 6, isPro ? COLOR_WHITE : COLOR_BORDER);
-    hudDrawAaText(c, FONT_UI_MD, "PRO 0.4s", 524, 98, isPro ? COLOR_BG : COLOR_GRAY, isPro ? COLOR_YELLOW : COLOR_BG, 1);
+    c.fillRoundRect(470, 86, 108, 42, 6, isPro ? nc(COLOR_YELLOW) : COLOR_BG);
+    c.drawRoundRect(470, 86, 108, 42, 6,
+                    isPro ? nc(COLOR_WHITE) : COLOR_BORDER);
+    hudDrawAaText(c, FONT_UI_MD, "PRO 0.4s", 524, 98,
+                  isPro ? COLOR_BG : nc(COLOR_GRAY),
+                  isPro ? nc(COLOR_YELLOW) : COLOR_BG, 1);
 
-    hudDrawAaText(c, FONT_UI_SM,
-                  st.drag.treeHoldWaiting ? "TAP SPT OR PRO TO SWITCH"
-                                          : "MODE LOCKED DURING SEQ",
-                  467, 134, st.drag.treeHoldWaiting ? COLOR_CYAN : COLOR_GRAY, COLOR_PANEL, 1);
+    const char *modeHint =
+        st.drag.treeHoldWaiting
+            ? (isEs ? "TOCA SPT O PRO PARA CAMBIAR"
+                    : "TAP SPT OR PRO TO SWITCH")
+            : (isEs ? "BLOQUEADO EN SECUENCIA" : "MODE LOCKED DURING SEQ");
+    hudDrawAaText(c, hudPickFitFont(FONT_UI_SM, modeHint, 226), modeHint, 467,
+                  134,
+                  st.drag.treeHoldWaiting ? nc(COLOR_CYAN) : nc(COLOR_GRAY),
+                  COLOR_PANEL, 1);
 
     // 2. Primary Action Touch Button (Start Lights -> Hold/Launch)
     if (st.drag.treeHoldWaiting) {
-      c.fillRoundRect(348, 164, 238, 132, 10, COLOR_EMERALD);
-      c.drawRoundRect(348, 164, 238, 132, 10, COLOR_WHITE);
-      hudDrawAaText(c, FONT_UI_XL, "START LIGHTS", 467, 198, COLOR_BG, COLOR_EMERALD, 1);
-      hudDrawAaText(c, FONT_UI_MD, "TAP SCREEN / BTN 2", 467, 244, COLOR_BG, COLOR_EMERALD, 1);
+      const char *t1 = hudTr(STR_DT_START_LIGHTS, lang);
+      const char *t2 = hudTr(STR_DT_TAP_B2, lang);
+      c.fillRoundRect(348, 160, 238, 100, 10, nc(COLOR_EMERALD));
+      c.drawRoundRect(348, 160, 238, 100, 10, nc(COLOR_WHITE));
+      hudDrawAaText(c, hudPickFitFont(FONT_UI_XL, t1, 224), t1, 467, 178,
+                    COLOR_BG, nc(COLOR_EMERALD), 1);
+      hudDrawAaText(c, hudPickFitFont(FONT_UI_MD, t2, 224), t2, 467, 224,
+                    COLOR_BG, nc(COLOR_EMERALD), 1);
     } else if (st.drag.greenLit) {
-      c.fillRoundRect(348, 164, 238, 132, 10, COLOR_EMERALD);
-      c.drawRoundRect(348, 164, 238, 132, 10, COLOR_WHITE);
-      hudDrawAaText(c, FONT_UI_XL, "GREEN · GO!", 467, 198, COLOR_BG, COLOR_EMERALD, 1);
-      hudDrawAaText(c, FONT_UI_MD, "LAUNCH NOW!", 467, 244, COLOR_BG, COLOR_EMERALD, 1);
+      const char *t1 = hudTr(STR_DT_GREEN_GO, lang);
+      const char *t2 = hudTr(STR_DT_LAUNCH_NOW, lang);
+      c.fillRoundRect(348, 160, 238, 100, 10, nc(COLOR_EMERALD));
+      c.drawRoundRect(348, 160, 238, 100, 10, nc(COLOR_WHITE));
+      hudDrawAaText(c, hudPickFitFont(FONT_UI_XL, t1, 224), t1, 467, 178,
+                    COLOR_BG, nc(COLOR_EMERALD), 1);
+      hudDrawAaText(c, hudPickFitFont(FONT_UI_MD, t2, 224), t2, 467, 224,
+                    COLOR_BG, nc(COLOR_EMERALD), 1);
     } else {
-      c.fillRoundRect(348, 164, 238, 132, 10, COLOR_AMBER_BG);
-      c.drawRoundRect(348, 164, 238, 132, 10, COLOR_AMBER);
-      hudDrawAaText(c, FONT_UI_XL, "WATCH TREE", 467, 198, COLOR_AMBER, COLOR_AMBER_BG, 1);
-      hudDrawAaText(c, FONT_UI_MD, "TAP = EARLY FOUL", 467, 244, COLOR_WHITE, COLOR_AMBER_BG, 1);
+      const char *t1 = hudTr(STR_DT_WATCH_TREE, lang);
+      const char *t2 = hudTr(STR_DT_EARLY_FOUL, lang);
+      c.fillRoundRect(348, 160, 238, 100, 10, COLOR_AMBER_BG);
+      c.drawRoundRect(348, 160, 238, 100, 10, nc(COLOR_AMBER));
+      hudDrawAaText(c, hudPickFitFont(FONT_UI_XL, t1, 224), t1, 467, 178,
+                    nc(COLOR_AMBER), COLOR_AMBER_BG, 1);
+      hudDrawAaText(c, hudPickFitFont(FONT_UI_MD, t2, 224), t2, 467, 224,
+                    nc(COLOR_WHITE), COLOR_AMBER_BG, 1);
     }
 
+    // 2b. 1-Foot Rollout Toggle Button (y=268..304)
+    const bool r1Ft = st.drag.rollout1FtOn;
+    const uint16_t rBg = r1Ft ? nc(COLOR_CYAN_BG) : COLOR_PANEL;
+    const uint16_t rBrd = st.drag.treeHoldWaiting
+                              ? (r1Ft ? nc(COLOR_CYAN) : COLOR_BORDER)
+                              : COLOR_BORDER;
+    const uint16_t rFg = r1Ft ? nc(COLOR_CYAN) : nc(COLOR_GRAY);
+    c.fillRoundRect(348, 268, 238, 36, 7, rBg);
+    c.drawRoundRect(348, 268, 238, 36, 7, rBrd);
+    const char *rollLbl =
+        r1Ft ? (isEs ? "ROLLOUT 1FT: ON" : "1FT ROLLOUT: ON")
+             : (isEs ? "ROLLOUT 1FT: OFF" : "1FT ROLLOUT: OFF");
+    hudDrawAaText(c, hudPickFitFont(FONT_UI_SM, rollLbl, 224), rollLbl, 467,
+                  279, rFg, rBg, 1);
+
     // 3. Abort Touch Button
-    c.fillRoundRect(348, 308, 238, 84, 8, COLOR_PANEL);
-    c.drawRoundRect(348, 308, 238, 84, 8, COLOR_RED);
-    hudDrawAaText(c, FONT_UI_MD, "ABORT TREE", 467, 328, COLOR_RED, COLOR_PANEL, 1);
-    hudDrawAaText(c, FONT_UI_SM, "TAP OR BTN 3", 467, 360, COLOR_GRAY, COLOR_PANEL, 1);
+    const char *abTxt = hudTr(STR_DT_ABORT_TREE, lang);
+    const char *abSub = hudTr(STR_DT_TAP_B3, lang);
+    c.fillRoundRect(348, 312, 238, 82, 8, COLOR_PANEL);
+    c.drawRoundRect(348, 312, 238, 82, 8, nc(COLOR_RED));
+    hudDrawAaText(c, hudPickFitFont(FONT_UI_MD, abTxt, 224), abTxt, 467, 330,
+                  nc(COLOR_RED), COLOR_PANEL, 1);
+    hudDrawAaText(c, hudPickFitFont(FONT_UI_SM, abSub, 224), abSub, 467, 362,
+                  nc(COLOR_GRAY), COLOR_PANEL, 1);
 
     c.fillRect(0, 404, SCREEN_WIDTH, 46, COLOR_PANEL);
     c.drawFastHLine(0, 404, SCREEN_WIDTH, COLOR_BORDER);
-    hudDrawAaText(c, FONT_UI_MD,
-                  st.drag.redLit
-                      ? "FOUL! RED LIGHT START"
-                      : (st.drag.greenLit
-                             ? "GREEN LIGHT · GO!"
-                             : (st.drag.treeHoldWaiting
-                                    ? "STAGED · TAP START LIGHTS OR BTN 2"
-                                    : "SEQUENCE RUNNING · WATCH AMBERS!")),
-                  SCREEN_WIDTH / 2, 418,
-                  st.drag.redLit
-                      ? COLOR_RED
-                      : (st.drag.greenLit
-                             ? COLOR_EMERALD
-                             : (st.drag.treeHoldWaiting ? COLOR_CYAN : COLOR_AMBER)),
-                  COLOR_PANEL, 1);
+    const char *ftr =
+        st.drag.redLit
+            ? (isEs ? "¡NULA! SALIDA EN ROJO" : "FOUL! RED LIGHT START")
+            : (st.drag.greenLit
+                   ? (isEs ? "¡LUZ VERDE · YA!" : "GREEN LIGHT · GO!")
+                   : (st.drag.treeHoldWaiting
+                          ? (isEs ? "LISTO · TOCA INICIAR LUCES O BTN 2"
+                                  : "STAGED · TAP START LIGHTS OR BTN 2")
+                          : (isEs ? "SECUENCIA ACTIVA · ¡ATENTO!"
+                                  : "SEQUENCE RUNNING · WATCH AMBERS!")));
+    hudDrawAaText(
+        c, hudPickFitFont(FONT_UI_MD, ftr, 580), ftr, SCREEN_WIDTH / 2, 418,
+        st.drag.redLit
+            ? nc(COLOR_RED)
+            : (st.drag.greenLit ? nc(COLOR_EMERALD)
+                                : (st.drag.treeHoldWaiting ? nc(COLOR_CYAN)
+                                                           : nc(COLOR_AMBER))),
+        COLOR_PANEL, 1);
   }
 
   static void renderTimeslipOverlay(LGFX_Sprite &c, const HUDState &st = S) {
+    const UiLang lang = st.uiLang;
+    const bool isEs = (lang == LANG_ES);
+    auto nc = [&](uint16_t col) -> uint16_t {
+      return hudCol(col, st.nightStageOn);
+    };
     c.fillScreen(COLOR_BG);
 
     // Top yellow banner (38px)
-    c.fillRect(0, 0, SCREEN_WIDTH, 38, COLOR_YELLOW);
-    hudDrawAaText(c, FONT_UI_MD, "OFFICIAL DRAG TIMESLIP", 12, 10, COLOR_BG, COLOR_YELLOW, 0);
+    c.fillRect(0, 0, SCREEN_WIDTH, 38, nc(COLOR_YELLOW));
+    hudDrawAaText(c, FONT_UI_MD, hudTr(STR_TIMESLIP_TITLE, lang), 12, 10,
+                  COLOR_BG, nc(COLOR_YELLOW), 0);
     const StageDef stDef = hudResolveStage(st);
-    hudDrawAaText(c, FONT_UI_MD, stDef.name, SCREEN_WIDTH - 12, 10, COLOR_BG, COLOR_YELLOW, 2);
+    hudDrawAaText(c, FONT_UI_MD, stDef.name, SCREEN_WIDTH - 12, 10, COLOR_BG,
+                  nc(COLOR_YELLOW), 2);
 
     // Hero ET & Trap Speed boxes (y=44..120)
     c.fillRoundRect(10, 44, 286, 76, 6, COLOR_PANEL);
@@ -495,14 +710,19 @@ public:
     c.fillRoundRect(304, 44, 286, 76, 6, COLOR_PANEL);
     c.drawRoundRect(304, 44, 286, 76, 6, COLOR_BORDER);
 
-    char distHdr[24];
+    char distHdr[28];
     if (st.stageIdx == 0) {
-      snprintf(distHdr, sizeof(distHdr), "FREE DRAG (%.0fm)", stDef.lengthKm * 1000.0f);
+      snprintf(distHdr, sizeof(distHdr), "%s (%.0fm)",
+               isEs ? "DRAG LIBRE" : "FREE DRAG", stDef.lengthKm * 1000.0f);
     } else {
-      snprintf(distHdr, sizeof(distHdr), "%s", stDef.lengthKm > 0.6f ? "1/2 MILE ET" : "1/4 MILE ET");
+      snprintf(
+          distHdr, sizeof(distHdr), "%s",
+          hudTr(stDef.lengthKm > 0.6f ? STR_HALF_MI_ET : STR_QTR_MI_ET, lang));
     }
-    hudDrawAaText(c, FONT_UI_SM, distHdr, 153, 52, COLOR_GRAY, COLOR_PANEL, 1);
-    hudDrawAaText(c, FONT_UI_SM, "TRAP SPEED", 447, 52, COLOR_GRAY, COLOR_PANEL, 1);
+    hudDrawAaText(c, FONT_UI_SM, distHdr, 153, 52, nc(COLOR_GRAY), COLOR_PANEL,
+                  1);
+    hudDrawAaText(c, FONT_UI_SM, hudTr(STR_TRAP_SPEED, lang), 447, 52,
+                  nc(COLOR_GRAY), COLOR_PANEL, 1);
 
     char etBuf[16], spdBuf[16];
     snprintf(etBuf, sizeof(etBuf), "%.3fs",
@@ -512,8 +732,17 @@ public:
     snprintf(spdBuf, sizeof(spdBuf), "%.1f %s", trap,
              st.unitsImperial ? "MPH" : "KM/H");
 
-    hudDrawAaText(c, FONT_NUM_SM, etBuf, 153, 74, st.drag.falseStart ? COLOR_RED : COLOR_YELLOW, COLOR_PANEL, 1);
-    hudDrawAaText(c, FONT_NUM_SM, spdBuf, 447, 74, COLOR_WHITE, COLOR_PANEL, 1);
+    hudDrawAaText(c, FONT_NUM_SM, etBuf, 153, 74,
+                  st.drag.falseStart ? nc(COLOR_RED) : nc(COLOR_YELLOW),
+                  COLOR_PANEL, 1);
+    if (st.drag.rollout1FtOn) {
+      c.fillRoundRect(250, 48, 40, 18, 3, nc(COLOR_CYAN_BG));
+      c.drawRoundRect(250, 48, 40, 18, 3, nc(COLOR_CYAN));
+      hudDrawAaText(c, FONT_UI_SUB, "1FT", 270, 52, nc(COLOR_CYAN),
+                    nc(COLOR_CYAN_BG), 1);
+    }
+    hudDrawAaText(c, FONT_NUM_SM, spdBuf, 447, 74, nc(COLOR_WHITE), COLOR_PANEL,
+                  1);
 
     // 2-Column Split Grid (y=128..394)
     c.drawFastVLine(300, 128, 266, COLOR_BORDER);
@@ -522,18 +751,24 @@ public:
     char v[24];
     auto rowL = [&](int r, const char *lbl, const char *val, uint16_t col) {
       int y = 136 + r * 42;
-      hudDrawAaText(c, FONT_UI_MD, lbl, 16, y, COLOR_GRAY, COLOR_BG, 0);
-      hudDrawAaText(c, FONT_UI_MD, val, 290, y, col, COLOR_BG, 2);
+      hudDrawAaText(c, FONT_UI_MD, lbl, 16, y, nc(COLOR_GRAY), COLOR_BG, 0);
+      hudDrawAaText(c, FONT_UI_MD, val, 290, y, nc(col), COLOR_BG, 2);
     };
     auto rowR = [&](int r, const char *lbl, const char *val, uint16_t col) {
       int y = 136 + r * 42;
-      hudDrawAaText(c, FONT_UI_MD, lbl, 312, y, COLOR_GRAY, COLOR_BG, 0);
-      hudDrawAaText(c, FONT_UI_MD, val, 586, y, col, COLOR_BG, 2);
+      hudDrawAaText(c, FONT_UI_MD, lbl, 312, y, nc(COLOR_GRAY), COLOR_BG, 0);
+      hudDrawAaText(c, FONT_UI_MD, val, 586, y, nc(col), COLOR_BG, 2);
     };
 
-    snprintf(v, sizeof(v), "%+.3fs%s", st.drag.reactionTime,
-             st.drag.falseStart ? " FOUL" : "");
-    rowL(0, "R/T:", v, st.drag.falseStart ? COLOR_RED : COLOR_AMBER);
+    if (!st.drag.hasReaction && !st.drag.falseStart) {
+      snprintf(v, sizeof(v), "%s", "AUTO");
+    } else {
+      snprintf(v, sizeof(v), "%+.3fs%s", st.drag.reactionTime,
+               st.drag.falseStart ? (isEs ? " NULA" : " FOUL") : "");
+    }
+    rowL(0, "R/T:", v,
+         st.drag.falseStart ? COLOR_RED
+                            : (st.drag.hasReaction ? COLOR_AMBER : COLOR_CYAN));
     snprintf(v, sizeof(v), st.drag.t60ft > 0 ? "%.3fs" : "--.---",
              st.drag.t60ft);
     rowL(1, "60 FT:", v, COLOR_WHITE);
@@ -546,7 +781,7 @@ public:
     float v18 =
         st.unitsImperial ? st.drag.v1_8thKph * 0.621371f : st.drag.v1_8thKph;
     snprintf(v, sizeof(v), st.drag.v1_8thKph > 0 ? "%.1f" : "---", v18);
-    rowL(4, "1/8 SPD:", v, COLOR_EMERALD);
+    rowL(4, isEs ? "VEL 1/8:" : "1/8 SPD:", v, COLOR_EMERALD);
     snprintf(v, sizeof(v), st.drag.t1000ft > 0 ? "%.3fs" : "--.---",
              st.drag.t1000ft);
     rowL(5, "1000 FT:", v, COLOR_WHITE);
@@ -561,21 +796,46 @@ public:
              st.drag.t100_200kph);
     rowR(2, "100-200:", v, COLOR_CYAN);
     snprintf(v, sizeof(v), "+%.2f G", st.drag.peakLaunchG);
-    rowR(3, "PEAK G:", v, COLOR_PURPLE);
+    rowR(3, isEs ? "PICO G:" : "PEAK G:", v, COLOR_PURPLE);
     snprintf(v, sizeof(v), "%+.2f%%", st.drag.slopePct);
-    rowR(4, "SLOPE:", v, COLOR_EMERALD);
-    rowR(5, "STATUS:", st.drag.falseStart ? "RED FOUL" : "25Hz OK",
-         st.drag.falseStart ? COLOR_RED : COLOR_EMERALD);
+    const bool downhillBad = (st.drag.slopePct < -1.0f);
+    rowR(4, isEs ? "PEND.:" : "SLOPE:", v,
+         downhillBad ? COLOR_RED : COLOR_EMERALD);
+    const char *stTxt = "25Hz OK";
+    uint16_t stCol = COLOR_EMERALD;
+    if (st.drag.falseStart) {
+      stTxt = isEs ? "NULA ROJA" : "RED FOUL";
+      stCol = COLOR_RED;
+    } else if (st.demoSimOn) {
+      stTxt = st.drag.rollout1FtOn ? "SIM 1FT" : "SIM OK";
+      stCol = COLOR_CYAN;
+    } else if (!st.drag.slopeValid && downhillBad) {
+      stTxt = isEs ? "PEND. INVÁL." : "INVALID SLOPE";
+      stCol = COLOR_RED;
+    } else if (!st.drag.slopeValid) {
+      stTxt = isEs ? "SIN VERIF." : "UNVERIFIED";
+      stCol = COLOR_AMBER;
+    } else {
+      stTxt = st.drag.rollout1FtOn ? "VALID 1FT" : "VALID 25Hz";
+      stCol = COLOR_EMERALD;
+    }
+    rowR(5, isEs ? "ESTADO:" : "STATUS:", stTxt, stCol);
 
     // Footer Buttons (y=402..446)
-    c.fillRoundRect(12, 404, 210, 40, 6, COLOR_YELLOW);
-    hudDrawAaText(c, FONT_UI_MD, "STAGE (BTN 2)", 117, 415, COLOR_BG, COLOR_YELLOW, 1);
+    const char *stBtn = hudTr(STR_TS_STAGE_BTN, lang);
+    const char *exBtn = hudTr(STR_TS_EXIT_BTN, lang);
+    const char *mnBtn = hudTr(STR_TS_MENU_BTN, lang);
+    c.fillRoundRect(12, 404, 210, 40, 6, nc(COLOR_YELLOW));
+    hudDrawAaText(c, hudPickFitFont(FONT_UI_MD, stBtn, 200), stBtn, 117, 415,
+                  COLOR_BG, nc(COLOR_YELLOW), 1);
 
-    c.fillRoundRect(232, 404, 174, 40, 6, COLOR_RED);
-    hudDrawAaText(c, FONT_UI_MD, "EXIT (BTN 3)", 319, 415, COLOR_WHITE, COLOR_RED, 1);
+    c.fillRoundRect(232, 404, 174, 40, 6, nc(COLOR_RED));
+    hudDrawAaText(c, hudPickFitFont(FONT_UI_MD, exBtn, 164), exBtn, 319, 415,
+                  nc(COLOR_WHITE), nc(COLOR_RED), 1);
 
     c.fillRoundRect(416, 404, 172, 40, 6, COLOR_DARK_GRAY);
-    hudDrawAaText(c, FONT_UI_MD, "MENU (BTN 1)", 502, 415, COLOR_WHITE, COLOR_DARK_GRAY, 1);
+    hudDrawAaText(c, hudPickFitFont(FONT_UI_MD, mnBtn, 162), mnBtn, 502, 415,
+                  nc(COLOR_WHITE), COLOR_DARK_GRAY, 1);
   }
 
 private:
@@ -600,37 +860,84 @@ public:
   void begin() {
     if (refTrace_ && curTrace_)
       return;
-    bool refPsram = false;
-    bool curPsram = false;
     if (!refTrace_) {
       refTrace_ = (RefTracePt *)ps_malloc(MAX_TRACE_PTS * sizeof(RefTracePt));
-      if (refTrace_)
-        refPsram = true;
-      else
+      if (refTrace_) {
+        refCap_ = MAX_TRACE_PTS;
+      } else {
         refTrace_ = (RefTracePt *)malloc(512 * sizeof(RefTracePt));
+        refCap_ = refTrace_ ? 512U : 0U;
+      }
     }
     if (!curTrace_) {
       curTrace_ = (RefTracePt *)ps_malloc(MAX_TRACE_PTS * sizeof(RefTracePt));
-      if (curTrace_)
-        curPsram = true;
-      else
+      if (curTrace_) {
+        curCap_ = MAX_TRACE_PTS;
+      } else {
         curTrace_ = (RefTracePt *)malloc(512 * sizeof(RefTracePt));
+        curCap_ = curTrace_ ? 512U : 0U;
+      }
     }
-    uint16_t refCap = refTrace_ ? (refPsram ? MAX_TRACE_PTS : 512) : 0;
-    uint16_t curCap = curTrace_ ? (curPsram ? MAX_TRACE_PTS : 512) : 0;
-    traceCap_ = min(refCap, curCap);
+    if (!overallRefTrace_) {
+      overallRefTrace_ =
+          (RefTracePt *)ps_malloc(MAX_TRACE_PTS * sizeof(RefTracePt));
+      if (overallRefTrace_) {
+        ovCap_ = MAX_TRACE_PTS;
+      } else {
+        overallRefTrace_ = (RefTracePt *)malloc(512 * sizeof(RefTracePt));
+        ovCap_ = overallRefTrace_ ? 512U : 0U;
+      }
+    }
+    if (!shapeCache_) {
+      shapeCache_ = (TrackShapePt *)ps_malloc(
+          TrackSessionManager::MAX_TRACK_SHAPE_PTS * sizeof(TrackShapePt));
+      if (!shapeCache_) {
+        shapeCache_ = (TrackShapePt *)malloc(
+            TrackSessionManager::MAX_TRACK_SHAPE_PTS * sizeof(TrackShapePt));
+      }
+    }
+    if (!shapeLocalCache_) {
+      shapeLocalCache_ = (LocalShapePt *)ps_malloc(
+          TrackSessionManager::MAX_TRACK_SHAPE_PTS * sizeof(LocalShapePt));
+      if (!shapeLocalCache_) {
+        shapeLocalCache_ = (LocalShapePt *)malloc(
+            TrackSessionManager::MAX_TRACK_SHAPE_PTS * sizeof(LocalShapePt));
+      }
+    }
+    if (!pitCache_) {
+      pitCache_ = (PitShapePt *)ps_malloc(
+          TrackSessionManager::MAX_PIT_SHAPE_PTS * sizeof(PitShapePt));
+      if (!pitCache_) {
+        pitCache_ = (PitShapePt *)malloc(
+            TrackSessionManager::MAX_PIT_SHAPE_PTS * sizeof(PitShapePt));
+      }
+    }
+    if (!pitLocalCache_) {
+      pitLocalCache_ = (LocalPitPt *)ps_malloc(
+          TrackSessionManager::MAX_PIT_SHAPE_PTS * sizeof(LocalPitPt));
+      if (!pitLocalCache_) {
+        pitLocalCache_ = (LocalPitPt *)malloc(
+            TrackSessionManager::MAX_PIT_SHAPE_PTS * sizeof(LocalPitPt));
+      }
+    }
+    const size_t baseCap = min(refCap_, curCap_);
+    traceCap_ = overallRefTrace_ ? min(baseCap, ovCap_) : baseCap;
     resetSessionForStage(S.stageIdx);
   }
 
   void resetSessionForStage(uint8_t stageIdx) {
     const StageDef st = hudResolveStage(S, stageIdx);
-    const bool isRealFreeTrack =
-        (stageIdx == 0 && st.type == TYPE_TRACK && !S.demoSimOn);
+    const TrackGateSpec trk = TrackSessionManager::instance().getActiveTrack();
     S.track.stint = STINT_HOT;
     S.track.pitLimiterOn = false;
+    S.track.inPitLane = false;
+    S.track.pitSpeedLimitKph = trk.pitSpeedKph;
+    pitGateCooldownSec_ = 0.0f;
     S.track.lapHoldSec = 0.0f;
     S.track.lapHoldKind = 0;
     S.track.brakeBoardActive = false;
+    S.track.beatingOverallBest = false;
+    S.track.overallBadgeTimerSec = 0.0f;
     S.track.vminKph = 0.0f;
     S.track.vmaxKph = 0.0f;
     S.track.vminDelta = 0.0f;
@@ -640,29 +947,42 @@ public:
     hasRealRef_ = false;
     refCount_ = 0;
     refLapLenM_ = 0.0f;
+    refLapTimeSec_ = 0.0f;
+    overallRefCount_ = 0;
+    overallRefLapLenM_ = 0.0f;
+    overallRefLapTimeSec_ = 0.0f;
+    sfCooldownSec_ = 0.0f;
+    prevLapSec_ = 0.0f;
+    for (int m = 0; m < 12; m++) {
+      bestMicroSec_[m] = 0.0f;
+      hasBestMicro_[m] = false;
+    }
 
-    if (isRealFreeTrack) {
-      S.track.bestLapSec = 0.0f;
-      S.track.predLapSec = 0.0f;
-      for (int i = 0; i < 3; i++) {
-        S.track.curSec[i] = 0.0f;
-        S.track.curSecState[i] = 0;
-        S.track.bestSec[i] = 0.0f;
+    const DriverProfile &drv =
+        S.drivers[S.activeDriverIdx % MAX_DRIVER_PROFILES];
+    S.track.bestLapSec = drv.bestLapSec;
+    for (int i = 0; i < 3; i++) {
+      S.track.curSec[i] = 0.0f;
+      S.track.curSecState[i] = 0;
+      S.track.bestSec[i] = drv.bestSec[i];
+    }
+
+    resetLapRun();
+    S.track.curLapFlag =
+        (st.type == TYPE_TRACK && !S.demoSimOn) ? LAP_OUTLAP : LAP_VALID;
+    S.track.predLapSec =
+        (S.track.bestLapSec > 0.0f) ? S.track.bestLapSec : 0.0f;
+    if (S.demoSimOn) {
+      float simTarget =
+          (trk.targetLapSec > 1.0f) ? trk.targetLapSec : st.targetSec;
+      refLapLenM_ = ((trk.lengthKm > 0.05f && stageIdx == 0) ? trk.lengthKm
+                                                             : st.lengthKm) *
+                    1000.0f;
+      if (S.track.bestLapSec <= 0.0f) {
+        seedSyntheticReference(st, simTarget);
+      } else {
+        seedSyntheticReference(st, S.track.bestLapSec);
       }
-      resetLapRun();
-    } else {
-      S.track.bestLapSec = (S.bestTimeSec[stageIdx] > 0.0f)
-                               ? S.bestTimeSec[stageIdx]
-                               : st.targetSec;
-      S.track.predLapSec = S.track.bestLapSec;
-      refLapLenM_ = st.lengthKm * 1000.0f;
-      for (int i = 0; i < 3; i++) {
-        S.track.curSec[i] = 0.0f;
-        S.track.curSecState[i] = 0;
-        S.track.bestSec[i] = S.track.bestLapSec / 3.0f;
-      }
-      resetLapRun();
-      seedSyntheticReference(st);
     }
   }
 
@@ -670,25 +990,65 @@ public:
     S.track.lastCrossedIdx = -1;
     S.track.brakeBoardActive = false;
     S.track.inCorner = false;
+    S.track.beatingOverallBest = false;
     S.track.cornerVminTemp = 999.0f;
     S.track.predLapSec =
         (S.track.bestLapSec > 0.0f) ? S.track.bestLapSec : 0.0f;
+    S.track.lapTopSpeedKph = 0.0f;
+    S.track.lapMinApexKph = 999.0f;
+    S.track.lapMaxRpm = 0;
+    S.track.lapMaxLatG = 0.0f;
+    S.track.lapMaxLonG = 0.0f;
+    S.track.lapHdopSum = 0.0f;
+    S.track.lapHdopCnt = 0;
+    S.track.curLapFlag = S.track.inPitLane
+                             ? LAP_OUTLAP
+                             : (S.track.pitLimiterOn ? LAP_INLAP : LAP_VALID);
     cornerVminDist_ = 0.0f;
     for (int i = 0; i < 3; i++) {
       S.track.curSec[i] = 0.0f;
       S.track.curSecState[i] = 0;
     }
-    for (int i = 0; i < 12; i++)
+    for (int i = 0; i < 12; i++) {
       S.f1MicroSectors[i] = 0;
+      microSplitSec_[i] = 0.0f;
+    }
+    prevStepDistM_ = S.distMeters;
+    prevStepElapsedSec_ = S.elapsedSec;
     curCount_ = 0;
     lastSampleDist_ = -10.0f;
     lastMarkerIdx_ = -1;
+    refMatchIdx_ = 0;
+    refProgressDistM_ = S.distMeters;
+    hasSpatialMatch_ = false;
+    lastUseLeaderRef_ = false;
+    offTrackSec_ = 0.0f;
+    edgeEvalAccumSec_ = 0.04f;
+    lastEdgeSegIdx_ = -1;
+    lastEdgeEv_ = {};
+    S.track.edgeProxValid = false;
+    S.track.edgeNearSide = 0;
+    S.track.edgeNearDistM = 0.0f;
+    S.track.edgeHalfSpanM = 6.5f;
+  }
+
+  void clearDriverReference() {
+    hasRealRef_ = false;
+    refCount_ = 0;
+    refLapLenM_ = 0.0f;
+    refLapTimeSec_ = 0.0f;
+    prevLapSec_ = 0.0f;
+    for (int m = 0; m < 12; m++) {
+      bestMicroSec_[m] = 0.0f;
+      hasBestMicro_[m] = false;
+    }
   }
 
   void toggleStint() {
     S.track.stint = (S.track.stint == STINT_HOT) ? STINT_COOL : STINT_HOT;
-    showHudToast(S.track.stint == STINT_COOL ? "COOL-DOWN LAP · BRAKE COOL"
-                                             : "HOT LAP ARMED · FULL PUSH",
+    showHudToast(hudTr(S.track.stint == STINT_COOL ? STR_TOAST_COOL_LAP
+                                                   : STR_TOAST_HOT_LAP,
+                       S.uiLang),
                  S.track.stint == STINT_COOL ? COLOR_CYAN : COLOR_EMERALD,
                  1300);
   }
@@ -718,7 +1078,9 @@ public:
             sizeof(S.track.brakeTurnLabel) - 1);
     S.track.brakeTurnLabel[sizeof(S.track.brakeTurnLabel) - 1] = '\0';
     S.activeView = 1;
-    showHudToast("150m BRAKE ZONE ARMED", COLOR_RED, 1100);
+    showHudToast(S.uiLang == LANG_ES ? "ZONA DE FRENADA 150m"
+                                     : "150m BRAKE ZONE ARMED",
+                 COLOR_RED, 1100);
   }
 
   void finishPointToPointRun() {
@@ -748,17 +1110,88 @@ public:
     }
 
     if (isBestRun) {
+      const uint8_t stIdx = (S.stageIdx < STAGE_COUNT) ? S.stageIdx : 0;
       S.track.bestLapSec = runTime;
-      S.bestTimeSec[S.stageIdx] = runTime;
+      S.bestTimeSec[stIdx] = runTime;
       appendTraceEndpoint(runDistM, runTime, S.speedKph);
-      commitCurTraceAsReference(runDistM);
+      commitCurTraceAsReference(runDistM, runTime);
       if (isFirstBaseline) {
         seedBestSectorsFromRef(runTime);
       }
     }
   }
+  // Hot Lap Mode: called in STATE_IDLE (Track + STINT_HOT) to auto-start a
+  // flying lap the instant the car crosses the S/F line at speed.
+  bool checkHotLapAutoStart(float dt, double prevLat, double prevLon,
+                            double curLat, double curLon, bool gpsValid,
+                            bool newGnssEpoch, float gnssDtSec, float hAccM,
+                            float speedKph, float &outOverS, float &outOverM) {
+    outOverS = 0.0f;
+    outOverM = 0.0f;
+    if (sfCooldownSec_ > 0.0f) {
+      sfCooldownSec_ = max(0.0f, sfCooldownSec_ - dt);
+      return false;
+    }
+    const bool gateFixOk = gpsValid && newGnssEpoch && !S.demoSimOn &&
+                           (hAccM <= 0.0f || hAccM <= 6.0f);
+    if (!gateFixOk || speedKph < 15.0f)
+      return false;
 
+    const TrackGateSpec trk = TrackSessionManager::instance().getActiveTrack();
+    const float segDt =
+        (gnssDtSec >= 0.01f && gnssDtSec <= 0.50f) ? gnssDtSec : dt;
+
+    if (trk.sf.valid) {
+      const hud_pure::GateLine2D effSf =
+          S.trackReverseDir ? flipGate180(trk.sf) : trk.sf;
+      float crossT = segDt, frac = 1.0f;
+      if (hud_pure::checkGateCrossing2D(prevLat, prevLon, 0.0f, curLat, curLon,
+                                        segDt, effSf, crossT, frac)) {
+        outOverS = max(0.0f, segDt - crossT);
+        outOverM = outOverS * max(2.0f, speedKph / 3.6f);
+        return true;
+      }
+      return false;
+    }
+
+    // Fallback for Free Track custom S/F radius gate (no 2D line loaded)
+    if (S.stageIdx == 0 && !S.freeGateSeparated && S.customGateValid[0]) {
+      const float dGate =
+          hudGpsDistMeters(curLat, curLon, S.customLat[0], S.customLon[0]);
+      if (dGate > 35.0f) {
+        S.gpsGatePassed = true;
+      } else if (S.gpsGatePassed && dGate <= 20.0f) {
+        S.gpsGatePassed = false;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void armPostCrossingStart(float overM, float overS, double lat, double lon,
+                            float speedKph) {
+    sfCooldownSec_ = 4.5f;
+    prevStepDistM_ = overM;
+    prevStepElapsedSec_ = overS;
+    refProgressDistM_ = overM;
+    refMatchIdx_ = 0;
+    hasSpatialMatch_ = false;
+    offTrackSec_ = 0.0f;
+    if (curTrace_ && traceCap_ > 0) {
+      curTrace_[0] = {overM, overS, speedKph, lat, lon};
+      curCount_ = 1;
+      lastSampleDist_ = overM;
+    }
+  }
   void step(float dt, bool customGateHit = false) {
+    stepWithGnss(dt, S.gpsLat, S.gpsLon, S.gpsLat, S.gpsLon, false, S.hdop,
+                 customGateHit);
+  }
+
+  void stepWithGnss(float dt, double prevLat, double prevLon, double curLat,
+                    double curLon, bool gpsValid, float hdop,
+                    bool customGateHit = false, bool newGnssEpoch = true,
+                    float gnssDtSec = -1.0f, float hAccM = 0.0f) {
     const StageDef st = hudResolveStage(S);
     if (st.type != TYPE_TRACK)
       return;
@@ -766,49 +1199,132 @@ public:
     if (S.track.lapHoldSec > 0.0f) {
       S.track.lapHoldSec = max(0.0f, S.track.lapHoldSec - dt);
     }
-
+    if (S.track.overallBadgeTimerSec > 0.0f) {
+      S.track.overallBadgeTimerSec =
+          max(0.0f, S.track.overallBadgeTimerSec - dt);
+    }
+    if (sfCooldownSec_ > 0.0f) {
+      sfCooldownSec_ = max(0.0f, sfCooldownSec_ - dt);
+    }
+    if (pitGateCooldownSec_ > 0.0f) {
+      pitGateCooldownSec_ = max(0.0f, pitGateCooldownSec_ - dt);
+    }
     if (S.runState != STATE_RUNNING)
       return;
 
-    // 1. Record current lap trace sample every ~5m into PSRAM
-    if (curTrace_ && curCount_ < traceCap_ &&
-        (S.distMeters - lastSampleDist_) >= 5.0f) {
-      lastSampleDist_ = S.distMeters;
-      curTrace_[curCount_++] = {S.distMeters, S.elapsedSec, S.speedKph};
+    // 0. Update per-lap telemetry accumulators
+    if (S.speedKph > S.track.lapTopSpeedKph)
+      S.track.lapTopSpeedKph = S.speedKph;
+    if (S.rpm > S.track.lapMaxRpm)
+      S.track.lapMaxRpm = S.rpm;
+    float absLat = fabsf(S.latG);
+    float absLon = fabsf(S.longG);
+    if (absLat > S.track.lapMaxLatG)
+      S.track.lapMaxLatG = absLat;
+    if (absLon > S.track.lapMaxLonG)
+      S.track.lapMaxLonG = absLon;
+    if (hdop > 0.0f && isfinite(hdop)) {
+      S.track.lapHdopSum += hdop;
+      S.track.lapHdopCnt++;
+    }
+    if (S.track.pitLimiterOn && S.track.curLapFlag == LAP_VALID) {
+      S.track.curLapFlag = LAP_INLAP;
     }
 
-    // Dynamic circuit length: once Lap 1 baseline is committed, use its real
-    // driven distance instead of the placeholder Free Stage length.
-    const bool hasBaseline = (S.track.bestLapSec > 0.0f && refCount_ >= 2);
-    float stageLenM =
-        (refLapLenM_ > 1.0f) ? refLapLenM_ : (st.lengthKm * 1000.0f);
+    const float liveSpdKph =
+        (!S.demoSimOn && S.gpsFixOk) ? S.fusedSpeedKph : S.speedKph;
 
-    // 2. Predictive lap delta against best reference trace in PSRAM
+    const TrackGateSpec trk = TrackSessionManager::instance().getActiveTrack();
+    const bool useLeaderRef = S.friendsModeLocked && S.friendsChaseLeader &&
+                              overallRefTrace_ && overallRefCount_ >= 2 &&
+                              overallRefLapTimeSec_ > 0.0f;
+    const RefTracePt *activeRef = useLeaderRef ? overallRefTrace_ : refTrace_;
+    const size_t activeRefCount = useLeaderRef ? overallRefCount_ : refCount_;
+    const float activeRefLapSec =
+        useLeaderRef ? overallRefLapTimeSec_ : refLapTimeSec_;
+    const float activeBaseLapSec =
+        (activeRefLapSec > 0.0f)
+            ? activeRefLapSec
+            : (useLeaderRef ? S.track.overallBestLapSec : S.track.bestLapSec);
+    const float activeRefLenM = (useLeaderRef && overallRefLapLenM_ > 1.0f)
+                                    ? overallRefLapLenM_
+                                    : refLapLenM_;
+    const bool hasBaseline =
+        (activeRefLapSec > 0.0f && activeRef != nullptr && activeRefCount >= 2);
+    float stageLenM =
+        (activeRefLenM > 1.0f)
+            ? activeRefLenM
+            : (((S.stageIdx == 0 && trk.lengthKm > 0.05f) ? trk.lengthKm
+                                                          : st.lengthKm) *
+               1000.0f);
+
+    // 1. Record current lap trace into PSRAM with adaptive ~2.5m spacing +
+    // lat/lon
+    const float sampleStepM =
+        (traceCap_ > 64U) ? max(2.5f, stageLenM / (float)(traceCap_ - 32U))
+                          : 5.0f;
+    if (curTrace_ && curCount_ < traceCap_ &&
+        (curCount_ == 0 || (S.distMeters - lastSampleDist_) >= sampleStepM)) {
+      lastSampleDist_ = S.distMeters;
+      curTrace_[curCount_++] = {S.distMeters, S.elapsedSec, liveSpdKph,
+                                (gpsValid && !S.demoSimOn) ? curLat : 0.0,
+                                (gpsValid && !S.demoSimOn) ? curLon : 0.0};
+    }
+
+    // 2. Spatial GPS-projected delta + 200 Hz IMU-Kalman inter-epoch prediction
+    if (useLeaderRef != lastUseLeaderRef_) {
+      lastUseLeaderRef_ = useLeaderRef;
+      refMatchIdx_ = 0;
+      hasSpatialMatch_ = false;
+    }
     if (hasBaseline && (S.gpsFixOk || S.demoSimOn)) {
-      float refTime = interpolateRefTime(S.distMeters);
+      if (gpsValid && newGnssEpoch && !S.demoSimOn) {
+        float mRefT = 0.0f, mRefSpd = 0.0f, mRefDist = 0.0f;
+        if (hud_pure::matchSpatialRefTrace(
+                curLat, curLon, activeRef, activeRefCount, refMatchIdx_,
+                S.distMeters, 25.0f, mRefT, mRefSpd, mRefDist)) {
+          refProgressDistM_ = mRefDist;
+          hasSpatialMatch_ = true;
+        } else if (!hasSpatialMatch_) {
+          refProgressDistM_ = S.distMeters;
+        }
+      } else if (hasSpatialMatch_) {
+        refProgressDistM_ += (liveSpdKph / 3.6f) * dt;
+      } else {
+        refProgressDistM_ = S.distMeters;
+      }
+
+      const float refTime =
+          interpolateTraceTime(activeRef, activeRefCount, refProgressDistM_);
       S.deltaSec = S.elapsedSec - refTime;
-      S.track.predLapSec = max(1.0f, S.track.bestLapSec + S.deltaSec);
+      S.track.predLapSec = max(1.0f, activeRefLapSec + S.deltaSec);
+      S.track.beatingOverallBest =
+          (S.track.curLapFlag == LAP_VALID &&
+           S.track.overallBestLapSec > 0.0f &&
+           S.track.predLapSec < S.track.overallBestLapSec - 0.01f);
     } else {
       S.deltaSec = 0.0f;
-      S.track.predLapSec =
-          (S.track.bestLapSec > 0.0f) ? S.track.bestLapSec : 0.0f;
+      S.track.predLapSec = (activeBaseLapSec > 0.0f) ? activeBaseLapSec : 0.0f;
+      S.track.beatingOverallBest = false;
     }
-
-    // 3. Track Apex Vmin / Straight Vmax (zero-seeded; delta vs real ref trace)
-    if (fabsf(S.latG) < 0.25f && S.longG <= 0.08f) {
+    // 3. Track Apex Vmin / Straight Vmax
+    if (absLat < 0.25f && S.longG <= 0.08f) {
       if (S.speedKph > S.track.vmaxKph)
         S.track.vmaxKph = S.speedKph;
     }
-    if (fabsf(S.latG) >= 0.45f && S.speedKph > 1.0f) {
+    if (absLat >= 0.45f && S.speedKph > 1.0f) {
       S.track.inCorner = true;
       if (S.speedKph < S.track.cornerVminTemp) {
         S.track.cornerVminTemp = S.speedKph;
-        cornerVminDist_ = S.distMeters;
+        cornerVminDist_ = hasSpatialMatch_ ? refProgressDistM_ : S.distMeters;
       }
-    } else if (S.track.inCorner && fabsf(S.latG) < 0.30f) {
+    } else if (S.track.inCorner && absLat < 0.30f) {
       S.track.inCorner = false;
       if (S.track.cornerVminTemp < 260.0f && S.track.cornerVminTemp > 0.0f) {
         S.track.vminKph = roundf(S.track.cornerVminTemp);
+        if (S.track.vminKph > 4.0f && S.track.vminKph < S.track.lapMinApexKph) {
+          S.track.lapMinApexKph = S.track.vminKph;
+        }
         if (hasRealRef_ && refCount_ >= 2) {
           S.track.vminDelta =
               S.track.vminKph - interpolateRefSpeed(cornerVminDist_);
@@ -820,53 +1336,219 @@ public:
       cornerVminDist_ = 0.0f;
     }
 
-    // 4. 12 Micro-Sectors & S1/S2/S3 Sector Timing (Purple = Best, Green =
-    // Good, Amber = Slower) — gated on valid baseline so real Lap 1 never
-    // scores against a placeholder 2km / 60s target.
-    if (hasBaseline) {
-      int micro = constrain(
-          (int)((S.distMeters / max(1.0f, stageLenM)) * 12.0f), 0, 11);
-      for (int m = 0; m <= micro; m++) {
-        if (S.f1MicroSectors[m] == 0) {
-          S.f1MicroSectors[m] =
-              (S.deltaSec <= -1.0f) ? 2 : ((S.deltaSec <= 0.05f) ? 1 : 3);
+    // 4. 12 Micro-Sectors & S1/S2/S3 Sector Timing (explicit TrackGateSpec
+    // gates OR 1/3-2/3 fallback)
+    auto scoreSector = [&](int idx, float crossElapsed) {
+      S.track.lastCrossedIdx = idx;
+      float prevCum = (idx == 0) ? 0.0f : S.splitTimes[idx - 1];
+      if (prevCum <= 0.0f && idx > 0 && S.track.bestLapSec > 0.0f)
+        prevCum = S.track.bestLapSec * ((float)idx / 3.0f);
+      S.splitTimes[idx] = crossElapsed;
+      float secDur = max(0.5f, crossElapsed - prevCum);
+      S.track.curSec[idx] = secDur;
+
+      bool isValid = (S.track.curLapFlag == LAP_VALID);
+      bool beatOverall = (S.track.overallBestSec[idx] <= 0.0f ||
+                          secDur < S.track.overallBestSec[idx] - 0.02f);
+      bool beatDriver = (S.track.bestSec[idx] <= 0.0f ||
+                         secDur < S.track.bestSec[idx] - 0.02f);
+      if (isValid && beatDriver)
+        S.track.bestSec[idx] = secDur;
+      if (isValid && beatOverall) {
+        S.track.overallBestSec[idx] = secDur;
+        S.track.curSecState[idx] = 2; // Purple (overall sector record)
+        showHudToast(hudTr(STR_TOAST_PURPLE_SEC, S.uiLang), COLOR_PURPLE, 1100);
+      } else if (beatDriver || (S.track.bestSec[idx] > 0.0f &&
+                                secDur <= S.track.bestSec[idx] + 0.25f)) {
+        S.track.curSecState[idx] = 1; // Green (driver best / fast)
+      } else {
+        S.track.curSecState[idx] = 3; // Amber
+      }
+    };
+
+    const float segDt =
+        (gnssDtSec >= 0.01f && gnssDtSec <= 0.50f) ? gnssDtSec : dt;
+    const bool gateFixOk = gpsValid && newGnssEpoch && !S.demoSimOn &&
+                           (hAccM <= 0.0f || hAccM <= 6.0f);
+    // 4.0 Pit-In / Pit-Out Gate Detection (auto INLAP / OUTLAP)
+    if (!S.pitLaneDetectOn) {
+      S.track.inPitLane = false;
+    } else if (gateFixOk && pitGateCooldownSec_ <= 0.0f &&
+               (trk.pitIn.valid || trk.pitOut.valid)) {
+      const float prevT = max(0.0f, S.elapsedSec - segDt);
+      const hud_pure::GateLine2D effPitIn =
+          S.trackReverseDir ? flipGate180(trk.pitOut) : trk.pitIn;
+      const hud_pure::GateLine2D effPitOut =
+          S.trackReverseDir ? flipGate180(trk.pitIn) : trk.pitOut;
+      float pitCrossT = S.elapsedSec, pitFrac = 1.0f;
+
+      if (!S.track.inPitLane && effPitIn.valid &&
+          hud_pure::checkGateCrossing2D(prevLat, prevLon, prevT, curLat, curLon,
+                                        S.elapsedSec, effPitIn, pitCrossT,
+                                        pitFrac)) {
+        S.track.inPitLane = true;
+        pitGateCooldownSec_ = 4.0f;
+        offTrackSec_ = 0.0f;
+        if (S.track.curLapFlag == LAP_VALID) {
+          S.track.curLapFlag = LAP_INLAP;
+        }
+        AudioEngine::instance().enqueueTone(980, 70, 0.32f, 2, 40, false);
+        showHudToast(S.uiLang == LANG_ES ? "ENTRADA BOX · INLAP"
+                                         : "PIT IN · INLAP",
+                     COLOR_CYAN, 1600);
+      } else if (effPitOut.valid &&
+                 hud_pure::checkGateCrossing2D(prevLat, prevLon, prevT, curLat,
+                                               curLon, S.elapsedSec, effPitOut,
+                                               pitCrossT, pitFrac)) {
+        S.track.inPitLane = false;
+        pitGateCooldownSec_ = 4.0f;
+        offTrackSec_ = 0.0f;
+        if (S.track.curLapFlag == LAP_VALID ||
+            S.track.curLapFlag == LAP_INLAP) {
+          S.track.curLapFlag = LAP_OUTLAP;
+        }
+        AudioEngine::instance().enqueueTone(1480, 70, 0.32f, 2, 40, false);
+        showHudToast(S.uiLang == LANG_ES ? "SALIDA BOX · OUTLAP"
+                                         : "PIT OUT · OUTLAP",
+                     COLOR_EMERALD, 1600);
+      }
+    }
+    // 4a. Live Nearest Track-Edge Proximity + Off-Track Lap Invalidation
+    // Evaluate only on live GNSS epochs (10-25Hz) or at 25Hz in Demo Sim using
+    // pre-projected float meters + +-16 segment window (never 200Hz O(N) double
+    // scan inside xDataMutex!).
+    float limMarginM = 1.5f, limGraceSec = 0.50f;
+    bool limEnabled = true;
+    hud_pure::trackLimitMarginAndGrace((uint8_t)S.trackLimitStrictness,
+                                       limMarginM, limGraceSec, limEnabled);
+    S.track.edgeProxValid = false;
+    if (!limEnabled || S.demoSimOn) {
+      offTrackSec_ = 0.0f;
+      lastEdgeEv_ = {};
+    } else if (S.track.curLapFlag == LAP_VALID && !S.track.inPitLane &&
+               gpsValid && newGnssEpoch && !S.farFromTrackWarn &&
+               S.elapsedSec >= 3.0f && S.speedKph >= 5.0f && hAccM > 0.0f &&
+               hAccM <= 3.5f) {
+      syncShapeCacheIfChanged();
+      if (shapeLocalCache_ && shapeCacheCount_ >= 4) {
+        const hud_pure::RoadEdgeEval edgeEv = evalRoadEdgeFast(
+            curLat, curLon, trk.defaultHalfWidthM, !trk.isStage);
+        lastEdgeEv_ = edgeEv;
+        if (edgeEv.valid && edgeEv.excessM > limMarginM) {
+          bool onPitPath = false;
+          if (S.pitLaneDetectOn && pitLocalCache_ && pitCacheCount_ >= 2) {
+            const float pitDistM = minDistToPitLocalMeters(curLat, curLon);
+            const float pitHalfW = max(3.0f, trk.pitWidthM * 0.5f + 2.0f);
+            if (pitDistM >= 0.0f && pitDistM <= pitHalfW) {
+              onPitPath = true;
+            }
+          }
+          if (onPitPath) {
+            offTrackSec_ = 0.0f;
+          } else {
+            offTrackSec_ += segDt;
+            if (offTrackSec_ >= limGraceSec) {
+              S.track.curLapFlag = LAP_INVALID;
+              offTrackSec_ = 0.0f;
+              AudioEngine::instance().enqueueTone(480, 95, 0.42f, 2, 45, true);
+              showHudSevereAlert(
+                  S.uiLang == LANG_ES ? "FUERA DE PISTA" : "OFF TRACK",
+                  S.uiLang == LANG_ES ? "VUELTA INVALIDADA" : "LAP INVALIDATED",
+                  COLOR_RED, 2000UL, SEVERE_ICON_TRACK);
+            }
+          }
+        } else {
+          offTrackSec_ = 0.0f;
         }
       }
-
-      for (int i = 0; i < 2; i++) {
-        float splitM = stageLenM * ((float)(i + 1) / 3.0f);
-        if (S.distMeters >= splitM && S.track.lastCrossedIdx < i) {
-          S.track.lastCrossedIdx = i;
-          float prevCum = (i == 0) ? 0.0f : S.splitTimes[i - 1];
-          if (prevCum <= 0.0f && i > 0)
-            prevCum = S.track.bestLapSec * ((float)i / 3.0f);
-          S.splitTimes[i] = S.elapsedSec;
-          float secDur = max(0.5f, S.elapsedSec - prevCum);
-          S.track.curSec[i] = secDur;
-
-          if (S.track.bestSec[i] <= 0.0f ||
-              secDur < S.track.bestSec[i] - 0.02f) {
-            S.track.bestSec[i] = secDur;
-            S.track.curSecState[i] = 2; // Purple
-            showHudToast("PURPLE SECTOR!", COLOR_PURPLE, 1100);
-          } else if (secDur <= S.track.bestSec[i] + 0.25f) {
-            S.track.curSecState[i] = 1; // Green
-          } else {
-            S.track.curSecState[i] = 3; // Amber
+    } else if (!gpsValid || S.track.inPitLane ||
+               S.track.curLapFlag != LAP_VALID) {
+      offTrackSec_ = 0.0f;
+    }
+    if (gateFixOk && trk.validGpsSectorCount > 0) {
+      float prevT = max(0.0f, S.elapsedSec - segDt);
+      int nSecGates = min((int)trk.sectorCount, 2);
+      for (int i = 0; i < nSecGates; i++) {
+        int srcIdx = S.trackReverseDir ? (nSecGates - 1 - i) : i;
+        if (S.track.lastCrossedIdx < i && trk.sectors[srcIdx].valid) {
+          hud_pure::GateLine2D effSec = S.trackReverseDir
+                                            ? flipGate180(trk.sectors[srcIdx])
+                                            : trk.sectors[srcIdx];
+          float crossT = S.elapsedSec, frac = 1.0f;
+          if (hud_pure::checkGateCrossing2D(prevLat, prevLon, prevT, curLat,
+                                            curLon, S.elapsedSec, effSec,
+                                            crossT, frac)) {
+            scoreSector(i, crossT);
           }
         }
       }
     }
 
-    // 5. Auto-detect upcoming synthetic Braking Marker Zones (Demo Sim only:
-    // every 180m F1 turn grid, heavy RED zones T1 & T3)
+    auto finalizeMicroSectors = [&](float distLimitM, float totalLenM,
+                                    float curElapsed) {
+      float segLen = totalLenM / 12.0f;
+      if (segLen < 1.0f)
+        return;
+      float pMicroThresh =
+          max(0.02f, getPurpleDeltaThresholdSec(TYPE_TRACK) / 12.0f);
+      int completedCount = min(12, (int)floorf((distLimitM + 1e-4f) / segLen));
+      bool hasPrevLapRef = (S.lapNum > 1 && prevLapSec_ > 0.0f);
+      for (int m = 0; m < completedCount; m++) {
+        if (S.f1MicroSectors[m] != 0)
+          continue;
+        float boundaryM = (float)(m + 1) * segLen;
+        float crossSec =
+            (boundaryM >= distLimitM - 0.01f)
+                ? curElapsed
+                : hud_pure::interpLinearClamped(prevStepElapsedSec_, curElapsed,
+                                                prevStepDistM_, distLimitM,
+                                                boundaryM, 0.001f);
+        microSplitSec_[m] = crossSec;
+        float prevCrossSec = (m == 0) ? 0.0f : microSplitSec_[m - 1];
+        float segSec = max(0.05f, crossSec - prevCrossSec);
+        if (S.track.curLapFlag == LAP_VALID) {
+          S.f1MicroSectors[m] = hud_pure::scoreMicroSector(
+              segSec, hasPrevLapRef, hasBestMicro_[m], bestMicroSec_[m],
+              pMicroThresh);
+        } else {
+          bool tmpHasBest = hasBestMicro_[m];
+          float tmpBest = bestMicroSec_[m];
+          S.f1MicroSectors[m] = hud_pure::scoreMicroSector(
+              segSec, hasPrevLapRef, tmpHasBest, tmpBest, pMicroThresh);
+        }
+      }
+    };
+
+    if (stageLenM > 10.0f) {
+      finalizeMicroSectors(S.distMeters, stageLenM, S.elapsedSec);
+
+      const int nSecGates = min((int)trk.sectorCount, 2);
+      for (int i = 0; i < 2; i++) {
+        const int srcIdx =
+            (nSecGates > 0 && S.trackReverseDir) ? (nSecGates - 1 - i) : i;
+        const bool hasGpsGateForSec =
+            (!S.demoSimOn && gpsValid && i < nSecGates && srcIdx >= 0 &&
+             srcIdx < 2 && trk.sectors[srcIdx].valid);
+        if (!hasGpsGateForSec) {
+          float splitM = stageLenM * ((float)(i + 1) / 3.0f);
+          if (S.distMeters >= splitM && S.track.lastCrossedIdx < i) {
+            float crossSec = hud_pure::interpLinearClamped(
+                prevStepElapsedSec_, S.elapsedSec, prevStepDistM_, S.distMeters,
+                splitM, 0.001f);
+            scoreSector(i, crossSec);
+          }
+        }
+      }
+    }
+
+    // 5. Auto-detect upcoming synthetic Braking Marker Zones (Demo Sim only)
     if (S.demoSimOn) {
       static constexpr float F1_TURN_STEP_M = 180.0f;
       if (!S.track.brakeBoardActive) {
         for (int t = 0; t < 32; t++) {
           int modTurn = t % 6;
           if (modTurn != 0 && modTurn != 2)
-            continue; // Only heavy RED braking zones (T1, T3)
+            continue;
           float brakeM = (float)t * F1_TURN_STEP_M + 160.0f;
           if (brakeM >= stageLenM - 80.0f)
             break;
@@ -893,72 +1575,195 @@ public:
       S.track.brakeBoardActive = false;
     }
 
-    // 6. Continuous Start/Finish Line Crossing (Lap clock NEVER halts!)
-    const bool deferFreeGpsLap =
-        (S.stageIdx == 0 && !S.demoSimOn && S.gpsFixOk &&
-         ((!S.freeGateSeparated && S.customGateValid[0]) ||
-          (S.freeGateSeparated && S.customFinValid[0])));
-    if (customGateHit || (!deferFreeGpsLap && S.distMeters >= stageLenM)) {
-      float vms = max(2.0f, S.speedKph / 3.6f);
-      float overM = customGateHit ? 0.0f : max(0.0f, S.distMeters - stageLenM);
-      float overS = min(dt, overM / vms);
-      float lapTime = max(1.5f, S.elapsedSec - overS);
-      float lapDistM =
-          customGateHit ? max(1.0f, S.distMeters) : max(1.0f, stageLenM);
+    // 6. Continuous Start/Finish Line Crossing with 2D Segment Interpolation
+    float sfCrossT = S.elapsedSec;
+    float sfFrac = 1.0f;
+    bool lineGateHit = false;
+    if (!customGateHit && gateFixOk && trk.sf.valid && S.elapsedSec > 5.0f &&
+        sfCooldownSec_ <= 0.0f) {
+      float prevT = max(0.0f, S.elapsedSec - segDt);
+      hud_pure::GateLine2D effSf =
+          S.trackReverseDir ? flipGate180(trk.sf) : trk.sf;
+      if (hud_pure::checkGateCrossing2D(prevLat, prevLon, prevT, curLat, curLon,
+                                        S.elapsedSec, effSf, sfCrossT,
+                                        sfFrac)) {
+        lineGateHit = true;
+      }
+    }
 
-      const bool isFirstBaseline = (S.track.bestLapSec <= 0.0f);
+    const bool hasTrackJsonSf = (gpsValid && !S.demoSimOn && trk.sf.valid);
+    const bool deferFreeGpsLap =
+        hasTrackJsonSf || (S.stageIdx == 0 && !S.demoSimOn && S.gpsFixOk &&
+                           ((!S.freeGateSeparated && S.customGateValid[0]) ||
+                            (S.freeGateSeparated && S.customFinValid[0])));
+
+    if (customGateHit || lineGateHit ||
+        (!deferFreeGpsLap && S.distMeters >= stageLenM)) {
+      float vms = max(2.0f, S.speedKph / 3.6f);
+      float overM = 0.0f;
+      float overS = 0.0f;
+      if (lineGateHit) {
+        overS = max(0.0f, S.elapsedSec - sfCrossT);
+        overM = overS * vms;
+        sfCooldownSec_ = 4.5f;
+      } else if (customGateHit) {
+        sfCooldownSec_ = 4.5f;
+      } else {
+        overM = max(0.0f, S.distMeters - stageLenM);
+        overS = min(dt, overM / vms);
+      }
+      float lapTime = max(1.5f, S.elapsedSec - overS);
+      float lapDistM = (customGateHit || lineGateHit)
+                           ? max(1.0f, S.distMeters - overM)
+                           : max(1.0f, stageLenM);
+
+      float avgHdop = (S.track.lapHdopCnt > 0)
+                          ? (S.track.lapHdopSum / (float)S.track.lapHdopCnt)
+                          : hdop;
+      LapFlag finalFlag = S.track.curLapFlag;
+      if (finalFlag == LAP_VALID && !S.demoSimOn &&
+          (avgHdop > 3.5f || lapTime < 8.0f)) {
+        finalFlag = LAP_INVALID;
+      }
+      S.track.lastLapFlag = finalFlag;
+
+      const bool isFirstValid =
+          (S.track.bestLapSec <= 0.0f && finalFlag == LAP_VALID);
+      finalizeMicroSectors(lapDistM, max(lapDistM, stageLenM), lapTime);
+
       S.lastFinishSec = lapTime;
       S.lastFinishDelta =
-          isFirstBaseline ? 0.0f : (lapTime - S.track.bestLapSec);
-      S.track.lapHoldNo = S.lapNum;
-      S.track.lapHoldSec = 4.2f;
+          (S.track.bestLapSec > 0.0f) ? (lapTime - S.track.bestLapSec) : 0.0f;
+      if (finalFlag == LAP_OUTLAP) {
+        S.track.lapHoldNo = 0;
+        S.track.lapHoldSec = 0.0f;
+        S.track.lapHoldKind = 0;
+      } else {
+        S.track.lapHoldNo = S.lapNum;
+        S.track.lapHoldSec = 4.0f;
+      }
 
-      if (!isFirstBaseline && S.track.lastCrossedIdx < 2) {
+      if (S.track.lastCrossedIdx < 2) {
         float prevCum = S.splitTimes[1];
-        if (prevCum <= 0.0f)
+        if (prevCum <= 0.0f && S.track.bestLapSec > 0.0f)
           prevCum = S.track.bestLapSec * (2.0f / 3.0f);
         S.splitTimes[2] = lapTime;
         float secDur = max(0.5f, lapTime - prevCum);
         S.track.curSec[2] = secDur;
-        if (S.track.bestSec[2] <= 0.0f ||
-            secDur < S.track.bestSec[2] - 0.02f) {
+        bool isValid = (finalFlag == LAP_VALID);
+        bool beatOverall = (S.track.overallBestSec[2] <= 0.0f ||
+                            secDur < S.track.overallBestSec[2] - 0.02f);
+        bool beatDriver =
+            (S.track.bestSec[2] <= 0.0f || secDur < S.track.bestSec[2] - 0.02f);
+        if (isValid && beatDriver)
           S.track.bestSec[2] = secDur;
-          S.track.curSecState[2] = 2; // Purple
-        } else if (secDur <= S.track.bestSec[2] + 0.25f) {
+        if (isValid && beatOverall) {
+          S.track.overallBestSec[2] = secDur;
+          S.track.curSecState[2] = 2; // Purple (overall sector record)
+        } else if (isValid &&
+                   (beatDriver || (S.track.bestSec[2] > 0.0f &&
+                                   secDur <= S.track.bestSec[2] + 0.25f))) {
           S.track.curSecState[2] = 1; // Green
         } else {
           S.track.curSecState[2] = 3; // Amber
         }
       }
 
-      bool isBestLap = isFirstBaseline || (lapTime < S.track.bestLapSec);
-      if (isBestLap) {
-        S.track.bestLapSec = lapTime;
-        S.bestTimeSec[S.stageIdx] = lapTime;
-        S.track.lapHoldKind = 2; // Purple new best lap!
-        appendTraceEndpoint(lapDistM, lapTime, S.speedKph);
-        commitCurTraceAsReference(lapDistM);
-        if (isFirstBaseline) {
+      // Only seed a reference trace from a valid timed lap (never from
+      // Outlap/Inlap/Invalid so Lap 1 never compares against pit-exit speed).
+      const double endLat = (gpsValid && !S.demoSimOn) ? curLat : 0.0;
+      const double endLon = (gpsValid && !S.demoSimOn) ? curLon : 0.0;
+      float prevOvBest = S.track.overallBestLapSec;
+      float prevDrvBest = S.track.bestLapSec;
+      bool isDrvBest = (finalFlag == LAP_VALID) &&
+                       (prevDrvBest <= 0.0f || lapTime < prevDrvBest);
+      bool isOvBest = (finalFlag == LAP_VALID) &&
+                      (prevOvBest <= 0.0f || lapTime < prevOvBest);
+      const bool needSeedRef = (finalFlag == LAP_VALID && refCount_ < 2);
+
+      if (needSeedRef || isDrvBest || isOvBest) {
+        appendTraceEndpoint(lapDistM, lapTime, liveSpdKph, endLat, endLon);
+      }
+      if (needSeedRef || isDrvBest) {
+        commitCurTraceAsReference(lapDistM, lapTime);
+      }
+      if (isDrvBest) {
+        const uint8_t stIdx = (S.stageIdx < STAGE_COUNT) ? S.stageIdx : 0;
+        S.bestTimeSec[stIdx] = lapTime;
+        if (isFirstValid) {
           seedBestSectorsFromRef(lapTime);
         }
-        AudioEngine::instance().enqueueTone(1950, 120, 0.45f, 2, 60, false);
-      } else if (S.lastFinishDelta <= 0.35f) {
-        S.track.lapHoldKind = 1; // Green
-        AudioEngine::instance().enqueueTone(1500, 90, 0.35f, 1, 0, false);
-      } else {
-        S.track.lapHoldKind = 3; // Red/Slower
       }
-      hudNotifyCamEvent(isBestLap ? CAM_EVT_BEST_LAP : CAM_EVT_LAP_SPLIT);
+      if (isOvBest) {
+        commitCurTraceAsOverallReference(lapDistM, lapTime);
+      }
 
-      // Seamlessly roll into next lap carrying exact overflow distance & time!
-      S.lapNum++;
+      if (finalFlag == LAP_OUTLAP) {
+        S.track.lapHoldKind = 0;
+        AudioEngine::instance().enqueueTone(1320, 65, 0.35f, 1, 35, false);
+        AudioEngine::instance().enqueueTone(1760, 100, 0.42f, 1, 0, false);
+        showHudToast(S.uiLang == LANG_ES ? "CRONO INICIADO · VUELTA L01!"
+                                         : "TIMED LAP STARTED · L01 GO!",
+                     COLOR_EMERALD_BRIGHT, 1800);
+      } else if (isOvBest) {
+        S.track.lapHoldKind = 2; // Purple: new overall best ONLY
+        AudioEngine::instance().enqueueTone(1950, 120, 0.45f, 3, 60, false);
+      } else if (isDrvBest || (finalFlag == LAP_VALID && prevLapSec_ > 0.0f &&
+                               lapTime <= prevLapSec_)) {
+        S.track.lapHoldKind =
+            1; // Green: new driver best OR faster/equal vs previous lap
+        AudioEngine::instance().enqueueTone(1500, 90, 0.35f, isDrvBest ? 2 : 1,
+                                            60, false);
+      } else {
+        S.track.lapHoldKind = 3; // Red: slower or non-valid lap
+      }
+      prevLapSec_ = lapTime;
+
+      CompletedLapSummary lapSum = {};
+      lapSum.lapNum = S.lapNum;
+      lapSum.lapSec = lapTime;
+      lapSum.sec[0] = S.track.curSec[0];
+      lapSum.sec[1] = S.track.curSec[1];
+      lapSum.sec[2] = S.track.curSec[2];
+      lapSum.topSpeedKph = S.track.lapTopSpeedKph;
+      lapSum.minApexKph =
+          (S.track.lapMinApexKph < 900.0f && S.track.lapMinApexKph > 0.0f)
+              ? S.track.lapMinApexKph
+              : S.speedKph;
+      lapSum.maxRpm = S.track.lapMaxRpm;
+      lapSum.maxLatG = S.track.lapMaxLatG;
+      lapSum.maxLonG = S.track.lapMaxLonG;
+      lapSum.avgHdop = avgHdop;
+      lapSum.flag = finalFlag;
+
+      TrackSessionManager::instance().applyCompletedLapToStateLocked(S, lapSum);
+      hudOnLapCompleted(lapSum);
+      hudNotifyCamEvent((isOvBest || isDrvBest) ? CAM_EVT_BEST_LAP
+                                                : CAM_EVT_LAP_SPLIT);
+
+      // Seamlessly roll into next lap carrying interpolated overflow
+      // time/distance!
+      uint16_t nextLap =
+          S.drivers[S.activeDriverIdx % MAX_DRIVER_PROFILES].stintLapNum;
+      S.lapNum = (uint8_t)constrain((int)(nextLap > 0 ? nextLap : 1), 1, 255);
       S.distMeters = overM;
       S.elapsedSec = overS;
       S.deltaSec = 0.0f;
       for (int i = 0; i < 5; i++)
         S.splitTimes[i] = 0.0f;
       resetLapRun();
+      if (curTrace_ && traceCap_ > 0) {
+        curTrace_[0] = {overM, overS, liveSpdKph,
+                        (gpsValid && !S.demoSimOn) ? curLat : 0.0,
+                        (gpsValid && !S.demoSimOn) ? curLon : 0.0};
+        curCount_ = 1;
+        lastSampleDist_ = overM;
+      }
+      return;
     }
+
+    prevStepDistM_ = S.distMeters;
+    prevStepElapsedSec_ = S.elapsedSec;
   }
 
   static void renderBrakeMarkerPopup(LGFX_Sprite &c, const HUDState &st = S) {
@@ -968,78 +1773,309 @@ public:
     if (distLeft <= 0.0f || distLeft > 160.0f)
       return;
 
-    const char *boardTag =
-        (distLeft > 105.0f)
-            ? "150m BOARD"
-            : ((distLeft > 55.0f) ? "100m BOARD" : "50m BRAKE!");
-    uint16_t accent = (distLeft <= 60.0f) ? COLOR_RED : COLOR_AMBER;
+    const bool isEs = (st.uiLang == LANG_ES);
+    auto nc = [&](uint16_t col) -> uint16_t {
+      return hudCol(col, st.nightStageOn);
+    };
+    uint16_t accent = (distLeft <= 60.0f) ? nc(COLOR_RED) : nc(COLOR_AMBER);
 
-    c.fillRoundRect(40, 86, 520, 270, 12, COLOR_BG);
-    c.drawRoundRect(40, 86, 520, 270, 12, accent);
-    c.fillRect(42, 88, 516, 46, accent);
-    hudDrawAaText(c, FONT_UI_XL, st.track.brakeTurnLabel, 56, 95, COLOR_BG, accent, 0);
-    hudDrawAaText(c, FONT_UI_XL, boardTag, 542, 95, COLOR_BG, accent, 2);
+    // Compact horizontal banner pill between hero timer (y=72..242) and
+    // tri-strip (y=290..450)
+    c.fillRoundRect(110, 244, 380, 42, 8, COLOR_BG);
+    c.drawRoundRect(110, 244, 380, 42, 8, accent);
 
-    char mBuf[16], gBuf[20];
-    snprintf(mBuf, sizeof(mBuf), "%dm", (int)roundf(distLeft));
-    snprintf(gBuf, sizeof(gBuf), "APEX G%u", st.track.brakeApexGear);
+    c.fillRoundRect(113, 247, 128, 30, 5, accent);
+    hudDrawAaText(c, hudPickFitFont(FONT_UI_SM, st.track.brakeTurnLabel, 118),
+                  st.track.brakeTurnLabel, 177, 254, COLOR_BG, accent, 1);
 
-    hudDrawAaText(c, FONT_NUM_LG, mBuf, 68, 162, accent, COLOR_BG, 0);
-    hudDrawAaText(c, FONT_UI_XL, gBuf, 536, 186, COLOR_WHITE, COLOR_BG, 2);
+    char mBuf[16], gBuf[12];
+    snprintf(mBuf, sizeof(mBuf), (distLeft <= 55.0f) ? "%dm!" : "%dm",
+             (int)roundf(distLeft));
+    snprintf(gBuf, sizeof(gBuf), "%s%u", isEs ? "M" : "G",
+             (unsigned)st.track.brakeApexGear);
 
-    int barW = constrain((int)((distLeft / 155.0f) * 488.0f), 8, 488);
-    c.fillRect(56, 298, 488, 22, COLOR_DARK_GRAY);
-    c.fillRect(56, 298, barW, 22, accent);
+    hudDrawAaText(c, FONT_UI_XL, mBuf, 312, 248, accent, COLOR_BG, 1);
+
+    c.fillRoundRect(426, 247, 60, 30, 5, COLOR_PANEL);
+    c.drawRoundRect(426, 247, 60, 30, 5, COLOR_BORDER);
+    hudDrawAaText(c, FONT_UI_MD, gBuf, 456, 253, nc(COLOR_WHITE), COLOR_PANEL,
+                  1);
+
+    int barW = constrain((int)((distLeft / 155.0f) * 372.0f), 6, 372);
+    c.fillRect(114, 280, 372, 4, COLOR_DARK_GRAY);
+    c.fillRect(114, 280, barW, 4, accent);
   }
 
 private:
+  size_t refMatchIdx_ = 0;
+  float refProgressDistM_ = 0.0f;
+  bool hasSpatialMatch_ = false;
+  bool lastUseLeaderRef_ = false;
+
+  static hud_pure::GateLine2D flipGate180(const hud_pure::GateLine2D &g) {
+    hud_pure::GateLine2D rev = g;
+    rev.headingDeg = fmodf(g.headingDeg + 180.0f, 360.0f);
+    if (rev.headingDeg < 0.0f)
+      rev.headingDeg += 360.0f;
+    return rev;
+  }
   TrackProEngine() = default;
   static constexpr size_t MAX_TRACE_PTS = 2048;
+  struct LocalShapePt {
+    float xM;
+    float yM;
+    uint8_t halfLeftDm;
+    uint8_t halfRightDm;
+  };
+  struct LocalPitPt {
+    float xM;
+    float yM;
+  };
+  TrackShapePt *shapeCache_ = nullptr;
+  LocalShapePt *shapeLocalCache_ = nullptr;
+  PitShapePt *pitCache_ = nullptr;
+  LocalPitPt *pitLocalCache_ = nullptr;
+  uint16_t shapeCacheCount_ = 0;
+  uint16_t pitCacheCount_ = 0;
+  uint32_t shapeCacheRev_ = 0xFFFFFFFFUL;
+  double shapeRefLat_ = 0.0;
+  double shapeRefLon_ = 0.0;
+  float shapeKLonM_ = 111320.0f;
+  int32_t lastEdgeSegIdx_ = -1;
+  float edgeEvalAccumSec_ = 0.04f;
+  hud_pure::RoadEdgeEval lastEdgeEv_ = {};
+  float offTrackSec_ = 0.0f;
 
+  float minDistToPitLocalMeters(double curLat, double curLon) const {
+    if (!pitLocalCache_ || pitCacheCount_ < 2 || !isfinite(curLat) ||
+        !isfinite(curLon) || hud_pure::isNullIslandCoord(curLat, curLon))
+      return -1.0f;
+    const float carX = (float)((curLon - shapeRefLon_) * (double)shapeKLonM_);
+    const float carY = (float)((curLat - shapeRefLat_) * 110540.0);
+    float bestD2 = 1e18f;
+    for (uint16_t i = 0; i + 1U < pitCacheCount_; i++) {
+      const float vx = pitLocalCache_[i + 1U].xM - pitLocalCache_[i].xM;
+      const float vy = pitLocalCache_[i + 1U].yM - pitLocalCache_[i].yM;
+      const float len2 = vx * vx + vy * vy;
+      const float dx = carX - pitLocalCache_[i].xM;
+      const float dy = carY - pitLocalCache_[i].yM;
+      float t = 0.0f;
+      if (len2 > 1e-4f) {
+        t = constrain((dx * vx + dy * vy) / len2, 0.0f, 1.0f);
+      }
+      const float rx = dx - t * vx;
+      const float ry = dy - t * vy;
+      const float d2 = rx * rx + ry * ry;
+      if (d2 < bestD2)
+        bestD2 = d2;
+    }
+    return (isfinite(bestD2) && bestD2 < 1e17f) ? sqrtf(bestD2) : -1.0f;
+  }
+
+  hud_pure::RoadEdgeEval evalRoadEdgeFast(double curLat, double curLon,
+                                          float defaultHalfW, bool closedLoop) {
+    hud_pure::RoadEdgeEval out = {};
+    if (!shapeLocalCache_ || shapeCacheCount_ < 2 || !isfinite(curLat) ||
+        !isfinite(curLon) || hud_pure::isNullIslandCoord(curLat, curLon))
+      return out;
+    const uint16_t segCount = (closedLoop && shapeCacheCount_ >= 3)
+                                  ? shapeCacheCount_
+                                  : (uint16_t)(shapeCacheCount_ - 1U);
+    const float carX = (float)((curLon - shapeRefLon_) * (double)shapeKLonM_);
+    const float carY = (float)((curLat - shapeRefLat_) * 110540.0);
+
+    float bestD2 = 1e18f;
+    int32_t bestSeg = 0;
+    float bestT = 0.0f;
+    float bestCross = 0.0f;
+
+    auto evalSeg = [&](uint16_t i) {
+      const LocalShapePt &a = shapeLocalCache_[i];
+      const LocalShapePt &b = shapeLocalCache_[(i + 1U) % shapeCacheCount_];
+      const float vx = b.xM - a.xM;
+      const float vy = b.yM - a.yM;
+      const float len2 = vx * vx + vy * vy;
+      if (len2 <= 1e-4f)
+        return;
+      const float dx = carX - a.xM;
+      const float dy = carY - a.yM;
+      const float t = constrain((dx * vx + dy * vy) / len2, 0.0f, 1.0f);
+      const float rx = dx - t * vx;
+      const float ry = dy - t * vy;
+      const float d2 = rx * rx + ry * ry;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestSeg = (int32_t)i;
+        bestT = t;
+        bestCross = vx * ry - vy * rx;
+      }
+    };
+
+    if (lastEdgeSegIdx_ >= 0 && lastEdgeSegIdx_ < (int32_t)segCount &&
+        segCount > 40U) {
+      for (int32_t off = -16; off <= 16; off++) {
+        int32_t idx = lastEdgeSegIdx_ + off;
+        if (closedLoop) {
+          idx %= (int32_t)segCount;
+          if (idx < 0)
+            idx += (int32_t)segCount;
+          evalSeg((uint16_t)idx);
+        } else if (idx >= 0 && idx < (int32_t)segCount) {
+          evalSeg((uint16_t)idx);
+        }
+      }
+    }
+    if (bestD2 > (35.0f * 35.0f)) {
+      for (uint16_t i = 0; i < segCount; i++) {
+        evalSeg(i);
+      }
+    }
+    if (!isfinite(bestD2) || bestD2 >= 1e17f)
+      return out;
+    lastEdgeSegIdx_ = bestSeg;
+
+    const float dist = sqrtf(bestD2);
+    const LocalShapePt &ba = shapeLocalCache_[(uint16_t)bestSeg];
+    const LocalShapePt &bb =
+        shapeLocalCache_[((uint16_t)bestSeg + 1U) % shapeCacheCount_];
+    const float defHW = max(2.0f, defaultHalfW);
+    const float hlA =
+        (ba.halfLeftDm > 0) ? ((float)ba.halfLeftDm * 0.1f) : defHW;
+    const float hlB =
+        (bb.halfLeftDm > 0) ? ((float)bb.halfLeftDm * 0.1f) : defHW;
+    const float hrA =
+        (ba.halfRightDm > 0) ? ((float)ba.halfRightDm * 0.1f) : defHW;
+    const float hrB =
+        (bb.halfRightDm > 0) ? ((float)bb.halfRightDm * 0.1f) : defHW;
+    const float hl = max(2.0f, hlA + bestT * (hlB - hlA));
+    const float hr = max(2.0f, hrA + bestT * (hrB - hrA));
+    // 2D cross(segDir, toCar): + = left of travel (-signedLatM), - = right
+    // (+signedLatM)
+    const float signedLat = (bestCross < 0.0f) ? dist : -dist;
+    const float distL = hl + signedLat;
+    const float distR = hr - signedLat;
+
+    out.valid = true;
+    out.distCenterM = dist;
+    out.signedLatM = signedLat;
+    out.halfLeftM = hl;
+    out.halfRightM = hr;
+    out.excessM = max(-distL, -distR);
+    return out;
+  }
+
+  void syncShapeCacheIfChanged() {
+    if (!shapeCache_)
+      return;
+    const uint32_t rev = TrackSessionManager::instance().activeShapeRevision();
+    if (rev == shapeCacheRev_)
+      return;
+    uint16_t nextShapeCnt = 0;
+    uint16_t nextPitCnt = 0;
+    uint32_t actualRev = rev;
+    if (!TrackSessionManager::instance().copyActiveTrackShapeAndPit(
+            shapeCache_, TrackSessionManager::MAX_TRACK_SHAPE_PTS, nextShapeCnt,
+            pitCache_, pitCache_ ? TrackSessionManager::MAX_PIT_SHAPE_PTS : 0,
+            nextPitCnt, &actualRev, 2)) {
+      return;
+    }
+    shapeCacheCount_ = nextShapeCnt;
+    pitCacheCount_ = nextPitCnt;
+    shapeCacheRev_ = actualRev;
+    lastEdgeSegIdx_ = -1;
+    lastEdgeEv_ = {};
+    edgeEvalAccumSec_ = 0.04f;
+    offTrackSec_ = 0.0f;
+    if (shapeLocalCache_ && shapeCacheCount_ > 0) {
+      shapeRefLat_ = (double)shapeCache_[0].lat;
+      shapeRefLon_ = (double)shapeCache_[0].lon;
+      shapeKLonM_ =
+          111320.0f * max(0.15f, cosf((float)(shapeRefLat_ * DEG_TO_RAD)));
+      for (uint16_t i = 0; i < shapeCacheCount_; i++) {
+        shapeLocalCache_[i].xM =
+            (float)(((double)shapeCache_[i].lon - shapeRefLon_) *
+                    (double)shapeKLonM_);
+        shapeLocalCache_[i].yM =
+            (float)(((double)shapeCache_[i].lat - shapeRefLat_) * 110540.0);
+        shapeLocalCache_[i].halfLeftDm = shapeCache_[i].halfLeftDm;
+        shapeLocalCache_[i].halfRightDm = shapeCache_[i].halfRightDm;
+      }
+      if (pitLocalCache_ && pitCache_ && pitCacheCount_ > 0) {
+        for (uint16_t i = 0; i < pitCacheCount_; i++) {
+          pitLocalCache_[i].xM =
+              (float)(((double)pitCache_[i].lon - shapeRefLon_) *
+                      (double)shapeKLonM_);
+          pitLocalCache_[i].yM =
+              (float)(((double)pitCache_[i].lat - shapeRefLat_) * 110540.0);
+        }
+      }
+    }
+  }
   RefTracePt *refTrace_ = nullptr;
   RefTracePt *curTrace_ = nullptr;
+  RefTracePt *overallRefTrace_ = nullptr;
+  size_t refCap_ = 0;
+  size_t curCap_ = 0;
+  size_t ovCap_ = 0;
   size_t traceCap_ = 0;
   size_t refCount_ = 0;
   size_t curCount_ = 0;
+  size_t overallRefCount_ = 0;
   float lastSampleDist_ = -10.0f;
   int8_t lastMarkerIdx_ = -1;
   float refLapLenM_ = 0.0f;
+  float refLapTimeSec_ = 0.0f;
+  float overallRefLapLenM_ = 0.0f;
+  float overallRefLapTimeSec_ = 0.0f;
   bool hasRealRef_ = false;
   float cornerVminDist_ = 0.0f;
+  float sfCooldownSec_ = 0.0f;
+  float pitGateCooldownSec_ = 0.0f;
+  float prevLapSec_ = 0.0f;
+  float prevStepDistM_ = 0.0f;
+  float prevStepElapsedSec_ = 0.0f;
+  float microSplitSec_[12] = {};
+  float bestMicroSec_[12] = {};
+  bool hasBestMicro_[12] = {};
 
-  void seedSyntheticReference(const StageDef &st) {
+  void seedSyntheticReference(const StageDef &st, float targetSec = 0.0f) {
     if (!refTrace_ || traceCap_ < 2)
       return;
     refCount_ = min((size_t)200, traceCap_);
-    float lenM = st.lengthKm * 1000.0f;
-    float tBest = (S.track.bestLapSec > 0.0f) ? S.track.bestLapSec : st.targetSec;
+    float lenM = (refLapLenM_ > 1.0f) ? refLapLenM_ : (st.lengthKm * 1000.0f);
+    float tBest =
+        (targetSec > 1.0f)
+            ? targetSec
+            : ((S.track.bestLapSec > 0.0f) ? S.track.bestLapSec : st.targetSec);
+    refLapTimeSec_ = tBest;
     for (size_t i = 0; i < refCount_; i++) {
       float f = (float)i / (float)(refCount_ - 1);
-      refTrace_[i] = {f * lenM, f * tBest, 110.0f};
+      refTrace_[i] = {f * lenM, f * tBest, 110.0f, 0.0, 0.0};
     }
   }
 
-  void appendTraceEndpoint(float distM, float timeSec, float speedKph) {
+  void appendTraceEndpoint(float distM, float timeSec, float speedKph,
+                           double lat = 0.0, double lon = 0.0) {
     if (!curTrace_ || traceCap_ == 0)
       return;
     if (curCount_ > traceCap_) {
       curCount_ = traceCap_;
     }
     if (curCount_ == 0) {
-      curTrace_[curCount_++] = {0.0f, 0.0f, speedKph};
+      curTrace_[curCount_++] = {0.0f, 0.0f, speedKph, lat, lon};
     }
     if (distM > curTrace_[curCount_ - 1].distM + 0.1f) {
       if (curCount_ < traceCap_) {
-        curTrace_[curCount_++] = {distM, timeSec, speedKph};
+        curTrace_[curCount_++] = {distM, timeSec, speedKph, lat, lon};
       } else {
-        curTrace_[traceCap_ - 1] = {distM, timeSec, speedKph};
+        curTrace_[traceCap_ - 1] = {distM, timeSec, speedKph, lat, lon};
       }
     } else {
-      curTrace_[curCount_ - 1] = {distM, timeSec, speedKph};
+      curTrace_[curCount_ - 1] = {distM, timeSec, speedKph, lat, lon};
     }
   }
 
-  void commitCurTraceAsReference(float lapDistM) {
+  void commitCurTraceAsReference(float lapDistM, float lapTimeSec) {
     if (lapDistM > 1.0f) {
       refLapLenM_ = lapDistM;
     }
@@ -1048,62 +2084,88 @@ private:
     size_t copyCount = min(curCount_, traceCap_);
     memcpy(refTrace_, curTrace_, copyCount * sizeof(RefTracePt));
     refCount_ = copyCount;
+    refLapTimeSec_ = lapTimeSec;
     hasRealRef_ = true;
+  }
+
+  void commitCurTraceAsOverallReference(float lapDistM, float lapTimeSec) {
+    if (lapDistM > 1.0f) {
+      overallRefLapLenM_ = lapDistM;
+    }
+    if (!overallRefTrace_ || !curTrace_ || traceCap_ == 0 || ovCap_ == 0 ||
+        curCount_ < 2)
+      return;
+    size_t copyCount = min(min(curCount_, traceCap_), ovCap_);
+    memcpy(overallRefTrace_, curTrace_, copyCount * sizeof(RefTracePt));
+    overallRefCount_ = copyCount;
+    overallRefLapTimeSec_ = lapTimeSec;
   }
 
   void seedBestSectorsFromRef(float lapTime) {
     if (refCount_ >= 2 && refLapLenM_ > 1.0f) {
       float t1 = interpolateRefTime(refLapLenM_ * (1.0f / 3.0f));
       float t2 = interpolateRefTime(refLapLenM_ * (2.0f / 3.0f));
-      S.track.bestSec[0] = max(0.5f, t1);
-      S.track.bestSec[1] = max(0.5f, t2 - t1);
-      S.track.bestSec[2] = max(0.5f, lapTime - t2);
+      if (S.track.bestSec[0] <= 0.0f)
+        S.track.bestSec[0] = max(0.5f, t1);
+      if (S.track.bestSec[1] <= 0.0f)
+        S.track.bestSec[1] = max(0.5f, t2 - t1);
+      if (S.track.bestSec[2] <= 0.0f)
+        S.track.bestSec[2] = max(0.5f, lapTime - t2);
     } else {
       for (int i = 0; i < 3; i++) {
-        S.track.bestSec[i] = max(0.5f, lapTime / 3.0f);
+        if (S.track.bestSec[i] <= 0.0f)
+          S.track.bestSec[i] = max(0.5f, lapTime / 3.0f);
       }
     }
   }
 
-  float interpolateRefTime(float distM) const {
-    if (!refTrace_ || refCount_ < 2)
+  static float interpolateTraceTime(const RefTracePt *tr, size_t n,
+                                    float distM) {
+    if (!tr || n < 2)
       return 0.0f;
-    if (distM <= refTrace_[0].distM)
-      return refTrace_[0].timeSec;
-    if (distM >= refTrace_[refCount_ - 1].distM)
-      return refTrace_[refCount_ - 1].timeSec;
-    size_t lo = 0, hi = refCount_ - 1;
+    if (distM <= tr[0].distM)
+      return tr[0].timeSec;
+    if (distM >= tr[n - 1].distM)
+      return tr[n - 1].timeSec;
+    size_t lo = 0, hi = n - 1;
     while (lo + 1 < hi) {
       size_t mid = (lo + hi) >> 1;
-      if (refTrace_[mid].distM <= distM)
+      if (tr[mid].distM <= distM)
         lo = mid;
       else
         hi = mid;
     }
-    float dSpan = max(0.01f, refTrace_[hi].distM - refTrace_[lo].distM);
-    float frac = (distM - refTrace_[lo].distM) / dSpan;
-    return refTrace_[lo].timeSec +
-           frac * (refTrace_[hi].timeSec - refTrace_[lo].timeSec);
+    float dSpan = max(0.01f, tr[hi].distM - tr[lo].distM);
+    float frac = (distM - tr[lo].distM) / dSpan;
+    return tr[lo].timeSec + frac * (tr[hi].timeSec - tr[lo].timeSec);
+  }
+
+  static float interpolateTraceSpeed(const RefTracePt *tr, size_t n,
+                                     float distM) {
+    if (!tr || n < 2)
+      return 0.0f;
+    if (distM <= tr[0].distM)
+      return tr[0].speedKph;
+    if (distM >= tr[n - 1].distM)
+      return tr[n - 1].speedKph;
+    size_t lo = 0, hi = n - 1;
+    while (lo + 1 < hi) {
+      size_t mid = (lo + hi) >> 1;
+      if (tr[mid].distM <= distM)
+        lo = mid;
+      else
+        hi = mid;
+    }
+    float dSpan = max(0.01f, tr[hi].distM - tr[lo].distM);
+    float frac = (distM - tr[lo].distM) / dSpan;
+    return tr[lo].speedKph + frac * (tr[hi].speedKph - tr[lo].speedKph);
+  }
+
+  float interpolateRefTime(float distM) const {
+    return interpolateTraceTime(refTrace_, refCount_, distM);
   }
 
   float interpolateRefSpeed(float distM) const {
-    if (!refTrace_ || refCount_ < 2)
-      return 0.0f;
-    if (distM <= refTrace_[0].distM)
-      return refTrace_[0].speedKph;
-    if (distM >= refTrace_[refCount_ - 1].distM)
-      return refTrace_[refCount_ - 1].speedKph;
-    size_t lo = 0, hi = refCount_ - 1;
-    while (lo + 1 < hi) {
-      size_t mid = (lo + hi) >> 1;
-      if (refTrace_[mid].distM <= distM)
-        lo = mid;
-      else
-        hi = mid;
-    }
-    float dSpan = max(0.01f, refTrace_[hi].distM - refTrace_[lo].distM);
-    float frac = (distM - refTrace_[lo].distM) / dSpan;
-    return refTrace_[lo].speedKph +
-           frac * (refTrace_[hi].speedKph - refTrace_[lo].speedKph);
+    return interpolateTraceSpeed(refTrace_, refCount_, distM);
   }
 };

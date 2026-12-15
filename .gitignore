@@ -10,3 +10,7 @@ RECCE-HUD-Companion.apk
 compile_commands.json
 local.properties
 *.apk
+logs/
+stage-planner-pages/
+.DS_Store
+Thumbs.db

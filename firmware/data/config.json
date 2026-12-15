@@ -1,0 +1,7 @@
+{
+  "wifi_ssid": "",
+  "wifi_pass": "",
+  "webhook_url": "",
+  "webhook_secret": "",
+  "auto_sync": true
+}

@@ -9,28 +9,44 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <soc/gpio_reg.h>
 #include <string.h>
 
-// Forward declaration for non-member IRAM ISR (avoids Xtensa GCC 8.4 inline COMDAT l32r bug)
+// Forward declaration for non-member IRAM ISR (avoids Xtensa GCC 8.4 inline
+// COMDAT l32r bug)
 void IRAM_ATTR displayFastTeIsr(void *arg);
 
 // ============================================================================
 // HIGH-FPS TE-SYNCHRONIZED ASYNC QSPI PING-PONG DMA ENGINE (600x450)
 // - Eliminates 50ms+ PSRAM polling transfers in LilyGo_AMOLED::pushColors()
-// - Diffs 18-row strips against last TX frame and coalesces contiguous runs
+// - Diffs 10-row strips against last TX frame and coalesces contiguous runs
 //   into ONE setAddrWindow() + continuous CS-LOW ping-pong QSPI DMA stream
 // - Syncs multi-strip pushes to RM690B0 hardware TE (GPIO 18) to stop tearing
-//   and 18px staircase/sawtooth artifacts during live finger slides
+//   and staircase/sawtooth artifacts during live finger slides
+// - Dynamic Low-EMI GNSS QSPI:
+//     * 16 MHz (80/5; harmonics at 1568 / 1584 MHz, clear of GPS L1, GAL E1,
+//       and BDS B1I) for partial HUD updates (<= 12 dirty strips)
+//     * 40 MHz (80/2; ~27ms full frame) for swipes, drawers, and full redraws
+//     * GPIO_DRIVE_CAP_0 on all 6 QSPI pins
 // ============================================================================
 class DisplayFastEngine {
 public:
   static constexpr uint16_t W = 600;
   static constexpr uint16_t H = 450;
-  static constexpr uint16_t STRIP_H = 18; // Even divisor of 450 -> RM690B0 safe
-  static constexpr uint8_t STRIP_COUNT = H / STRIP_H; // 25 strips
-  static constexpr uint32_t STRIP_PIXELS = (uint32_t)W * STRIP_H; // 10800 px <= 16384
-  static constexpr size_t STRIP_BYTES = (size_t)STRIP_PIXELS * sizeof(uint16_t); // 21600 B
-  static constexpr size_t FRAME_BYTES = (size_t)W * H * sizeof(uint16_t); // 540000 B
+  static constexpr uint16_t STRIP_H =
+      10; // Even divisor of 450 (45 strips) -> RM690B0 safe, saves 19.2KB
+          // internal DMA RAM
+  static constexpr uint8_t STRIP_COUNT = H / STRIP_H; // 45 strips
+  static constexpr uint8_t LO_EMI_MAX_STRIPS =
+      8; // <=8 strips (~12ms @ 16MHz) fits 60Hz TE window
+  static constexpr uint64_t ALL_STRIPS_MASK =
+      (STRIP_COUNT >= 64) ? ~0ULL : ((1ULL << STRIP_COUNT) - 1ULL);
+  static constexpr uint32_t STRIP_PIXELS =
+      (uint32_t)W * STRIP_H; // 6000 px <= 16384
+  static constexpr size_t STRIP_BYTES =
+      (size_t)STRIP_PIXELS * sizeof(uint16_t); // 12000 B
+  static constexpr size_t FRAME_BYTES =
+      (size_t)W * H * sizeof(uint16_t); // 540000 B
 
   static DisplayFastEngine &instance() {
     static DisplayFastEngine inst;
@@ -38,6 +54,8 @@ public:
   }
 
   bool begin(LilyGo_AMOLED *amoledPtr, int csPin, int tePin = 18) {
+    if (ready_)
+      return true;
     amoled_ = amoledPtr;
     csPin_ = csPin;
     tePin_ = tePin;
@@ -55,35 +73,54 @@ public:
       dmaBuf_[1] = (uint16_t *)heap_caps_malloc(
           STRIP_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
 
-    if (!txBuf_ || !dmaBuf_[0])
+    if (!txBuf_ || !dmaBuf_[0]) {
+      releaseResources();
       return false;
+    }
 
     memset(txBuf_, 0, FRAME_BYTES);
 
-    // Prefer 80MHz write-only half-duplex QSPI (~13.5ms full 600x450 frame < 16.6ms VSync),
-    // falling back cleanly to 40MHz if host clock/driver rejects 80MHz.
-    fastSpi_ = nullptr;
+    // Register two write-only half-duplex QSPI handles on SPI3_HOST:
+    //  - fastSpi_   (40 MHz, 80/2) for full-frame swipes & animations
+    //  - fastSpiLo_ (16 MHz, 80/5) for partial HUD strips (cleanest GNSS EMI)
     spiMhz_ = 0;
     {
       spi_device_interface_config_t devcfg = {};
       devcfg.command_bits = 8;
       devcfg.address_bits = 24;
       devcfg.mode = SPI_MODE0;
-      devcfg.clock_speed_hz = 80000000;
+      devcfg.clock_speed_hz = 40000000;
       devcfg.spics_io_num = -1;
       devcfg.flags = SPI_DEVICE_HALFDUPLEX | SPI_DEVICE_NO_DUMMY;
       devcfg.queue_size = 4;
-      if (spi_bus_add_device(SPI3_HOST, &devcfg, &fastSpi_) == ESP_OK) {
-        spiMhz_ = 80;
-      } else {
-        devcfg.clock_speed_hz = 40000000;
-        devcfg.flags = SPI_DEVICE_HALFDUPLEX;
-        if (spi_bus_add_device(SPI3_HOST, &devcfg, &fastSpi_) == ESP_OK) {
-          spiMhz_ = 40;
-        } else {
-          fastSpi_ = nullptr;
-        }
+      if (fastSpi_ ||
+          spi_bus_add_device(SPI3_HOST, &devcfg, &fastSpi_) == ESP_OK) {
+        spiMhz_ = 40;
       }
+
+      devcfg.clock_speed_hz = 16000000;
+      if ((fastSpiLo_ ||
+           spi_bus_add_device(SPI3_HOST, &devcfg, &fastSpiLo_) == ESP_OK) &&
+          spiMhz_ == 0) {
+        spiMhz_ = 16;
+      }
+    }
+
+    // Soften QSPI edge slew rate on all 6 T4-S3 RM690B0 pins to curb GHz EMI
+    // without sacrificing FPS (bump to GPIO_DRIVE_CAP_1 if any pixel sparkle
+    // appears at 40 MHz).
+    static constexpr gpio_num_t kQspiDataClkPins[] = {
+        GPIO_NUM_15, // SCK
+        GPIO_NUM_14, // D0
+        GPIO_NUM_10, // D1
+        GPIO_NUM_16, // D2
+        GPIO_NUM_12  // D3
+    };
+    for (gpio_num_t p : kQspiDataClkPins) {
+      gpio_set_drive_capability(p, GPIO_DRIVE_CAP_0);
+    }
+    if (csPin_ >= 0) {
+      gpio_set_drive_capability((gpio_num_t)csPin_, GPIO_DRIVE_CAP_0);
     }
 
     if (!txStartSem_)
@@ -100,6 +137,11 @@ public:
                               &txTaskHandle_, 1);
     }
 
+    if (!txTaskHandle_) {
+      releaseResources();
+      return false;
+    }
+
     if (tePin_ >= 0 && !teIsrAttached_) {
       pinMode(tePin_, INPUT);
       attachInterruptArg(digitalPinToInterrupt(tePin_), displayFastTeIsr, this,
@@ -108,34 +150,51 @@ public:
     }
 
     forceFullNext_ = true;
-    ready_ = (txTaskHandle_ != nullptr);
-    Serial.printf("[DISP] FastEngine QSPI=%uMHz pingpong=%d tePin=%d\n",
-                  (unsigned)spiMhz_, (dmaBuf_[1] != nullptr) ? 1 : 0, tePin_);
+    curBrt_ = 0xFFFFU;
+    ready_ = true;
+    Serial.printf(
+        "[DISP] FastEngine QSPI=%uMHz dyn16=%d pingpong=%d tePin=%d\n",
+        (unsigned)spiMhz_, (fastSpiLo_ != nullptr) ? 1 : 0,
+        (dmaBuf_[1] != nullptr) ? 1 : 0, tePin_);
     return ready_;
   }
 
   bool isReady() const { return ready_; }
   uint16_t *snapA() { return snapA_; }
   uint16_t *snapB() { return snapB_; }
+  const uint16_t *txBuf() const { return txBuf_; }
 
   void requestFullRefresh() { forceFullNext_ = true; }
+  void invalidateBrightness() { curBrt_ = 0xFFFFU; }
 
-  void waitIdle() {
+  bool waitIdle(uint32_t timeoutMs = 500) {
     if (!ready_ || !txDoneSem_)
-      return;
-    if (xSemaphoreTake(txDoneSem_, pdMS_TO_TICKS(500)) == pdTRUE) {
+      return true;
+    if (xSemaphoreTake(txDoneSem_, pdMS_TO_TICKS(timeoutMs)) == pdTRUE) {
       xSemaphoreGive(txDoneSem_);
+      return true;
     }
+    return false;
   }
 
-  // Wait for previous async QSPI push, diff 18-row strips vs last pushed frame,
+  bool suspendForSleep(uint32_t timeoutMs = 500) {
+    if (teIsrAttached_ && tePin_ >= 0) {
+      detachInterrupt(digitalPinToInterrupt(tePin_));
+      teIsrAttached_ = false;
+    }
+    const bool idle = waitIdle(timeoutMs);
+    ready_ = false;
+    return idle;
+  }
+
+  // Wait for previous async QSPI push, diff 10-row strips vs last pushed frame,
   // copy changed strips to txBuf_, and start asynchronous DMA TX.
   void submitFrame(const uint16_t *srcBuf, uint8_t targetBrightness) {
     if (!srcBuf || !amoled_)
       return;
     if (!ready_) {
-      if (targetBrightness != curBrt_) {
-        curBrt_ = targetBrightness;
+      if ((uint16_t)targetBrightness != curBrt_) {
+        curBrt_ = (uint16_t)targetBrightness;
         amoled_->setBrightness(targetBrightness);
       }
       amoled_->pushColors(0, 0, W, H, const_cast<uint16_t *>(srcBuf));
@@ -143,11 +202,14 @@ public:
     }
 
     uint32_t tWait0 = micros();
-    xSemaphoreTake(txDoneSem_, portMAX_DELAY);
+    if (xSemaphoreTake(txDoneSem_, pdMS_TO_TICKS(250)) != pdTRUE) {
+      forceFullNext_ = true;
+      return;
+    }
     lastWaitUs_ = micros() - tWait0;
 
     uint32_t tCmp0 = micros();
-    uint32_t dirty = 0;
+    uint64_t dirty = 0ULL;
     const bool forceFull = forceFullNext_;
     forceFullNext_ = false;
     for (uint8_t s = 0; s < STRIP_COUNT; s++) {
@@ -157,14 +219,53 @@ public:
       bool changed = forceFull || (memcmp(src, dst, STRIP_BYTES) != 0);
       if (changed) {
         memcpy(dst, src, STRIP_BYTES);
-        dirty |= (1UL << s);
+        dirty |= (1ULL << s);
       }
     }
     lastCmpUs_ = micros() - tCmp0;
 
+    if (dirty == 0ULL && (uint16_t)targetBrightness == curBrt_) {
+      lastDirtyStrips_ = 0;
+      xSemaphoreGive(txDoneSem_);
+      return;
+    }
+
     pendingDirtyMask_ = dirty;
     pendingBrt_ = targetBrightness;
-    lastDirtyStrips_ = __builtin_popcount(dirty);
+    lastDirtyStrips_ = (uint8_t)__builtin_popcountll(dirty);
+    xSemaphoreGive(txStartSem_);
+  }
+
+  // Zero-copy direct composite entry into txBuf_ (skips canvas + 45-strip
+  // memcmp)
+  uint16_t *beginDirectTxBuf() {
+    if (!ready_ || !amoled_ || !txBuf_ || forceFullNext_)
+      return nullptr;
+    uint32_t tWait0 = micros();
+    if (xSemaphoreTake(txDoneSem_, pdMS_TO_TICKS(250)) != pdTRUE)
+      return nullptr;
+    lastWaitUs_ = micros() - tWait0;
+    return txBuf_;
+  }
+
+  void commitDirectTxBuf(uint64_t dirtyMask, uint8_t targetBrightness) {
+    if (!ready_ || !amoled_) {
+      if (txDoneSem_)
+        xSemaphoreGive(txDoneSem_);
+      return;
+    }
+    const uint64_t dirty =
+        forceFullNext_ ? ALL_STRIPS_MASK : (dirtyMask & ALL_STRIPS_MASK);
+    forceFullNext_ = false;
+    lastCmpUs_ = 0;
+    if (dirty == 0ULL && (uint16_t)targetBrightness == curBrt_) {
+      lastDirtyStrips_ = 0;
+      xSemaphoreGive(txDoneSem_);
+      return;
+    }
+    pendingDirtyMask_ = dirty;
+    pendingBrt_ = targetBrightness;
+    lastDirtyStrips_ = (uint8_t)__builtin_popcountll(dirty);
     xSemaphoreGive(txStartSem_);
   }
 
@@ -230,8 +331,9 @@ public:
   }
 
   // Vertical drawer composite:
-  // modeTopDown == true: drawer slides down from top (y=0..offsetY-1 shows bottom of drawer)
-  // modeTopDown == false: drawer slides up from bottom (y=450-offsetY..449 shows top of drawer)
+  // modeTopDown == true: drawer slides down from top (y=0..offsetY-1 shows
+  // bottom of drawer) modeTopDown == false: drawer slides up from bottom
+  // (y=450-offsetY..449 shows top of drawer)
   static void compositeVertDrawer(uint16_t *dst, const uint16_t *baseHud,
                                   const uint16_t *drawer, int16_t visibleH,
                                   bool fromTop, uint16_t handleColSwap16) {
@@ -248,7 +350,8 @@ public:
     }
     if (fromTop) {
       const int16_t srcStart = (int16_t)H - vis;
-      memcpy(dst, drawer + (size_t)srcStart * W, (size_t)vis * W * sizeof(uint16_t));
+      memcpy(dst, drawer + (size_t)srcStart * W,
+             (size_t)vis * W * sizeof(uint16_t));
       memcpy(dst + (size_t)vis * W, baseHud + (size_t)vis * W,
              (size_t)(H - vis) * W * sizeof(uint16_t));
       for (int16_t dy = -3; dy <= 0; dy++) {
@@ -277,6 +380,98 @@ public:
     }
   }
 
+  // Differential vertical drawer composite directly into txBuf_.
+  // When prevVisibleH >= 0, stationary baseHud rows stay untouched and
+  // outDirtyMask marks only the strips intersecting moved/restored rows.
+  static void compositeVertDrawerFast(uint16_t *dst, const uint16_t *baseHud,
+                                      const uint16_t *drawer, int16_t visibleH,
+                                      int16_t prevVisibleH, bool fromTop,
+                                      uint16_t handleColSwap16,
+                                      uint64_t &outDirtyMask) {
+    if (!dst || !baseHud || !drawer) {
+      outDirtyMask = 0ULL;
+      return;
+    }
+    if (prevVisibleH < 0) {
+      compositeVertDrawer(dst, baseHud, drawer, visibleH, fromTop,
+                          handleColSwap16);
+      outDirtyMask = ALL_STRIPS_MASK;
+      return;
+    }
+    int16_t vis = constrain(visibleH, (int16_t)0, (int16_t)H);
+    int16_t prevVis = constrain(prevVisibleH, (int16_t)0, (int16_t)H);
+    if (vis == prevVis) {
+      outDirtyMask = 0ULL;
+      return;
+    }
+    int16_t rowMin = 0;
+    int16_t rowMax = (int16_t)H - 1;
+
+    if (fromTop) {
+      rowMin = 0;
+      rowMax = min((int16_t)(H - 1), (int16_t)max(vis, prevVis));
+      if (vis <= 0) {
+        memcpy(dst, baseHud, (size_t)(rowMax + 1) * W * sizeof(uint16_t));
+      } else if (vis >= (int16_t)H) {
+        memcpy(dst, drawer, FRAME_BYTES);
+        rowMax = (int16_t)H - 1;
+      } else {
+        const int16_t srcStart = (int16_t)H - vis;
+        memcpy(dst, drawer + (size_t)srcStart * W,
+               (size_t)vis * W * sizeof(uint16_t));
+        if (rowMax >= vis) {
+          memcpy(dst + (size_t)vis * W, baseHud + (size_t)vis * W,
+                 (size_t)(rowMax - vis + 1) * W * sizeof(uint16_t));
+        }
+        for (int16_t dy = -3; dy <= 0; dy++) {
+          int16_t row = vis + dy;
+          if (row >= 0 && row < (int16_t)H) {
+            uint16_t *r = dst + (size_t)row * W;
+            uint16_t barCol = (dy >= -1) ? handleColSwap16 : 0;
+            for (uint16_t x = 0; x < W; x++)
+              r[x] = barCol;
+          }
+        }
+      }
+    } else {
+      const int16_t topH = (int16_t)H - vis;
+      rowMin = max((int16_t)0, (int16_t)((int16_t)H - max(vis, prevVis) - 1));
+      rowMax = (int16_t)H - 1;
+      if (vis <= 0) {
+        memcpy(dst + (size_t)rowMin * W, baseHud + (size_t)rowMin * W,
+               (size_t)(H - rowMin) * W * sizeof(uint16_t));
+      } else if (vis >= (int16_t)H) {
+        memcpy(dst, drawer, FRAME_BYTES);
+        rowMin = 0;
+      } else {
+        if (topH > rowMin) {
+          memcpy(dst + (size_t)rowMin * W, baseHud + (size_t)rowMin * W,
+                 (size_t)(topH - rowMin) * W * sizeof(uint16_t));
+        }
+        memcpy(dst + (size_t)topH * W, drawer,
+               (size_t)vis * W * sizeof(uint16_t));
+        for (int16_t dy = 0; dy < 4; dy++) {
+          int16_t row = topH + dy;
+          if (row >= 0 && row < (int16_t)H) {
+            uint16_t *r = dst + (size_t)row * W;
+            uint16_t barCol = (dy <= 1) ? handleColSwap16 : 0;
+            for (uint16_t x = 0; x < W; x++)
+              r[x] = barCol;
+          }
+        }
+      }
+    }
+
+    const uint8_t s0 =
+        (uint8_t)constrain((int)rowMin / STRIP_H, 0, (int)STRIP_COUNT - 1);
+    const uint8_t s1 =
+        (uint8_t)constrain((int)rowMax / STRIP_H, 0, (int)STRIP_COUNT - 1);
+    uint64_t mask = 0ULL;
+    for (uint8_t s = s0; s <= s1; s++)
+      mask |= (1ULL << s);
+    outDirtyMask = mask;
+  }
+
   uint32_t lastTxUs() const { return lastTxUs_; }
   uint32_t lastCmpUs() const { return lastCmpUs_; }
   uint32_t lastWaitUs() const { return lastWaitUs_; }
@@ -293,6 +488,45 @@ private:
   friend void displayFastTeIsr(void *arg);
   DisplayFastEngine() = default;
 
+  void releaseResources() {
+    if (fastSpi_) {
+      spi_bus_remove_device(fastSpi_);
+      fastSpi_ = nullptr;
+    }
+    if (fastSpiLo_) {
+      spi_bus_remove_device(fastSpiLo_);
+      fastSpiLo_ = nullptr;
+    }
+    if (txStartSem_) {
+      vSemaphoreDelete(txStartSem_);
+      txStartSem_ = nullptr;
+    }
+    if (txDoneSem_) {
+      vSemaphoreDelete(txDoneSem_);
+      txDoneSem_ = nullptr;
+    }
+    if (txBuf_) {
+      free(txBuf_);
+      txBuf_ = nullptr;
+    }
+    if (snapA_) {
+      free(snapA_);
+      snapA_ = nullptr;
+    }
+    if (snapB_) {
+      free(snapB_);
+      snapB_ = nullptr;
+    }
+    if (dmaBuf_[0]) {
+      free(dmaBuf_[0]);
+      dmaBuf_[0] = nullptr;
+    }
+    if (dmaBuf_[1]) {
+      free(dmaBuf_[1]);
+      dmaBuf_[1] = nullptr;
+    }
+  }
+
   static void txTaskEntry(void *arg) {
     static_cast<DisplayFastEngine *>(arg)->txLoop();
   }
@@ -301,7 +535,7 @@ private:
     if (!firstPreloaded) {
       memcpy(dmaBuf_[0], txBuf_ + (size_t)s0 * STRIP_PIXELS, STRIP_BYTES);
     }
-    if (!fastSpi_) {
+    if (!fastSpi_ && !fastSpiLo_) {
       for (uint8_t s = s0; s <= s1; s++) {
         const uint16_t y0 = (uint16_t)s * STRIP_H;
         const uint16_t y1 = y0 + STRIP_H - 1U;
@@ -313,23 +547,32 @@ private:
       return;
     }
 
+    spi_device_handle_t spi =
+        (fastSpiLo_ != nullptr &&
+         (lastDirtyStrips_ <= LO_EMI_MAX_STRIPS || !fastSpi_))
+            ? fastSpiLo_
+            : fastSpi_;
+
     const uint16_t y0 = (uint16_t)s0 * STRIP_H;
     const uint16_t y1 = (uint16_t)(s1 + 1U) * STRIP_H - 1U;
     amoled_->setAddrWindow(0, y0, W - 1, y1);
 
-    spi_transaction_ext_t trans[2] = {};
+    memset(trans_, 0, sizeof(trans_));
     uint8_t inFlight = 0;
     uint8_t slot = 0;
+    const TickType_t kSpiWait = pdMS_TO_TICKS(100);
 
     digitalWrite(csPin_, LOW);
-    trans[0].base.flags = SPI_TRANS_MODE_QIO;
-    trans[0].base.cmd = 0x32;
-    trans[0].base.addr = 0x002C00;
-    trans[0].base.tx_buffer = dmaBuf_[0];
-    trans[0].base.length = (size_t)STRIP_PIXELS * 16U;
-    if (spi_device_queue_trans(fastSpi_, &trans[0].base, portMAX_DELAY) ==
-        ESP_OK) {
+    trans_[0].base.flags = SPI_TRANS_MODE_QIO;
+    trans_[0].base.cmd = 0x32;
+    trans_[0].base.addr = 0x002C00;
+    trans_[0].base.tx_buffer = dmaBuf_[0];
+    trans_[0].base.length = (size_t)STRIP_PIXELS * 16U;
+    if (spi_device_queue_trans(spi, &trans_[0].base, kSpiWait) == ESP_OK) {
       inFlight = 1;
+    } else {
+      digitalWrite(csPin_, HIGH);
+      return;
     }
 
     for (uint8_t s = s0 + 1U; s <= s1; s++) {
@@ -337,38 +580,52 @@ private:
         slot ^= 1U;
         if (inFlight >= 2U) {
           spi_transaction_t *doneT = nullptr;
-          spi_device_get_trans_result(fastSpi_, &doneT, portMAX_DELAY);
+          if (spi_device_get_trans_result(spi, &doneT, kSpiWait) != ESP_OK)
+            break;
           inFlight--;
         }
       } else {
+        bool drainOk = true;
         while (inFlight > 0U) {
           spi_transaction_t *doneT = nullptr;
-          spi_device_get_trans_result(fastSpi_, &doneT, portMAX_DELAY);
+          if (spi_device_get_trans_result(spi, &doneT, kSpiWait) != ESP_OK) {
+            drainOk = false;
+            break;
+          }
           inFlight--;
         }
+        if (!drainOk)
+          break;
         slot = 0U;
       }
 
       memcpy(dmaBuf_[slot], txBuf_ + (size_t)s * STRIP_PIXELS, STRIP_BYTES);
-      memset(&trans[slot], 0, sizeof(spi_transaction_ext_t));
-      trans[slot].base.flags = SPI_TRANS_MODE_QIO | SPI_TRANS_VARIABLE_CMD |
-                               SPI_TRANS_VARIABLE_ADDR |
-                               SPI_TRANS_VARIABLE_DUMMY;
-      trans[slot].command_bits = 0;
-      trans[slot].address_bits = 0;
-      trans[slot].dummy_bits = 0;
-      trans[slot].base.tx_buffer = dmaBuf_[slot];
-      trans[slot].base.length = (size_t)STRIP_PIXELS * 16U;
-      if (spi_device_queue_trans(fastSpi_, &trans[slot].base, portMAX_DELAY) ==
-          ESP_OK) {
+      memset(&trans_[slot], 0, sizeof(spi_transaction_ext_t));
+      trans_[slot].base.flags = SPI_TRANS_MODE_QIO | SPI_TRANS_VARIABLE_CMD |
+                                SPI_TRANS_VARIABLE_ADDR |
+                                SPI_TRANS_VARIABLE_DUMMY;
+      trans_[slot].command_bits = 0;
+      trans_[slot].address_bits = 0;
+      trans_[slot].dummy_bits = 0;
+      trans_[slot].base.tx_buffer = dmaBuf_[slot];
+      trans_[slot].base.length = (size_t)STRIP_PIXELS * 16U;
+      if (spi_device_queue_trans(spi, &trans_[slot].base, kSpiWait) == ESP_OK) {
         inFlight++;
+      } else {
+        break;
       }
     }
 
+    // Drain every queued DMA transaction before releasing CS or reusing
+    // dmaBuf_/trans_ so SPI3 ISR can never touch freed/overwritten memory.
     while (inFlight > 0U) {
       spi_transaction_t *doneT = nullptr;
-      spi_device_get_trans_result(fastSpi_, &doneT, portMAX_DELAY);
-      inFlight--;
+      esp_err_t err = spi_device_get_trans_result(spi, &doneT, portMAX_DELAY);
+      if (err == ESP_OK) {
+        inFlight--;
+      } else if (err != ESP_ERR_TIMEOUT) {
+        break;
+      }
     }
     digitalWrite(csPin_, HIGH);
   }
@@ -377,27 +634,38 @@ private:
     for (;;) {
       xSemaphoreTake(txStartSem_, portMAX_DELAY);
       const uint8_t brt = pendingBrt_;
-      if (brt != curBrt_) {
-        curBrt_ = brt;
+      const uint64_t dirty = pendingDirtyMask_;
+      const bool deferBrtUntilAfterTx =
+          ((curBrt_ == 0xFFFFU || curBrt_ == 0U) && dirty != 0ULL);
+      if (!deferBrtUntilAfterTx && (uint16_t)brt != curBrt_) {
+        curBrt_ = (uint16_t)brt;
         amoled_->setBrightness(brt);
       }
-      const uint32_t dirty = pendingDirtyMask_;
-      if (dirty != 0U) {
-        const uint8_t firstStrip = (uint8_t)__builtin_ctz(dirty);
-        // Pre-copy first dirty strip to internal DMA SRAM before TE edge wakes us.
+      if (dirty != 0ULL) {
+        const uint8_t firstStrip = (uint8_t)__builtin_ctzll(dirty);
+        // Pre-copy first dirty strip to internal DMA SRAM before TE edge wakes
+        // us.
         memcpy(dmaBuf_[0], txBuf_ + (size_t)firstStrip * STRIP_PIXELS,
                STRIP_BYTES);
 
         const uint32_t nowUs = (uint32_t)micros();
+        const uint32_t lastBlankSnap = teLastBlankUs_;
+        const int32_t sinceSigned = (int32_t)(nowUs - lastBlankSnap);
+        const uint32_t sinceBlank =
+            (sinceSigned >= 0) ? (uint32_t)sinceSigned : 0U;
         const bool teAlive =
-            (tePin_ >= 0 && teBlankCount_ >= 4U &&
-             (uint32_t)(nowUs - teLastBlankUs_) < 80000UL);
-        if (teAlive && lastDirtyStrips_ >= 2U) {
-          const uint32_t sinceBlank = nowUs - teLastBlankUs_;
+            (tePin_ >= 0 && teBlankCount_ >= 4U && sinceBlank < 80000UL);
+        // Only wait for hardware TE VSync on large/full-screen updates and live
+        // finger slides (>=24 strips) so normal partial HUD updates never stall
+        // 16.7ms waiting for the next blanking edge.
+        if (teAlive && lastDirtyStrips_ >= 24U) {
           if (sinceBlank > 1200U && sinceBlank < 22000U) {
             const uint32_t tTe0 = (uint32_t)micros();
             ulTaskNotifyTake(pdTRUE, 0);
-            if ((uint32_t)(micros() - teLastBlankUs_) > 1200U) {
+            const uint32_t now2 = (uint32_t)micros();
+            const uint32_t lastBlank2 = teLastBlankUs_;
+            const int32_t since2 = (int32_t)(now2 - lastBlank2);
+            if (since2 > 1200) {
               ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(19));
             }
             lastTeWaitUs_ = (uint32_t)micros() - tTe0;
@@ -412,13 +680,13 @@ private:
         bool usedPreload = false;
         uint8_t s = firstStrip;
         while (s < STRIP_COUNT) {
-          if ((dirty & (1UL << s)) == 0U) {
+          if ((dirty & (1ULL << s)) == 0ULL) {
             s++;
             continue;
           }
           uint8_t s1 = s;
           while ((uint8_t)(s1 + 1U) < STRIP_COUNT &&
-                 (dirty & (1UL << (s1 + 1U))) != 0U) {
+                 (dirty & (1ULL << (s1 + 1U))) != 0ULL) {
             s1++;
           }
           const bool usePre = (!usedPreload && s == firstStrip);
@@ -431,6 +699,10 @@ private:
         lastTeWaitUs_ = 0;
         lastTxUs_ = 0;
       }
+      if (deferBrtUntilAfterTx && (uint16_t)brt != curBrt_) {
+        curBrt_ = (uint16_t)brt;
+        amoled_->setBrightness(brt);
+      }
       xSemaphoreGive(txDoneSem_);
     }
   }
@@ -440,7 +712,9 @@ private:
   int tePin_ = 18;
   bool teIsrAttached_ = false;
   uint8_t spiMhz_ = 0;
-  spi_device_handle_t fastSpi_ = nullptr;
+  spi_device_handle_t fastSpi_ = nullptr;   // 40 MHz (swipes / full frames)
+  spi_device_handle_t fastSpiLo_ = nullptr; // 16 MHz (low-EMI partial strips)
+  spi_transaction_ext_t trans_[2] = {};
   uint16_t *txBuf_ = nullptr;
   uint16_t *snapA_ = nullptr;
   uint16_t *snapB_ = nullptr;
@@ -448,9 +722,9 @@ private:
   SemaphoreHandle_t txStartSem_ = nullptr;
   SemaphoreHandle_t txDoneSem_ = nullptr;
   TaskHandle_t txTaskHandle_ = nullptr;
-  volatile uint32_t pendingDirtyMask_ = 0;
+  volatile uint64_t pendingDirtyMask_ = 0ULL;
   volatile uint8_t pendingBrt_ = 255;
-  volatile uint8_t curBrt_ = 255;
+  volatile uint16_t curBrt_ = 0xFFFFU;
   volatile uint32_t lastTxUs_ = 0;
   volatile uint32_t lastCmpUs_ = 0;
   volatile uint32_t lastWaitUs_ = 0;
@@ -470,7 +744,13 @@ private:
 void IRAM_ATTR displayFastTeIsr(void *arg) {
   DisplayFastEngine *self = static_cast<DisplayFastEngine *>(arg);
   const uint32_t nowUs = (uint32_t)esp_timer_get_time();
-  const int level = gpio_get_level((gpio_num_t)self->tePin_);
+  const int pin = self->tePin_;
+  const int level =
+      (pin >= 0 && pin < 32)
+          ? (int)((REG_READ(GPIO_IN_REG) >> pin) & 1U)
+          : ((pin >= 32 && pin < 54)
+                 ? (int)((REG_READ(GPIO_IN1_REG) >> (pin - 32)) & 1U)
+                 : 0);
   bool blankEnter = false;
   if (level != 0) {
     if (self->teLastFallUs_ != 0U) {

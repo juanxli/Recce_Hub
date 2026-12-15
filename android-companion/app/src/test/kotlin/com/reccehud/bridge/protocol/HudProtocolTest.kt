@@ -1,6 +1,7 @@
 package com.reccehud.bridge.protocol
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -69,6 +70,14 @@ class HudProtocolTest {
     assertTrue(tel.camRecording)
     assertEquals(CamProto.INSTA360, tel.camProto)
     assertEquals(42, tel.seq)
+
+    // Verify Free Stage code 3 decodes as StageType.DASH
+    val dashBytes = pkt.array().copyOf()
+    dashBytes[18] = (0x01 or (3 shl 5)).toByte()
+    val dashTel = HudProtocol.parseTelemetryPacket(dashBytes, nowMs = 1500L)
+    assertNotNull(dashTel)
+    assertEquals(StageType.DASH, dashTel!!.activeStageType)
+    assertEquals(StageType.DASH, HudProtocol.stageFor(dashTel).type)
   }
 
   @Test
@@ -109,6 +118,19 @@ class HudProtocolTest {
     assertEquals(CamProto.DJI_OSMO, mid.camProto)
     assertEquals(99, mid.seq)
 
+    // 29-byte extended telemetry with live HUD GPS (lat/lon/sats) + PutResult packet
+    val ext = ByteBuffer.allocate(29).order(ByteOrder.LITTLE_ENDIAN)
+    ext.put(buildV5(500))
+    ext.putInt(415700340) // 41.5700340
+    ext.putInt(22612210)  // 2.2612210
+    ext.put(14.toByte())
+    val extTel = HudProtocol.parseTelemetryPacket(ext.array(), nowMs = 3000L)!!
+    assertEquals(41.570034, extTel.gpsLat, 1e-6)
+    assertEquals(2.261221, extTel.gpsLon, 1e-6)
+    assertEquals(14, extTel.sats)
+    val putOk = HudProtocol.parseDataStreamPacket(byteArrayOf(0x06, 0x01)) as HudDataPacket.PutResult
+    assertTrue(putOk.ok)
+
     // Unsigned 16-bit max boundary (65,535 m -> signed Short -1 must decode as +65535.0f)
     val maxDist = HudProtocol.parseTelemetryPacket(buildV5(65535), nowMs = 2100L)
     assertNotNull(maxDist)
@@ -118,6 +140,54 @@ class HudProtocolTest {
     val zeroDist = HudProtocol.parseTelemetryPacket(buildV5(0), nowMs = 2200L)
     assertNotNull(zeroDist)
     assertEquals(0.0f, zeroDist!!.distMeters, 0.01f)
+  }
+
+  @Test
+  fun parseDataStreamPacket_decodesManifestChunksEofAndCrc16() {
+    val nameBytes = "STAGES.CSV".toByteArray(Charsets.US_ASCII)
+    val listEntryBuf = ByteBuffer.allocate(7 + nameBytes.size).order(ByteOrder.LITTLE_ENDIAN)
+    listEntryBuf.put(0x01)
+    listEntryBuf.put(3) // id=3
+    listEntryBuf.putInt(4096)
+    listEntryBuf.put(nameBytes.size.toByte())
+    listEntryBuf.put(nameBytes)
+    val entryPkt = HudProtocol.parseDataStreamPacket(listEntryBuf.array()) as? HudDataPacket.ListEntry
+    assertNotNull(entryPkt)
+    assertEquals(3, entryPkt!!.entry.id)
+    assertEquals("STAGES.CSV", entryPkt.entry.name)
+    assertEquals(4096, entryPkt.entry.sizeBytes)
+
+    val donePkt = HudProtocol.parseDataStreamPacket(byteArrayOf(0x02, 5)) as? HudDataPacket.ListDone
+    assertNotNull(donePkt)
+    assertEquals(5, donePkt!!.count)
+
+    val payload = "hello".toByteArray(Charsets.US_ASCII)
+    val chunkBuf = ByteBuffer.allocate(4 + payload.size).order(ByteOrder.LITTLE_ENDIAN)
+    chunkBuf.put(0x03)
+    chunkBuf.put(3)
+    chunkBuf.putShort(12)
+    chunkBuf.put(payload)
+    val chunkPkt = HudProtocol.parseDataStreamPacket(chunkBuf.array()) as? HudDataPacket.DataChunk
+    assertNotNull(chunkPkt)
+    assertEquals(3, chunkPkt!!.fileId)
+    assertEquals(12, chunkPkt.seq)
+    assertEquals("hello", String(chunkPkt.payload, Charsets.US_ASCII))
+
+    val crc = HudProtocol.crc16CcittStep(0xFFFF, payload)
+    val eofBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+    eofBuf.put(0x04)
+    eofBuf.put(3)
+    eofBuf.putInt(payload.size)
+    eofBuf.putShort(crc.toShort())
+    val eofPkt = HudProtocol.parseDataStreamPacket(eofBuf.array()) as? HudDataPacket.DataEof
+    assertNotNull(eofPkt)
+    assertEquals(payload.size, eofPkt!!.totalBytes)
+    assertEquals(crc, eofPkt.crc16)
+
+    val errPkt = HudProtocol.parseDataStreamPacket(byteArrayOf(0x05, 3, 2)) as? HudDataPacket.DataErr
+    assertNotNull(errPkt)
+    assertEquals(3, errPkt!!.fileId)
+    assertEquals(2, errPkt.errCode)
   }
 
   @Test
@@ -231,5 +301,67 @@ class HudProtocolTest {
     // 1-byte data payload has 0 complete 16-bit PCM samples -> null
     val oneByteData = buildTestWav(junkSize = -1, dataBytes = ByteArray(1))
     assertNull(HudProtocol.findWavDataChunk(oneByteData))
+  }
+
+  @Test
+  fun parseGnssDebugPacket_decodesFlagsDopsAndSatBars() {
+    val pkt = ByteBuffer.allocate(58 + 2 * 4).order(ByteOrder.LITTLE_ENDIAN).apply {
+      put('G'.code.toByte())
+      put('1'.code.toByte())
+      put((0x01 or 0x02 or 0x04 or 0x08 or 0x20 or (2 shl 6)).toByte()) // ublox, gpsOk, rawOk, 18Hz, utc, rate=2
+      put((3 or 0x40 or 0x80).toByte()) // 3D fix + friendsChaseLeader + friendsLocked
+      putShort(180)   // pvtHz = 18.0
+      putShort(85)    // hdop = 0.85
+      putShort(140)   // pdop = 1.40
+      putShort(110)   // vdop = 1.10
+      putShort(165)   // gdop = 1.65
+      putShort(75)    // hAcc = 0.75m
+      putShort(125)   // vAcc = 1.25m
+      putShort(42)    // sAcc = 0.42 kph
+      putShort(3125)  // alt = 312.5m
+      putShort(1845)  // heading = 184.5 deg
+      putShort(1234)  // velN = 12.34 m/s
+      putShort(-567)  // velE = -5.67 m/s
+      putShort(-12)   // velD = -0.12 m/s
+      putInt(4200)    // pvtCount
+      putInt(900)     // navSatCount
+      put(14.toByte()); put(19.toByte()) // used/trk
+      put(6.toByte()); put(8.toByte())   // gps
+      put(5.toByte()); put(6.toByte())   // gal
+      put(2.toByte()); put(3.toByte())   // bds
+      put(1.toByte()); put(2.toByte())   // glo
+      put(44.toByte()); put(34.toByte()) // cno max/avg
+      putShort(128)   // imuDynG = 1.28g
+      putShort(48)    // cep50 = 0.48m
+      putShort(112)   // r95 = 1.12m
+      put(3.toByte()) // baudIdx=3 -> 230400
+      put(2.toByte()) // 2 sat bars
+      // Bar 0: GPS SV12 C/N0 42 elev 55 used
+      put(0.toByte()); put(12.toByte()); put(42.toByte()); put((55 or 0x80).toByte())
+      // Bar 1: GAL SV24 C/N0 26 elev 18 unused
+      put(2.toByte()); put(24.toByte()); put(26.toByte()); put(18.toByte())
+    }.array()
+
+    val g = HudProtocol.parseGnssDebugPacket(pkt, nowMs = 999L)
+    assertNotNull(g)
+    g!!
+    assertTrue(g.ubloxOnline && g.gpsFixOk && g.rawFixOk && g.driveMode18Hz && g.utcValid)
+    assertFalse(g.drag25Mode)
+    assertEquals(2, g.rateMode)
+    assertEquals(3, g.fixType)
+    assertTrue(g.friendsLocked)
+    assertTrue(g.friendsChaseLeader)
+    assertEquals(18.0f, g.pvtHz, 0.05f)
+    assertEquals(0.85f, g.hdop, 0.01f)
+    assertEquals(0.75f, g.hAccM, 0.01f)
+    assertEquals(312.5f, g.altM, 0.1f)
+    assertEquals(-5.67f, g.velE, 0.01f)
+    assertEquals(230400, g.uartBaud)
+    assertEquals(0.48f, g.cep50M, 0.01f)
+    assertEquals(1.12f, g.r95M, 0.01f)
+    assertEquals(2, g.bars.size)
+    assertEquals(12, g.bars[0].svId)
+    assertTrue(g.bars[0].used)
+    assertFalse(g.bars[1].used)
   }
 }

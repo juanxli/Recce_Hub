@@ -1,0 +1,14 @@
+{
+  "active_driver": 0,
+  "active_stint": 1,
+  "drivers": [
+    {"name": "JUAN", "tag": "JUA", "stint": 1, "valid_laps": 0, "best_lap": 0.0},
+    {"name": "DRIVER 2", "tag": "DR2", "stint": 1, "valid_laps": 0, "best_lap": 0.0},
+    {"name": "DRIVER 3", "tag": "DR3", "stint": 1, "valid_laps": 0, "best_lap": 0.0},
+    {"name": "DRIVER 4", "tag": "DR4", "stint": 1, "valid_laps": 0, "best_lap": 0.0},
+    {"name": "DRIVER 5", "tag": "DR5", "stint": 1, "valid_laps": 0, "best_lap": 0.0},
+    {"name": "DRIVER 6", "tag": "DR6", "stint": 1, "valid_laps": 0, "best_lap": 0.0},
+    {"name": "DRIVER 7", "tag": "DR7", "stint": 1, "valid_laps": 0, "best_lap": 0.0},
+    {"name": "DRIVER 8", "tag": "DR8", "stint": 1, "valid_laps": 0, "best_lap": 0.0}
+  ]
+}
