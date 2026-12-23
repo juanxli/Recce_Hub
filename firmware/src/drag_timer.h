@@ -5,6 +5,7 @@
 #include <LovyanGFX.hpp>
 #include <esp_timer.h>
 #include <math.h>
+#include <atomic>
 #include "hud_types.h"
 #include "hud_logic_pure.h"
 #include "hud_i18n.h"
@@ -28,6 +29,8 @@ void showHudSevereAlert(const char *title, const char *subtitle,
 void dismissHudSevereAlert();
 #endif
 
+#ifndef HUD_REF_TRACE_PT_DEFINED
+#define HUD_REF_TRACE_PT_DEFINED
 struct RefTracePt {
   float distM;
   float timeSec;
@@ -35,6 +38,7 @@ struct RefTracePt {
   double lat;
   double lon;
 };
+#endif
 
 class DragTimer {
 public:
@@ -50,15 +54,51 @@ public:
     S.drag.treeType = savedTree;
     S.drag.rollout1FtOn = savedRollout;
     S.timeslipOpen = false;
+    for (int i = 0; i < 5; i++)
+      S.splitTimes[i] = 0.0f;
+    S.deltaSec = 0.0f;
+    S.topSpeedKph = 0.0f;
     prevDistM_ = 0.0f;
     prevElapsed_ = 0.0f;
     prevSpeedKph_ = 0.0f;
     greenUs_ = 0;
     launchCaptured_ = false;
+    gnssDropout_ = false;
+    gnssLostSec_ = 0.0f;
+    clearRedFoulFlash();
     portENTER_CRITICAL(&hudFastMux());
     S.pendingSyncTag[0] = '\0';
     S.imuLaunchUs = 0;
     portEXIT_CRITICAL(&hudFastMux());
+    S.runStartUs = 0;
+  }
+
+  bool isLaunchCaptured() const { return launchCaptured_; }
+
+  void triggerRedFoulFlash(uint32_t nowMs, uint32_t durMs = 1200UL) {
+    redFoulExpireMs_.store(nowMs + durMs, std::memory_order_release);
+    redFoulFlash_.store(true, std::memory_order_release);
+  }
+
+  void clearRedFoulFlash() {
+    redFoulFlash_.store(false, std::memory_order_release);
+    redFoulExpireMs_.store(0, std::memory_order_release);
+  }
+
+  bool isRedFoulFlashActive(uint32_t nowMs) const {
+    if (!redFoulFlash_.load(std::memory_order_acquire))
+      return false;
+    const uint32_t expMs = redFoulExpireMs_.load(std::memory_order_acquire);
+    return (int32_t)(expMs - nowMs) > 0;
+  }
+
+  void tickRedFoulFlash(uint32_t nowMs) {
+    if (redFoulFlash_.load(std::memory_order_acquire)) {
+      const uint32_t expMs = redFoulExpireMs_.load(std::memory_order_acquire);
+      if ((int32_t)(nowMs - expMs) >= 0) {
+        redFoulFlash_.store(false, std::memory_order_release);
+      }
+    }
   }
 
   void armTree() {
@@ -73,6 +113,7 @@ public:
     S.runState = STATE_STAGING_COUNTDOWN;
     S.distMeters = 0.0f;
     S.elapsedSec = 0.0f;
+    S.runStartUs = 0;
     if (S.demoSimOn) {
       S.speedKph = 0.0f;
       S.gear = 1;
@@ -119,6 +160,7 @@ public:
     S.runState = STATE_RUNNING;
     S.drag.stage = DRAG_RUNNING;
     S.elapsedSec = 0.0f;
+    S.runStartUs = esp_timer_get_time();
     S.distMeters = 0.0f;
     prevDistM_ = 0.0f;
     prevElapsed_ = 0.0f;
@@ -132,11 +174,11 @@ public:
       S.drag.hasReaction = true;
       S.drag.reactionTime = -earlySec;
       launchCaptured_ = true;
+      triggerRedFoulFlash(millis(), 1200UL);
       AudioEngine::instance().triggerUrgentFalseStart();
-      showHudSevereAlert(S.uiLang == LANG_ES ? "SALIDA NULA" : "RED LIGHT FOUL",
-                         S.uiLang == LANG_ES ? "SALIDA ANTICIPADA (ROJA)"
-                                             : "FALSE START DETECTED",
-                         COLOR_RED, 2000UL, SEVERE_ICON_WARN);
+      showHudToast(S.uiLang == LANG_ES ? "SALIDA NULA (ROJA)"
+                                       : "RED LIGHT FOUL",
+                   COLOR_RED, 1800);
       hudNotifyCamEvent(CAM_EVT_FOUL_LAUNCH);
     } else {
       S.drag.greenLit = true;
@@ -184,6 +226,7 @@ public:
     S.drag.startAltM = S.gpsAltM;
     S.drag.launchImuOffsetSec = leadSec;
     S.elapsedSec = leadSec;
+    S.runStartUs = nowUs - (int64_t)llround((double)leadSec * 1000000.0);
     S.distMeters = 0.0f;
     prevDistM_ = 0.0f;
     prevElapsed_ = leadSec;
@@ -284,6 +327,7 @@ public:
       if (S.demoSimOn) {
         S.drag.hasReaction = true;
         S.drag.reactionTime = 0.072f + (float)(esp_random() % 65) / 1000.0f;
+        S.runStartUs = esp_timer_get_time();
         launchCaptured_ = true;
       } else if (realMove) {
         int64_t imuLaunchUs = 0;
@@ -307,11 +351,13 @@ public:
             hud_pure::estimateImuLaunchLeadSec(imuLaunchUs, nowUs);
         S.drag.launchImuOffsetSec = leadSec;
         S.elapsedSec = leadSec;
+        S.runStartUs = nowUs - (int64_t)llround((double)leadSec * 1000000.0);
         S.drag.runUsedLiveGnss = S.gpsFixOk;
         launchCaptured_ = true;
       } else {
         S.drag.hasReaction = false;
         S.drag.reactionTime = 0.0f;
+        S.runStartUs = 0;
         launchCaptured_ = false;
 #if !HUD_TESTING_DISABLE_ERRORS
         if (!S.gpsFixOk && !S.obdOk) {
@@ -324,12 +370,15 @@ public:
     }
   }
 
-  void stepRunning(float dt) {
-    (void)dt;
+  void stepRunning(float dt, bool velFusionInit = false) {
+    const float safeDt = (isfinite(dt) && dt > 0.0f) ? min(dt, 0.25f) : 0.0f;
+    const float trapSpdKph =
+        (!S.demoSimOn && S.gpsFixOk && velFusionInit) ? S.fusedSpeedKph
+                                                      : S.speedKph;
     const StageDef st = hudResolveStage(S);
     float targetDistM = st.lengthKm * 1000.0f;
 
-    if (!launchCaptured_ && (S.speedKph >= 2.5f || S.longG <= -0.20f)) {
+    if (!launchCaptured_ && (trapSpdKph >= 2.5f || S.longG <= -0.20f)) {
       int64_t imuLaunchUs = 0;
       portENTER_CRITICAL(&hudFastMux());
       imuLaunchUs = S.imuLaunchUs;
@@ -352,20 +401,42 @@ public:
           (!S.demoSimOn)
               ? hud_pure::estimateImuLaunchLeadSec(imuLaunchUs, nowUs)
               : 0.0f;
+      S.drag.startAltM = S.gpsAltM;
       S.drag.launchImuOffsetSec = leadSec;
       S.elapsedSec = leadSec;
+      S.runStartUs = nowUs - (int64_t)llround((double)leadSec * 1000000.0);
       S.drag.runUsedLiveGnss = (!S.demoSimOn && S.gpsFixOk);
     }
     if (!launchCaptured_) {
       S.elapsedSec = 0.0f;
+      S.runStartUs = 0;
       S.distMeters = 0.0f;
       prevDistM_ = 0.0f;
       prevElapsed_ = 0.0f;
       prevSpeedKph_ = 0.0f;
       return;
     }
-    if (!S.demoSimOn && S.gpsFixOk) {
-      S.drag.runUsedLiveGnss = true;
+    if (!S.demoSimOn) {
+      if (S.gpsFixOk) {
+        S.drag.runUsedLiveGnss = true;
+        gnssLostSec_ = 0.0f;
+      } else {
+        gnssDropout_ = true;
+        if (S.drag.runUsedLiveGnss || !S.obdOk) {
+          gnssLostSec_ += safeDt;
+        }
+      }
+    }
+    if ((!S.demoSimOn && gnssLostSec_ > 3.0f) || S.elapsedSec > 60.0f) {
+      const bool gpsAbort = (!S.demoSimOn && gnssLostSec_ > 3.0f);
+      const char *abortMsg =
+          gpsAbort
+              ? (S.uiLang == LANG_ES ? "DRAG ABORTADO · SIN GPS"
+                                     : "DRAG ABORTED · GPS LOST")
+              : (S.uiLang == LANG_ES ? "DRAG ABORTADO · >60s"
+                                     : "DRAG ABORTED · >60s");
+      stopActiveStageRunLocked(abortMsg, true);
+      return;
     }
 
     auto interpTimeAtDist = [&](float d) -> float {
@@ -374,13 +445,13 @@ public:
     };
 
     auto interpSpeedAtDist = [&](float d) -> float {
-      return hud_pure::interpLinearClamped(prevSpeedKph_, S.speedKph,
+      return hud_pure::interpLinearClamped(prevSpeedKph_, trapSpdKph,
                                            prevDistM_, S.distMeters, d, 0.001f);
     };
 
     auto interpTimeAtSpeed = [&](float targetKph) -> float {
       return hud_pure::interpLinearClamped(prevElapsed_, S.elapsedSec,
-                                           prevSpeedKph_, S.speedKph, targetKph,
+                                           prevSpeedKph_, trapSpdKph, targetKph,
                                            0.01f);
     };
 
@@ -391,21 +462,21 @@ public:
     const bool use1Ft = S.drag.rollout1FtOn;
     const float rollSec = S.drag.rolloutSec;
 
-    if (S.drag.t0_60kph <= 0.0f && S.speedKph >= 60.0f) {
+    if (S.drag.t0_60kph <= 0.0f && trapSpdKph >= 60.0f) {
       S.drag.t0_60kph = hud_pure::applyOneFootRollout(interpTimeAtSpeed(60.0f),
                                                       rollSec, use1Ft);
     }
-    if (S.drag.t0_60mph <= 0.0f && S.speedKph >= 96.56064f) {
+    if (S.drag.t0_60mph <= 0.0f && trapSpdKph >= 96.56064f) {
       S.drag.t0_60mph = hud_pure::applyOneFootRollout(
           interpTimeAtSpeed(96.56064f), rollSec, use1Ft);
     }
-    if (S.drag.t0_100kph <= 0.0f && S.speedKph >= 100.0f) {
+    if (S.drag.t0_100kph <= 0.0f && trapSpdKph >= 100.0f) {
       float raw100 = interpTimeAtSpeed(100.0f);
       S.drag.t100StartSec = raw100;
       S.drag.t0_100kph = hud_pure::applyOneFootRollout(raw100, rollSec, use1Ft);
     }
     if (S.drag.t100_200kph <= 0.0f && S.drag.t100StartSec > 0.0f &&
-        S.speedKph >= 200.0f) {
+        trapSpdKph >= 200.0f) {
       float t200 = interpTimeAtSpeed(200.0f);
       S.drag.t100_200kph = max(0.1f, t200 - S.drag.t100StartSec);
     }
@@ -464,17 +535,19 @@ public:
           gpsFinishHit ? S.elapsedSec : interpTimeAtDist(finDistM);
       S.drag.tQuarter =
           hud_pure::applyOneFootRollout(rawFinishSec, rollSec, use1Ft);
-      S.drag.trapKph = gpsFinishHit ? S.speedKph : interpSpeedAtDist(finDistM);
+      S.drag.trapKph = gpsFinishHit ? trapSpdKph : interpSpeedAtDist(finDistM);
       if (maxSplits > 0) {
         S.splitTimes[maxSplits - 1] = S.drag.tQuarter;
       }
       S.elapsedSec = S.drag.tQuarter;
       S.distMeters = finDistM;
       if (!S.demoSimOn) {
-        S.drag.slopeValid = hud_pure::evalDragSlopeValidity(
+        const bool slopeOk = hud_pure::evalDragSlopeValidity(
             S.drag.startAltM, S.gpsAltM, finDistM,
-            S.drag.runUsedLiveGnss || S.gpsFixOk, S.drag.falseStart,
-            S.gnssRaw.vAccM, S.drag.slopePct, S.drag.elevDeltaM);
+            (S.drag.runUsedLiveGnss || S.gpsFixOk) && !gnssDropout_,
+            S.drag.falseStart, S.gnssRaw.vAccM, S.drag.slopePct,
+            S.drag.elevDeltaM);
+        S.drag.slopeValid = slopeOk && !gnssDropout_;
       } else {
         S.drag.slopePct = -0.15f;
         S.drag.elevDeltaM = -0.0015f * finDistM;
@@ -493,11 +566,56 @@ public:
       AudioEngine::instance().enqueueCue(CUE_FINISH, false);
       hudNotifyCamEvent(CAM_EVT_FINISH);
       hudStopTelemetryLog();
+      {
+        CompletedStageSummary stg = {};
+        uint8_t dIdx = S.activeDriverIdx % MAX_DRIVER_PROFILES;
+        const char *stgLabel =
+            (S.stageIdx == 0 && S.activeTrackName[0] &&
+             strcmp(S.activeTrackName, "FREE TRACK") != 0)
+                ? S.activeTrackName
+                : st.name;
+        snprintf(stg.stageName, sizeof(stg.stageName), "%s",
+                 stgLabel ? stgLabel : "DRAG STRIP");
+        snprintf(stg.mode, sizeof(stg.mode), "%s", "DRAG");
+        snprintf(stg.driverName, sizeof(stg.driverName), "%s",
+                 S.drivers[dIdx].name);
+        snprintf(stg.driverTag, sizeof(stg.driverTag), "%s",
+                 S.drivers[dIdx].tag);
+        if (S.utcValid && S.utcYear >= 2020) {
+          snprintf(stg.dateStr, sizeof(stg.dateStr), "%04u-%02u-%02u",
+                   (unsigned)(S.utcYear % 10000U),
+                   (unsigned)(S.utcMonth % 100U), (unsigned)(S.utcDay % 100U));
+          snprintf(stg.timestamp, sizeof(stg.timestamp),
+                   "%04u-%02u-%02uT%02u:%02u:%02uZ",
+                   (unsigned)(S.utcYear % 10000U),
+                   (unsigned)(S.utcMonth % 100U), (unsigned)(S.utcDay % 100U),
+                   (unsigned)(S.utcHour % 100U), (unsigned)(S.utcMin % 100U),
+                   (unsigned)(S.utcSec % 100U));
+        } else {
+          snprintf(stg.dateStr, sizeof(stg.dateStr), "1970-01-01");
+          snprintf(stg.timestamp, sizeof(stg.timestamp), "BOOT+%lus",
+                   (unsigned long)(millis() / 1000UL));
+        }
+        stg.lengthKm = max(0.01f, finDistM / 1000.0f);
+        stg.runSec = S.drag.tQuarter;
+        stg.targetSec = st.targetSec;
+        stg.deltaSec = S.lastFinishDelta;
+        for (int k = 0; k < 4; k++)
+          stg.splits[k] = S.splitTimes[k];
+        stg.avgSpeedKph = (S.drag.tQuarter > 0.1f)
+                              ? ((finDistM / S.drag.tQuarter) * 3.6f)
+                              : S.avgSpeedKph;
+        stg.topSpeedKph = max(S.topSpeedKph, S.drag.trapKph);
+        stg.maxLatG = S.peakLatMaxG;
+        stg.maxLonG = max(max(S.peakAccelG, S.peakBrakeG), S.drag.peakLaunchG);
+        stg.hdop = S.hdop;
+        TrackSessionManager::instance().enqueueCompletedStage(stg);
+      }
     }
 
     prevDistM_ = S.distMeters;
     prevElapsed_ = S.elapsedSec;
-    prevSpeedKph_ = S.speedKph;
+    prevSpeedKph_ = trapSpdKph;
   }
 
   static void renderTreeOverlay(LGFX_Sprite &c, const HUDState &st = S) {
@@ -630,6 +748,15 @@ public:
                     COLOR_BG, nc(COLOR_EMERALD), 1);
       hudDrawAaText(c, hudPickFitFont(FONT_UI_MD, t2, 224), t2, 467, 224,
                     COLOR_BG, nc(COLOR_EMERALD), 1);
+    } else if (st.drag.redLit) {
+      const char *t1 = isEs ? "SALIDA NULA" : "RED FOUL";
+      snprintf(buf, sizeof(buf), "%+.3fs", st.drag.reactionTime);
+      c.fillRoundRect(348, 160, 238, 100, 10, nc(COLOR_RED));
+      c.drawRoundRect(348, 160, 238, 100, 10, nc(COLOR_WHITE));
+      hudDrawAaText(c, hudPickFitFont(FONT_UI_XL, t1, 224), t1, 467, 178,
+                    nc(COLOR_WHITE), nc(COLOR_RED), 1);
+      hudDrawAaText(c, hudPickFitFont(FONT_UI_MD, buf, 224), buf, 467, 224,
+                    nc(COLOR_WHITE), nc(COLOR_RED), 1);
     } else {
       const char *t1 = hudTr(STR_DT_WATCH_TREE, lang);
       const char *t2 = hudTr(STR_DT_EARLY_FOUL, lang);
@@ -845,6 +972,10 @@ private:
   float prevSpeedKph_ = 0.0f;
   int64_t greenUs_ = 0;
   bool launchCaptured_ = false;
+  bool gnssDropout_ = false;
+  float gnssLostSec_ = 0.0f;
+  std::atomic<bool> redFoulFlash_{false};
+  std::atomic<uint32_t> redFoulExpireMs_{0};
 };
 
 // ============================================================================
@@ -931,8 +1062,16 @@ public:
     S.track.stint = STINT_HOT;
     S.track.pitLimiterOn = false;
     S.track.inPitLane = false;
+    S.track.onMainTrack = false;
     S.track.pitSpeedLimitKph = trk.pitSpeedKph;
     pitGateCooldownSec_ = 0.0f;
+    onTrackSec_ = 0.0f;
+    onTrackDistM_ = 0.0f;
+    pitCorridorSec_ = 0.0f;
+    pitExitClearSec_ = 0.0f;
+    pitExitArmedForSf_ = false;
+    pitExitArmedDistM_ = 0.0f;
+    lastSurf_ = {};
     S.track.lapHoldSec = 0.0f;
     S.track.lapHoldKind = 0;
     S.track.brakeBoardActive = false;
@@ -983,10 +1122,52 @@ public:
       } else {
         seedSyntheticReference(st, S.track.bestLapSec);
       }
+    } else if (st.type == TYPE_TRACK) {
+      if (!tryLoadPersistedReference(trk.id, S.trackReverseDir) &&
+          S.track.bestLapSec > 2.0f) {
+        refLapLenM_ = ((trk.lengthKm > 0.05f && stageIdx == 0) ? trk.lengthKm
+                                                               : st.lengthKm) *
+                      1000.0f;
+        seedSyntheticReference(st, S.track.bestLapSec);
+      }
     }
   }
 
-  void resetLapRun() {
+  bool tryLoadPersistedReference(const char *trackId, bool reverseDir) {
+    if (!trackId || !trackId[0] || !refTrace_ || traceCap_ < 2U)
+      return false;
+    size_t loadedCnt = 0U;
+    float loadedLenM = 0.0f;
+    float loadedSec = 0.0f;
+    if (!TrackSessionManager::instance().copyPersistedTrackRef(
+            trackId, reverseDir, refTrace_, traceCap_, loadedCnt, loadedLenM,
+            loadedSec) ||
+        loadedCnt < 2U || loadedSec <= 2.0f) {
+      return false;
+    }
+    refCount_ = loadedCnt;
+    refLapLenM_ = loadedLenM;
+    refLapTimeSec_ = loadedSec;
+    hasRealRef_ = true;
+    if (overallRefTrace_ && ovCap_ >= loadedCnt) {
+      memcpy(overallRefTrace_, refTrace_, loadedCnt * sizeof(RefTracePt));
+      overallRefCount_ = loadedCnt;
+      overallRefLapLenM_ = loadedLenM;
+      overallRefLapTimeSec_ = loadedSec;
+    }
+    if (S.track.overallBestLapSec <= 0.0f ||
+        loadedSec < S.track.overallBestLapSec) {
+      S.track.overallBestLapSec = loadedSec;
+    }
+    if (S.track.bestLapSec <= 0.0f) {
+      S.track.bestLapSec = loadedSec;
+      seedBestSectorsFromRef(loadedSec);
+    }
+    S.track.predLapSec = S.track.bestLapSec;
+    return true;
+  }
+
+  void resetLapRun(bool forceOutlap = false) {
     S.track.lastCrossedIdx = -1;
     S.track.brakeBoardActive = false;
     S.track.inCorner = false;
@@ -1001,7 +1182,7 @@ public:
     S.track.lapMaxLonG = 0.0f;
     S.track.lapHdopSum = 0.0f;
     S.track.lapHdopCnt = 0;
-    S.track.curLapFlag = S.track.inPitLane
+    S.track.curLapFlag = (forceOutlap || S.track.inPitLane)
                              ? LAP_OUTLAP
                              : (S.track.pitLimiterOn ? LAP_INLAP : LAP_VALID);
     cornerVminDist_ = 0.0f;
@@ -1038,10 +1219,18 @@ public:
     refLapLenM_ = 0.0f;
     refLapTimeSec_ = 0.0f;
     prevLapSec_ = 0.0f;
+    S.deltaSec = 0.0f;
     for (int m = 0; m < 12; m++) {
       bestMicroSec_[m] = 0.0f;
       hasBestMicro_[m] = false;
     }
+  }
+
+  void clearAllReferences() {
+    clearDriverReference();
+    overallRefCount_ = 0;
+    overallRefLapLenM_ = 0.0f;
+    overallRefLapTimeSec_ = 0.0f;
   }
 
   void toggleStint() {
@@ -1062,6 +1251,8 @@ public:
       resetSessionForStage(S.stageIdx);
     }
     S.runState = STATE_RUNNING;
+    S.elapsedSec = 0.0f;
+    S.runStartUs = esp_timer_get_time();
     // Place car 155m before Turn 3 Hairpin braking point (matches
     // F1_TURN_STEP_M * 2 + 160 = 520m)
     float brakePointM = 2.0f * 180.0f + 160.0f;
@@ -1120,8 +1311,33 @@ public:
       }
     }
   }
+  // Continuously tracks pit-lane corridor, pit-in/pit-out gates, and main-track
+  // approach while STATE_IDLE so booting in pits/paddock or coming from off-track
+  // is handled identically to a live racetrack timing system.
+  void updateIdleTrackContext(float dt, double prevLat, double prevLon,
+                              double curLat, double curLon, bool gpsValid,
+                              bool newGnssEpoch, float gnssDtSec, float hAccM,
+                              float speedKph) {
+    if (sfCooldownSec_ > 0.0f) {
+      sfCooldownSec_ = max(0.0f, sfCooldownSec_ - dt);
+    }
+    if (pitGateCooldownSec_ > 0.0f) {
+      pitGateCooldownSec_ = max(0.0f, pitGateCooldownSec_ - dt);
+    }
+    const bool gateFixOk = gpsValid && newGnssEpoch && !S.demoSimOn &&
+                           (hAccM <= 0.0f || hAccM <= 12.0f);
+    if (!gateFixOk)
+      return;
+    const TrackGateSpec trk = TrackSessionManager::instance().getActiveTrack();
+    const float segDt =
+        (gnssDtSec >= 0.01f && gnssDtSec <= 0.50f) ? gnssDtSec : dt;
+    updateSurfaceAndPitState(trk, prevLat, prevLon, curLat, curLon, segDt,
+                             speedKph, false);
+  }
+
   // Hot Lap Mode: called in STATE_IDLE (Track + STINT_HOT) to auto-start a
-  // flying lap the instant the car crosses the S/F line at speed.
+  // flying lap the instant the car crosses the S/F line at speed ON TRACK and
+  // heading FORWARD (never from pit lane, backwards, or straight off-track).
   bool checkHotLapAutoStart(float dt, double prevLat, double prevLon,
                             double curLat, double curLon, bool gpsValid,
                             bool newGnssEpoch, float gnssDtSec, float hAccM,
@@ -1129,24 +1345,41 @@ public:
     outOverS = 0.0f;
     outOverM = 0.0f;
     if (sfCooldownSec_ > 0.0f) {
-      sfCooldownSec_ = max(0.0f, sfCooldownSec_ - dt);
       return false;
     }
     const bool gateFixOk = gpsValid && newGnssEpoch && !S.demoSimOn &&
-                           (hAccM <= 0.0f || hAccM <= 6.0f);
+                           (hAccM <= 0.0f || hAccM <= 12.0f);
     if (!gateFixOk || speedKph < 15.0f)
       return false;
 
     const TrackGateSpec trk = TrackSessionManager::instance().getActiveTrack();
     const float segDt =
         (gnssDtSec >= 0.01f && gnssDtSec <= 0.50f) ? gnssDtSec : dt;
+    const float carHeadDeg =
+        S.poseFusedOk ? S.fusedHeadingDeg : S.gpsHeadingDeg;
 
     if (trk.sf.valid) {
       const hud_pure::GateLine2D effSf =
           S.trackReverseDir ? flipGate180(trk.sf) : trk.sf;
+      const float sfExtraW =
+          (!S.track.inPitLane && !lastSurf_.inPitCorridor)
+              ? constrain(1.5f + 0.8f * max(0.0f, hAccM - 1.0f), 1.5f, 5.5f)
+              : 0.0f;
       float crossT = segDt, frac = 1.0f;
       if (hud_pure::checkGateCrossing2D(prevLat, prevLon, 0.0f, curLat, curLon,
-                                        segDt, effSf, crossT, frac)) {
+                                        segDt, effSf, crossT, frac, sfExtraW)) {
+        const hud_pure::SfCrossingDecision dec =
+            hud_pure::evaluateStartFinishCrossing(
+                S.track.inPitLane, lastSurf_, speedKph, effSf.hasHeading,
+                carHeadDeg, effSf.headingDeg, true, false, false, onTrackDistM_,
+                onTrackSec_, 0.0f, 0.0f, trk.lengthKm * 1000.0f,
+                trk.validGpsSectorCount > 0, -1, pitExitArmedForSf_,
+                max(0.0f, hAccM));
+        if (dec != hud_pure::SF_START_OR_FINISH) {
+          return false;
+        }
+        pitExitArmedForSf_ = false;
+        pitExitArmedDistM_ = 0.0f;
         outOverS = max(0.0f, segDt - crossT);
         outOverM = outOverS * max(2.0f, speedKph / 3.6f);
         return true;
@@ -1155,7 +1388,8 @@ public:
     }
 
     // Fallback for Free Track custom S/F radius gate (no 2D line loaded)
-    if (S.stageIdx == 0 && !S.freeGateSeparated && S.customGateValid[0]) {
+    if (S.stageIdx == 0 && !S.freeGateSeparated && S.customGateValid[0] &&
+        !S.track.inPitLane && !lastSurf_.inPitCorridor) {
       const float dGate =
           hudGpsDistMeters(curLat, curLon, S.customLat[0], S.customLon[0]);
       if (dGate > 35.0f) {
@@ -1191,7 +1425,8 @@ public:
   void stepWithGnss(float dt, double prevLat, double prevLon, double curLat,
                     double curLon, bool gpsValid, float hdop,
                     bool customGateHit = false, bool newGnssEpoch = true,
-                    float gnssDtSec = -1.0f, float hAccM = 0.0f) {
+                    float gnssDtSec = -1.0f, float hAccM = 0.0f,
+                    bool trackLimSettled = true, float poseStdM = 0.0f) {
     const StageDef st = hudResolveStage(S);
     if (st.type != TYPE_TRACK)
       return;
@@ -1258,8 +1493,14 @@ public:
                                                           : st.lengthKm) *
                1000.0f);
 
+    const bool useFusedTrace =
+        !S.demoSimOn && S.poseFusedOk &&
+        !hud_pure::isNullIslandCoord(S.fusedLat, S.fusedLon);
+    const double traceLat = useFusedTrace ? S.fusedLat : curLat;
+    const double traceLon = useFusedTrace ? S.fusedLon : curLon;
+
     // 1. Record current lap trace into PSRAM with adaptive ~2.5m spacing +
-    // lat/lon
+    // fused lat/lon
     const float sampleStepM =
         (traceCap_ > 64U) ? max(2.5f, stageLenM / (float)(traceCap_ - 32U))
                           : 5.0f;
@@ -1267,8 +1508,8 @@ public:
         (curCount_ == 0 || (S.distMeters - lastSampleDist_) >= sampleStepM)) {
       lastSampleDist_ = S.distMeters;
       curTrace_[curCount_++] = {S.distMeters, S.elapsedSec, liveSpdKph,
-                                (gpsValid && !S.demoSimOn) ? curLat : 0.0,
-                                (gpsValid && !S.demoSimOn) ? curLon : 0.0};
+                                (gpsValid && !S.demoSimOn) ? traceLat : 0.0,
+                                (gpsValid && !S.demoSimOn) ? traceLon : 0.0};
     }
 
     // 2. Spatial GPS-projected delta + 200 Hz IMU-Kalman inter-epoch prediction
@@ -1277,11 +1518,11 @@ public:
       refMatchIdx_ = 0;
       hasSpatialMatch_ = false;
     }
-    if (hasBaseline && (S.gpsFixOk || S.demoSimOn)) {
+    if (hasBaseline && (S.gpsFixOk || S.drActive || S.poseFusedOk || S.demoSimOn)) {
       if (gpsValid && newGnssEpoch && !S.demoSimOn) {
         float mRefT = 0.0f, mRefSpd = 0.0f, mRefDist = 0.0f;
         if (hud_pure::matchSpatialRefTrace(
-                curLat, curLon, activeRef, activeRefCount, refMatchIdx_,
+                traceLat, traceLon, activeRef, activeRefCount, refMatchIdx_,
                 S.distMeters, 25.0f, mRefT, mRefSpd, mRefDist)) {
           refProgressDistM_ = mRefDist;
           hasSpatialMatch_ = true;
@@ -1339,27 +1580,32 @@ public:
     // 4. 12 Micro-Sectors & S1/S2/S3 Sector Timing (explicit TrackGateSpec
     // gates OR 1/3-2/3 fallback)
     auto scoreSector = [&](int idx, float crossElapsed) {
+      const bool prevSplitCrossed =
+          (idx == 0) || (S.splitTimes[idx - 1] > 0.0f);
       S.track.lastCrossedIdx = idx;
-      float prevCum = (idx == 0) ? 0.0f : S.splitTimes[idx - 1];
-      if (prevCum <= 0.0f && idx > 0 && S.track.bestLapSec > 0.0f)
-        prevCum = S.track.bestLapSec * ((float)idx / 3.0f);
       S.splitTimes[idx] = crossElapsed;
+      if (!prevSplitCrossed) {
+        S.track.curSec[idx] = 0.0f;
+        S.track.curSecState[idx] = 0;
+        return;
+      }
+      float prevCum = (idx == 0) ? 0.0f : S.splitTimes[idx - 1];
       float secDur = max(0.5f, crossElapsed - prevCum);
       S.track.curSec[idx] = secDur;
 
+      // Read-only live HUD scoring; bestSec / overallBestSec are committed only
+      // inside applyCompletedLapToStateLocked() when lap.flag == LAP_VALID.
       bool isValid = (S.track.curLapFlag == LAP_VALID);
       bool beatOverall = (S.track.overallBestSec[idx] <= 0.0f ||
                           secDur < S.track.overallBestSec[idx] - 0.02f);
       bool beatDriver = (S.track.bestSec[idx] <= 0.0f ||
                          secDur < S.track.bestSec[idx] - 0.02f);
-      if (isValid && beatDriver)
-        S.track.bestSec[idx] = secDur;
       if (isValid && beatOverall) {
-        S.track.overallBestSec[idx] = secDur;
         S.track.curSecState[idx] = 2; // Purple (overall sector record)
         showHudToast(hudTr(STR_TOAST_PURPLE_SEC, S.uiLang), COLOR_PURPLE, 1100);
-      } else if (beatDriver || (S.track.bestSec[idx] > 0.0f &&
-                                secDur <= S.track.bestSec[idx] + 0.25f)) {
+      } else if (isValid && (beatDriver ||
+                             (S.track.bestSec[idx] > 0.0f &&
+                              secDur <= S.track.bestSec[idx] + 0.25f))) {
         S.track.curSecState[idx] = 1; // Green (driver best / fast)
       } else {
         S.track.curSecState[idx] = 3; // Amber
@@ -1369,104 +1615,70 @@ public:
     const float segDt =
         (gnssDtSec >= 0.01f && gnssDtSec <= 0.50f) ? gnssDtSec : dt;
     const bool gateFixOk = gpsValid && newGnssEpoch && !S.demoSimOn &&
-                           (hAccM <= 0.0f || hAccM <= 6.0f);
-    // 4.0 Pit-In / Pit-Out Gate Detection (auto INLAP / OUTLAP)
-    if (!S.pitLaneDetectOn) {
-      S.track.inPitLane = false;
-    } else if (gateFixOk && pitGateCooldownSec_ <= 0.0f &&
-               (trk.pitIn.valid || trk.pitOut.valid)) {
-      const float prevT = max(0.0f, S.elapsedSec - segDt);
-      const hud_pure::GateLine2D effPitIn =
-          S.trackReverseDir ? flipGate180(trk.pitOut) : trk.pitIn;
-      const hud_pure::GateLine2D effPitOut =
-          S.trackReverseDir ? flipGate180(trk.pitIn) : trk.pitOut;
-      float pitCrossT = S.elapsedSec, pitFrac = 1.0f;
+                           (hAccM <= 0.0f || hAccM <= 12.0f);
+    const float posUncertM = max(max(0.0f, poseStdM), max(0.0f, hAccM * 0.5f));
 
-      if (!S.track.inPitLane && effPitIn.valid &&
-          hud_pure::checkGateCrossing2D(prevLat, prevLon, prevT, curLat, curLon,
-                                        S.elapsedSec, effPitIn, pitCrossT,
-                                        pitFrac)) {
-        S.track.inPitLane = true;
-        pitGateCooldownSec_ = 4.0f;
-        offTrackSec_ = 0.0f;
-        if (S.track.curLapFlag == LAP_VALID) {
-          S.track.curLapFlag = LAP_INLAP;
-        }
-        AudioEngine::instance().enqueueTone(980, 70, 0.32f, 2, 40, false);
-        showHudToast(S.uiLang == LANG_ES ? "ENTRADA BOX · INLAP"
-                                         : "PIT IN · INLAP",
-                     COLOR_CYAN, 1600);
-      } else if (effPitOut.valid &&
-                 hud_pure::checkGateCrossing2D(prevLat, prevLon, prevT, curLat,
-                                               curLon, S.elapsedSec, effPitOut,
-                                               pitCrossT, pitFrac)) {
-        S.track.inPitLane = false;
-        pitGateCooldownSec_ = 4.0f;
-        offTrackSec_ = 0.0f;
-        if (S.track.curLapFlag == LAP_VALID ||
-            S.track.curLapFlag == LAP_INLAP) {
-          S.track.curLapFlag = LAP_OUTLAP;
-        }
-        AudioEngine::instance().enqueueTone(1480, 70, 0.32f, 2, 40, false);
-        showHudToast(S.uiLang == LANG_ES ? "SALIDA BOX · OUTLAP"
-                                         : "PIT OUT · OUTLAP",
-                     COLOR_EMERALD, 1600);
-      }
+    // 4.0 Unified Surface Classification + Pit-In / Pit-Out Gates & Pit Corridor
+    if (gateFixOk) {
+      updateSurfaceAndPitState(trk, prevLat, prevLon, curLat, curLon, segDt,
+                               liveSpdKph, true);
+    } else if (!S.pitLaneDetectOn) {
+      S.track.inPitLane = false;
     }
+
     // 4a. Live Nearest Track-Edge Proximity + Off-Track Lap Invalidation
-    // Evaluate only on live GNSS epochs (10-25Hz) or at 25Hz in Demo Sim using
-    // pre-projected float meters + +-16 segment window (never 200Hz O(N) double
-    // scan inside xDataMutex!).
+    // Evaluated against the 200Hz latency-compensated fused pose (prevents
+    // cornering tangent overshoot) with EKF/hAcc uncertainty allowance and
+    // post-HDOP-spike reconvergence suppression.
     float limMarginM = 1.5f, limGraceSec = 0.50f;
     bool limEnabled = true;
     hud_pure::trackLimitMarginAndGrace((uint8_t)S.trackLimitStrictness,
                                        limMarginM, limGraceSec, limEnabled);
-    S.track.edgeProxValid = false;
     if (!limEnabled || S.demoSimOn) {
       offTrackSec_ = 0.0f;
-      lastEdgeEv_ = {};
-    } else if (S.track.curLapFlag == LAP_VALID && !S.track.inPitLane &&
-               gpsValid && newGnssEpoch && !S.farFromTrackWarn &&
-               S.elapsedSec >= 3.0f && S.speedKph >= 5.0f && hAccM > 0.0f &&
-               hAccM <= 3.5f) {
-      syncShapeCacheIfChanged();
-      if (shapeLocalCache_ && shapeCacheCount_ >= 4) {
-        const hud_pure::RoadEdgeEval edgeEv = evalRoadEdgeFast(
-            curLat, curLon, trk.defaultHalfWidthM, !trk.isStage);
-        lastEdgeEv_ = edgeEv;
-        if (edgeEv.valid && edgeEv.excessM > limMarginM) {
-          bool onPitPath = false;
-          if (S.pitLaneDetectOn && pitLocalCache_ && pitCacheCount_ >= 2) {
-            const float pitDistM = minDistToPitLocalMeters(curLat, curLon);
-            const float pitHalfW = max(3.0f, trk.pitWidthM * 0.5f + 2.0f);
-            if (pitDistM >= 0.0f && pitDistM <= pitHalfW) {
-              onPitPath = true;
-            }
-          }
-          if (onPitPath) {
-            offTrackSec_ = 0.0f;
-          } else {
-            offTrackSec_ += segDt;
-            if (offTrackSec_ >= limGraceSec) {
-              S.track.curLapFlag = LAP_INVALID;
-              offTrackSec_ = 0.0f;
-              AudioEngine::instance().enqueueTone(480, 95, 0.42f, 2, 45, true);
-              showHudSevereAlert(
-                  S.uiLang == LANG_ES ? "FUERA DE PISTA" : "OFF TRACK",
-                  S.uiLang == LANG_ES ? "VUELTA INVALIDADA" : "LAP INVALIDATED",
-                  COLOR_RED, 2000UL, SEVERE_ICON_TRACK);
-            }
-          }
-        } else {
-          offTrackSec_ = 0.0f;
-        }
+      if (S.demoSimOn) {
+        lastEdgeEv_ = {};
+        S.track.edgeProxValid = false;
       }
-    } else if (!gpsValid || S.track.inPitLane ||
+    } else if (!gpsValid || S.track.inPitLane || lastSurf_.inPitCorridor ||
                S.track.curLapFlag != LAP_VALID) {
       offTrackSec_ = 0.0f;
+    } else if (newGnssEpoch && !S.farFromTrackWarn && S.elapsedSec >= 3.0f &&
+               liveSpdKph >= 8.0f) {
+      const bool qualityOkForLimits =
+          trackLimSettled && hAccM > 0.0f && hAccM <= 3.2f &&
+          (hdop <= 0.0f || hdop <= 2.2f);
+      if (qualityOkForLimits && lastEdgeEv_.valid) {
+        const float uncertAllowM =
+            min(2.25f, max(hud_pure::trackLimitHAccMarginM(hAccM),
+                           0.75f * max(0.0f, poseStdM)));
+        const float effMarginM = limMarginM + uncertAllowM;
+        if (lastEdgeEv_.excessM > effMarginM) {
+          offTrackSec_ += segDt;
+          if (offTrackSec_ >= limGraceSec) {
+            S.track.curLapFlag = LAP_INVALID;
+            offTrackSec_ = 0.0f;
+            AudioEngine::instance().enqueueTone(480, 95, 0.42f, 2, 45, true);
+            showHudSevereAlert(
+                S.uiLang == LANG_ES ? "FUERA DE PISTA" : "OFF TRACK",
+                S.uiLang == LANG_ES ? "VUELTA INVALIDADA" : "LAP INVALIDATED",
+                COLOR_RED, 2000UL, SEVERE_ICON_TRACK);
+          }
+        } else {
+          offTrackSec_ = max(0.0f, offTrackSec_ - segDt * 2.0f);
+        }
+      } else {
+        // Decay accumulator during HDOP spikes / reconvergence so transient
+        // multipath never ratchets into a false invalidation.
+        offTrackSec_ = max(0.0f, offTrackSec_ - segDt * 2.0f);
+      }
     }
     if (gateFixOk && trk.validGpsSectorCount > 0) {
       float prevT = max(0.0f, S.elapsedSec - segDt);
+      const float secExtraW =
+          (!S.track.inPitLane && !lastSurf_.inPitCorridor)
+              ? constrain(1.5f + 0.8f * posUncertM, 1.5f, 5.0f)
+              : 0.0f;
       int nSecGates = min((int)trk.sectorCount, 2);
       for (int i = 0; i < nSecGates; i++) {
         int srcIdx = S.trackReverseDir ? (nSecGates - 1 - i) : i;
@@ -1477,7 +1689,7 @@ public:
           float crossT = S.elapsedSec, frac = 1.0f;
           if (hud_pure::checkGateCrossing2D(prevLat, prevLon, prevT, curLat,
                                             curLon, S.elapsedSec, effSec,
-                                            crossT, frac)) {
+                                            crossT, frac, secExtraW)) {
             scoreSector(i, crossT);
           }
         }
@@ -1575,31 +1787,58 @@ public:
       S.track.brakeBoardActive = false;
     }
 
-    // 6. Continuous Start/Finish Line Crossing with 2D Segment Interpolation
+    // 6. Continuous Start/Finish Line Crossing with Racetrack State Validation
+    // Allow immediate S/F detection on LAP_OUTLAP even <4s after crossing a
+    // pit-exit located just upstream of Start/Finish.
     float sfCrossT = S.elapsedSec;
     float sfFrac = 1.0f;
     bool lineGateHit = false;
-    if (!customGateHit && gateFixOk && trk.sf.valid && S.elapsedSec > 5.0f &&
-        sfCooldownSec_ <= 0.0f) {
+    hud_pure::SfCrossingDecision sfDecision = hud_pure::SF_REJECT;
+    const float minSfArmSec =
+        (S.track.curLapFlag == LAP_OUTLAP) ? 0.20f : 4.0f;
+    if (!customGateHit && gateFixOk && trk.sf.valid &&
+        S.elapsedSec > minSfArmSec && sfCooldownSec_ <= 0.0f) {
       float prevT = max(0.0f, S.elapsedSec - segDt);
       hud_pure::GateLine2D effSf =
           S.trackReverseDir ? flipGate180(trk.sf) : trk.sf;
+      const float sfExtraW =
+          (!S.track.inPitLane && !lastSurf_.inPitCorridor)
+              ? constrain(1.5f + 0.9f * posUncertM, 1.5f, 5.5f)
+              : 0.0f;
       if (hud_pure::checkGateCrossing2D(prevLat, prevLon, prevT, curLat, curLon,
-                                        S.elapsedSec, effSf, sfCrossT,
-                                        sfFrac)) {
-        lineGateHit = true;
+                                        S.elapsedSec, effSf, sfCrossT, sfFrac,
+                                        sfExtraW)) {
+        const float carHeadDeg =
+            S.poseFusedOk ? S.fusedHeadingDeg : S.gpsHeadingDeg;
+        const float estOverS = max(0.0f, S.elapsedSec - sfCrossT);
+        const float estLapTime = max(0.5f, S.elapsedSec - estOverS);
+        const float estLapDist =
+            max(0.0f, S.distMeters - estOverS * max(2.0f, liveSpdKph / 3.6f));
+        sfDecision = hud_pure::evaluateStartFinishCrossing(
+            S.track.inPitLane, lastSurf_, liveSpdKph, effSf.hasHeading,
+            carHeadDeg, effSf.headingDeg, false,
+            S.track.curLapFlag == LAP_OUTLAP, S.track.curLapFlag == LAP_INLAP,
+            onTrackDistM_, onTrackSec_, estLapDist, estLapTime, stageLenM,
+            trk.validGpsSectorCount > 0, S.track.lastCrossedIdx,
+            pitExitArmedForSf_, posUncertM);
+        if (sfDecision != hud_pure::SF_REJECT) {
+          lineGateHit = true;
+        }
       }
     }
+    if (customGateHit && (S.track.inPitLane || lastSurf_.inPitCorridor)) {
+      customGateHit = false;
+    }
 
-    const bool hasTrackJsonSf = (gpsValid && !S.demoSimOn && trk.sf.valid);
+    const bool hasTrackJsonSf = (!S.demoSimOn && trk.sf.valid);
     const bool deferFreeGpsLap =
-        hasTrackJsonSf || (S.stageIdx == 0 && !S.demoSimOn && S.gpsFixOk &&
+        hasTrackJsonSf || (S.stageIdx == 0 && !S.demoSimOn &&
                            ((!S.freeGateSeparated && S.customGateValid[0]) ||
                             (S.freeGateSeparated && S.customFinValid[0])));
 
     if (customGateHit || lineGateHit ||
         (!deferFreeGpsLap && S.distMeters >= stageLenM)) {
-      float vms = max(2.0f, S.speedKph / 3.6f);
+      float vms = max(2.0f, liveSpdKph / 3.6f);
       float overM = 0.0f;
       float overS = 0.0f;
       if (lineGateHit) {
@@ -1621,14 +1860,60 @@ public:
                           ? (S.track.lapHdopSum / (float)S.track.lapHdopCnt)
                           : hdop;
       LapFlag finalFlag = S.track.curLapFlag;
-      if (finalFlag == LAP_VALID && !S.demoSimOn &&
-          (avgHdop > 3.5f || lapTime < 8.0f)) {
+      pitExitArmedForSf_ = false;
+      pitExitArmedDistM_ = 0.0f;
+
+      // When Pit Exit is located upstream of Start/Finish (short roll-out
+      // < 35% of circuit length), roll seamlessly straight into Timed Lap 1
+      // (LAP_VALID) at S/F without logging a junk 3-second outlap row or
+      // burning a lap number.
+      const float shortRollMaxM = max(250.0f, 0.35f * max(300.0f, stageLenM));
+      if (finalFlag == LAP_OUTLAP &&
+          sfDecision != hud_pure::SF_PIT_INLAP_FINISH &&
+          sfDecision != hud_pure::SF_SHORTCUT_INVALID &&
+          lapDistM < shortRollMaxM) {
+        S.track.lastLapFlag = LAP_OUTLAP;
+        S.track.lapHoldNo = 0;
+        S.track.lapHoldSec = 0.0f;
+        S.track.lapHoldKind = 0;
+        AudioEngine::instance().enqueueTone(1320, 65, 0.35f, 1, 35, false);
+        AudioEngine::instance().enqueueTone(1760, 100, 0.42f, 1, 0, false);
+        char goMsg[40];
+        snprintf(goMsg, sizeof(goMsg),
+                 S.uiLang == LANG_ES ? "CRONO INICIADO · VUELTA L%02u!"
+                                     : "TIMED LAP STARTED · L%02u GO!",
+                 (unsigned)max<uint8_t>(1U, S.lapNum));
+        showHudToast(goMsg, COLOR_EMERALD_BRIGHT, 1800);
+        hudNotifyCamEvent(CAM_EVT_LAP_SPLIT);
+        S.distMeters = overM;
+        S.elapsedSec = overS;
+        S.runStartUs = esp_timer_get_time() -
+                       (int64_t)llround((double)max(0.0f, overS) * 1000000.0);
+        S.deltaSec = 0.0f;
+        for (int i = 0; i < 5; i++)
+          S.splitTimes[i] = 0.0f;
+        resetLapRun(false);
+        S.track.curLapFlag = LAP_VALID;
+        if (curTrace_ && traceCap_ > 0) {
+          curTrace_[0] = {overM, overS, liveSpdKph,
+                          (gpsValid && !S.demoSimOn) ? traceLat : 0.0,
+                          (gpsValid && !S.demoSimOn) ? traceLon : 0.0};
+          curCount_ = 1;
+          lastSampleDist_ = overM;
+        }
+        return;
+      }
+
+      if (sfDecision == hud_pure::SF_PIT_INLAP_FINISH) {
+        finalFlag = LAP_INLAP;
+      } else if (sfDecision == hud_pure::SF_SHORTCUT_INVALID) {
+        finalFlag = LAP_INVALID;
+      } else if (finalFlag == LAP_VALID && !S.demoSimOn &&
+                 (avgHdop > 4.2f || lapTime < 8.0f)) {
         finalFlag = LAP_INVALID;
       }
       S.track.lastLapFlag = finalFlag;
 
-      const bool isFirstValid =
-          (S.track.bestLapSec <= 0.0f && finalFlag == LAP_VALID);
       finalizeMicroSectors(lapDistM, max(lapDistM, stageLenM), lapTime);
 
       S.lastFinishSec = lapTime;
@@ -1644,42 +1929,43 @@ public:
       }
 
       if (S.track.lastCrossedIdx < 2) {
-        float prevCum = S.splitTimes[1];
-        if (prevCum <= 0.0f && S.track.bestLapSec > 0.0f)
-          prevCum = S.track.bestLapSec * (2.0f / 3.0f);
+        const bool prevSplitCrossed = (S.splitTimes[1] > 0.0f);
         S.splitTimes[2] = lapTime;
-        float secDur = max(0.5f, lapTime - prevCum);
-        S.track.curSec[2] = secDur;
-        bool isValid = (finalFlag == LAP_VALID);
-        bool beatOverall = (S.track.overallBestSec[2] <= 0.0f ||
-                            secDur < S.track.overallBestSec[2] - 0.02f);
-        bool beatDriver =
-            (S.track.bestSec[2] <= 0.0f || secDur < S.track.bestSec[2] - 0.02f);
-        if (isValid && beatDriver)
-          S.track.bestSec[2] = secDur;
-        if (isValid && beatOverall) {
-          S.track.overallBestSec[2] = secDur;
-          S.track.curSecState[2] = 2; // Purple (overall sector record)
-        } else if (isValid &&
-                   (beatDriver || (S.track.bestSec[2] > 0.0f &&
-                                   secDur <= S.track.bestSec[2] + 0.25f))) {
-          S.track.curSecState[2] = 1; // Green
+        if (!prevSplitCrossed) {
+          S.track.curSec[2] = 0.0f;
+          S.track.curSecState[2] = 0;
         } else {
-          S.track.curSecState[2] = 3; // Amber
+          float secDur = max(0.5f, lapTime - S.splitTimes[1]);
+          S.track.curSec[2] = secDur;
+          bool isValid = (finalFlag == LAP_VALID);
+          bool beatOverall = (S.track.overallBestSec[2] <= 0.0f ||
+                              secDur < S.track.overallBestSec[2] - 0.02f);
+          bool beatDriver = (S.track.bestSec[2] <= 0.0f ||
+                             secDur < S.track.bestSec[2] - 0.02f);
+          if (isValid && beatOverall) {
+            S.track.curSecState[2] = 2; // Purple (overall sector record)
+          } else if (isValid &&
+                     (beatDriver || (S.track.bestSec[2] > 0.0f &&
+                                     secDur <= S.track.bestSec[2] + 0.25f))) {
+            S.track.curSecState[2] = 1; // Green
+          } else {
+            S.track.curSecState[2] = 3; // Amber
+          }
         }
       }
 
       // Only seed a reference trace from a valid timed lap (never from
       // Outlap/Inlap/Invalid so Lap 1 never compares against pit-exit speed).
-      const double endLat = (gpsValid && !S.demoSimOn) ? curLat : 0.0;
-      const double endLon = (gpsValid && !S.demoSimOn) ? curLon : 0.0;
+      const double endLat = (gpsValid && !S.demoSimOn) ? traceLat : 0.0;
+      const double endLon = (gpsValid && !S.demoSimOn) ? traceLon : 0.0;
       float prevOvBest = S.track.overallBestLapSec;
       float prevDrvBest = S.track.bestLapSec;
       bool isDrvBest = (finalFlag == LAP_VALID) &&
                        (prevDrvBest <= 0.0f || lapTime < prevDrvBest);
       bool isOvBest = (finalFlag == LAP_VALID) &&
                       (prevOvBest <= 0.0f || lapTime < prevOvBest);
-      const bool needSeedRef = (finalFlag == LAP_VALID && refCount_ < 2);
+      const bool needSeedRef =
+          (finalFlag == LAP_VALID && (!hasRealRef_ || refCount_ < 2));
 
       if (needSeedRef || isDrvBest || isOvBest) {
         appendTraceEndpoint(lapDistM, lapTime, liveSpdKph, endLat, endLon);
@@ -1690,12 +1976,14 @@ public:
       if (isDrvBest) {
         const uint8_t stIdx = (S.stageIdx < STAGE_COUNT) ? S.stageIdx : 0;
         S.bestTimeSec[stIdx] = lapTime;
-        if (isFirstValid) {
-          seedBestSectorsFromRef(lapTime);
-        }
       }
       if (isOvBest) {
         commitCurTraceAsOverallReference(lapDistM, lapTime);
+      }
+      if (!S.demoSimOn && finalFlag == LAP_VALID &&
+          (needSeedRef || isOvBest || isDrvBest) && trk.id[0]) {
+        TrackSessionManager::instance().stagePersistedTrackRef(
+            trk.id, S.trackReverseDir, curTrace_, curCount_, lapDistM, lapTime);
       }
 
       if (finalFlag == LAP_OUTLAP) {
@@ -1748,14 +2036,28 @@ public:
       S.lapNum = (uint8_t)constrain((int)(nextLap > 0 ? nextLap : 1), 1, 255);
       S.distMeters = overM;
       S.elapsedSec = overS;
+      S.runStartUs = esp_timer_get_time() -
+                     (int64_t)llround((double)max(0.0f, overS) * 1000000.0);
       S.deltaSec = 0.0f;
       for (int i = 0; i < 5; i++)
         S.splitTimes[i] = 0.0f;
+      if (sfDecision == hud_pure::SF_PIT_INLAP_FINISH) {
+        S.track.inPitLane = true;
+      }
       resetLapRun();
+      if (sfDecision == hud_pure::SF_PIT_INLAP_FINISH) {
+        // Stay in OUTLAP while inside pit lane — timed lap only starts after
+        // exiting pit lane and crossing S/F on the main track!
+        S.track.curLapFlag = LAP_OUTLAP;
+      } else if (sfDecision == hud_pure::SF_SHORTCUT_INVALID) {
+        showHudToast(S.uiLang == LANG_ES ? "ATAJO · VUELTA INVÁLIDA"
+                                         : "SHORTCUT · LAP INVALID",
+                     COLOR_RED, 1600);
+      }
       if (curTrace_ && traceCap_ > 0) {
         curTrace_[0] = {overM, overS, liveSpdKph,
-                        (gpsValid && !S.demoSimOn) ? curLat : 0.0,
-                        (gpsValid && !S.demoSimOn) ? curLon : 0.0};
+                        (gpsValid && !S.demoSimOn) ? traceLat : 0.0,
+                        (gpsValid && !S.demoSimOn) ? traceLon : 0.0};
         curCount_ = 1;
         lastSampleDist_ = overM;
       }
@@ -1845,13 +2147,228 @@ private:
   float edgeEvalAccumSec_ = 0.04f;
   hud_pure::RoadEdgeEval lastEdgeEv_ = {};
   float offTrackSec_ = 0.0f;
+  float onTrackSec_ = 0.0f;
+  float onTrackDistM_ = 0.0f;
+  float pitCorridorSec_ = 0.0f;
+  float pitExitClearSec_ = 0.0f;
+  bool pitExitArmedForSf_ = false;
+  float pitExitArmedDistM_ = 0.0f;
+  hud_pure::TrackSurfaceClass lastSurf_ = {};
+
+  void updateSurfaceAndPitState(const TrackGateSpec &trk, double prevLat,
+                                double prevLon, double curLat, double curLon,
+                                float segDt, float speedKph,
+                                bool isRunningState) {
+    syncShapeCacheIfChanged();
+    const bool useFused =
+        S.poseFusedOk && !S.demoSimOn &&
+        !hud_pure::isNullIslandCoord(S.fusedLat, S.fusedLon);
+    const double evalLat = useFused ? S.fusedLat : curLat;
+    const double evalLon = useFused ? S.fusedLon : curLon;
+
+    const bool hasShape = (shapeLocalCache_ != nullptr && shapeCacheCount_ >= 4);
+    const bool hasPitPath = (pitLocalCache_ != nullptr && pitCacheCount_ >= 2);
+
+    hud_pure::RoadEdgeEval edgeEv = {};
+    if (hasShape) {
+      edgeEv = evalRoadEdgeFast(evalLat, evalLon, trk.defaultHalfWidthM,
+                                !trk.isStage);
+    }
+    lastEdgeEv_ = edgeEv;
+
+    if (edgeEv.valid) {
+      const float distL = edgeEv.halfLeftM + edgeEv.signedLatM;
+      const float distR = edgeEv.halfRightM - edgeEv.signedLatM;
+      S.track.edgeProxValid = true;
+      if (distL <= distR) {
+        S.track.edgeNearSide = -1;
+        S.track.edgeNearDistM = distL;
+        S.track.edgeHalfSpanM = edgeEv.halfLeftM;
+      } else {
+        S.track.edgeNearSide = 1;
+        S.track.edgeNearDistM = distR;
+        S.track.edgeHalfSpanM = edgeEv.halfRightM;
+      }
+    } else {
+      S.track.edgeProxValid = false;
+    }
+
+    const float pitDistM =
+        hasPitPath ? minDistToPitLocalMeters(evalLat, evalLon) : -1.0f;
+    const hud_pure::TrackSurfaceClass surf = hud_pure::classifyTrackSurface(
+        edgeEv.valid, edgeEv.valid ? edgeEv.distCenterM : 999.0f,
+        edgeEv.valid ? edgeEv.excessM : 999.0f, hasPitPath && pitDistM >= 0.0f,
+        pitDistM, trk.pitWidthM, S.pitLaneDetectOn);
+    lastSurf_ = surf;
+    S.track.onMainTrack = surf.onMainTrack;
+
+    // Pit-In / Pit-Out 2D directional gates + geometric pit-lane corridor
+    if (!S.pitLaneDetectOn) {
+      S.track.inPitLane = false;
+      pitCorridorSec_ = 0.0f;
+      pitExitClearSec_ = 0.0f;
+      pitExitArmedForSf_ = false;
+      pitExitArmedDistM_ = 0.0f;
+    } else {
+      bool pitGateHandled = false;
+      if (pitGateCooldownSec_ <= 0.0f &&
+          (trk.pitIn.valid || trk.pitOut.valid)) {
+        const float prevT = isRunningState ? max(0.0f, S.elapsedSec - segDt) : 0.0f;
+        const float curT = isRunningState ? S.elapsedSec : segDt;
+        const hud_pure::GateLine2D effPitIn =
+            S.trackReverseDir ? flipGate180(trk.pitOut) : trk.pitIn;
+        const hud_pure::GateLine2D effPitOut =
+            S.trackReverseDir ? flipGate180(trk.pitIn) : trk.pitOut;
+        float pitCrossT = curT, pitFrac = 1.0f;
+
+        if (!S.track.inPitLane && effPitIn.valid &&
+            hud_pure::checkGateCrossing2D(prevLat, prevLon, prevT, curLat,
+                                          curLon, curT, effPitIn, pitCrossT,
+                                          pitFrac, 2.5f)) {
+          S.track.inPitLane = true;
+          pitGateCooldownSec_ = 4.0f;
+          pitCorridorSec_ = 0.5f;
+          pitExitClearSec_ = 0.0f;
+          pitExitArmedForSf_ = false;
+          pitExitArmedDistM_ = 0.0f;
+          offTrackSec_ = 0.0f;
+          onTrackSec_ = 0.0f;
+          onTrackDistM_ = 0.0f;
+          pitGateHandled = true;
+          if (isRunningState && S.track.curLapFlag == LAP_VALID) {
+            S.track.curLapFlag = LAP_INLAP;
+          }
+          AudioEngine::instance().enqueueTone(980, 70, 0.32f, 2, 40, false);
+          showHudToast(S.uiLang == LANG_ES ? "ENTRADA BOX · INLAP"
+                                           : "PIT IN · INLAP",
+                       COLOR_CYAN, 1600);
+        } else if (effPitOut.valid &&
+                   hud_pure::checkGateCrossing2D(prevLat, prevLon, prevT,
+                                                 curLat, curLon, curT,
+                                                 effPitOut, pitCrossT,
+                                                 pitFrac, 3.5f)) {
+          const bool wasInPit = S.track.inPitLane;
+          S.track.inPitLane = false;
+          pitGateCooldownSec_ = 4.0f;
+          pitCorridorSec_ = 0.0f;
+          pitExitClearSec_ = 0.0f;
+          pitExitArmedForSf_ = true;
+          pitExitArmedDistM_ = 0.0f;
+          offTrackSec_ = 0.0f;
+          pitGateHandled = true;
+          if (isRunningState) {
+            S.track.curLapFlag = LAP_OUTLAP;
+            if (wasInPit) {
+              S.elapsedSec = 0.0f;
+              S.runStartUs = esp_timer_get_time();
+              S.distMeters = 0.0f;
+              prevStepDistM_ = 0.0f;
+              prevStepElapsedSec_ = 0.0f;
+              S.track.lastCrossedIdx = -1;
+              for (int k = 0; k < 5; k++)
+                S.splitTimes[k] = 0.0f;
+            }
+          }
+          AudioEngine::instance().enqueueTone(1480, 70, 0.32f, 2, 40, false);
+          showHudToast(S.uiLang == LANG_ES ? "SALIDA BOX · OUTLAP"
+                                           : "PIT OUT · OUTLAP",
+                       COLOR_EMERALD, 1600);
+        }
+      }
+
+      if (!pitGateHandled) {
+        if (surf.inPitCorridor) {
+          pitCorridorSec_ = min(10.0f, pitCorridorSec_ + segDt);
+          pitExitClearSec_ = 0.0f;
+          if (!S.track.inPitLane && pitCorridorSec_ >= 0.35f) {
+            S.track.inPitLane = true;
+            pitExitArmedForSf_ = false;
+            pitExitArmedDistM_ = 0.0f;
+            offTrackSec_ = 0.0f;
+            onTrackSec_ = 0.0f;
+            onTrackDistM_ = 0.0f;
+            if (isRunningState && S.track.curLapFlag == LAP_VALID) {
+              S.track.curLapFlag = LAP_INLAP;
+              AudioEngine::instance().enqueueTone(980, 70, 0.32f, 2, 40, false);
+              showHudToast(S.uiLang == LANG_ES ? "BOXES · INLAP"
+                                               : "PIT LANE · INLAP",
+                           COLOR_CYAN, 1600);
+            }
+          }
+        } else {
+          pitCorridorSec_ = 0.0f;
+          if (S.track.inPitLane && surf.onMainTrack) {
+            const bool clearlyOnMain =
+                !surf.hasPitPath ||
+                (surf.pitDistM > surf.pitHalfWidthM + 1.5f) ||
+                (edgeEv.valid && edgeEv.excessM <= 1.5f &&
+                 edgeEv.distCenterM + 1.5f < surf.pitDistM);
+            if (clearlyOnMain && speedKph >= 15.0f) {
+              pitExitClearSec_ = min(10.0f, pitExitClearSec_ + segDt);
+              if (pitExitClearSec_ >= 0.25f) {
+                S.track.inPitLane = false;
+                pitExitClearSec_ = 0.0f;
+                pitExitArmedForSf_ = true;
+                pitExitArmedDistM_ = 0.0f;
+                offTrackSec_ = 0.0f;
+                if (isRunningState) {
+                  S.track.curLapFlag = LAP_OUTLAP;
+                  S.elapsedSec = 0.0f;
+                  S.runStartUs = esp_timer_get_time();
+                  S.distMeters = 0.0f;
+                  prevStepDistM_ = 0.0f;
+                  prevStepElapsedSec_ = 0.0f;
+                  S.track.lastCrossedIdx = -1;
+                  AudioEngine::instance().enqueueTone(1480, 70, 0.32f, 2, 40,
+                                                      false);
+                  showHudToast(S.uiLang == LANG_ES ? "SALIDA BOX · OUTLAP"
+                                                   : "PIT OUT · OUTLAP",
+                               COLOR_EMERALD, 1600);
+                }
+              }
+            } else {
+              pitExitClearSec_ = 0.0f;
+            }
+          } else {
+            pitExitClearSec_ = 0.0f;
+          }
+        }
+      }
+    }
+
+    if (pitExitArmedForSf_) {
+      if (S.track.inPitLane || surf.inPitCorridor || surf.farOffTrack) {
+        pitExitArmedForSf_ = false;
+        pitExitArmedDistM_ = 0.0f;
+      } else if (speedKph >= 5.0f) {
+        pitExitArmedDistM_ += (speedKph / 3.6f) * segDt;
+        if (pitExitArmedDistM_ > 600.0f) {
+          pitExitArmedForSf_ = false;
+          pitExitArmedDistM_ = 0.0f;
+        }
+      }
+    }
+
+    // Continuous main-track approach accumulator (prevents starting a lap
+    // straight from paddock/off-track across S/F)
+    if (S.track.inPitLane || surf.inPitCorridor || surf.farOffTrack) {
+      onTrackSec_ = 0.0f;
+      onTrackDistM_ = 0.0f;
+    } else if (surf.onMainTrack && speedKph >= 8.0f) {
+      onTrackSec_ = min(60.0f, onTrackSec_ + segDt);
+      onTrackDistM_ = min(5000.0f, onTrackDistM_ + (speedKph / 3.6f) * segDt);
+    } else if (surf.hasShape && surf.mainExcessM > 8.0f) {
+      onTrackSec_ = max(0.0f, onTrackSec_ - segDt * 2.0f);
+      onTrackDistM_ = max(0.0f, onTrackDistM_ - 25.0f * segDt);
+    }
+  }
 
   float minDistToPitLocalMeters(double curLat, double curLon) const {
     if (!pitLocalCache_ || pitCacheCount_ < 2 || !isfinite(curLat) ||
         !isfinite(curLon) || hud_pure::isNullIslandCoord(curLat, curLon))
       return -1.0f;
     const float carX = (float)((curLon - shapeRefLon_) * (double)shapeKLonM_);
-    const float carY = (float)((curLat - shapeRefLat_) * 110540.0);
+    const float carY = (float)((curLat - shapeRefLat_) * 111132.0);
     float bestD2 = 1e18f;
     for (uint16_t i = 0; i + 1U < pitCacheCount_; i++) {
       const float vx = pitLocalCache_[i + 1U].xM - pitLocalCache_[i].xM;
@@ -1882,7 +2399,7 @@ private:
                                   ? shapeCacheCount_
                                   : (uint16_t)(shapeCacheCount_ - 1U);
     const float carX = (float)((curLon - shapeRefLon_) * (double)shapeKLonM_);
-    const float carY = (float)((curLat - shapeRefLat_) * 110540.0);
+    const float carY = (float)((curLat - shapeRefLat_) * 111132.0);
 
     float bestD2 = 1e18f;
     int32_t bestSeg = 0;
@@ -1947,11 +2464,17 @@ private:
         (ba.halfRightDm > 0) ? ((float)ba.halfRightDm * 0.1f) : defHW;
     const float hrB =
         (bb.halfRightDm > 0) ? ((float)bb.halfRightDm * 0.1f) : defHW;
-    const float hl = max(2.0f, hlA + bestT * (hlB - hlA));
-    const float hr = max(2.0f, hrA + bestT * (hrB - hrA));
+    float hl = max(2.0f, hlA + bestT * (hlB - hlA));
+    float hr = max(2.0f, hrA + bestT * (hrB - hrA));
     // 2D cross(segDir, toCar): + = left of travel (-signedLatM), - = right
     // (+signedLatM)
-    const float signedLat = (bestCross < 0.0f) ? dist : -dist;
+    float signedLat = (bestCross < 0.0f) ? dist : -dist;
+    if (S.trackReverseDir) {
+      signedLat = -signedLat;
+      const float tmp = hl;
+      hl = hr;
+      hr = tmp;
+    }
     const float distL = hl + signedLat;
     const float distR = hr - signedLat;
 
@@ -1996,7 +2519,7 @@ private:
             (float)(((double)shapeCache_[i].lon - shapeRefLon_) *
                     (double)shapeKLonM_);
         shapeLocalCache_[i].yM =
-            (float)(((double)shapeCache_[i].lat - shapeRefLat_) * 110540.0);
+            (float)(((double)shapeCache_[i].lat - shapeRefLat_) * 111132.0);
         shapeLocalCache_[i].halfLeftDm = shapeCache_[i].halfLeftDm;
         shapeLocalCache_[i].halfRightDm = shapeCache_[i].halfRightDm;
       }
@@ -2006,7 +2529,7 @@ private:
               (float)(((double)pitCache_[i].lon - shapeRefLon_) *
                       (double)shapeKLonM_);
           pitLocalCache_[i].yM =
-              (float)(((double)pitCache_[i].lat - shapeRefLat_) * 110540.0);
+              (float)(((double)pitCache_[i].lat - shapeRefLat_) * 111132.0);
         }
       }
     }

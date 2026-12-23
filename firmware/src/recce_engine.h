@@ -36,6 +36,7 @@ void dismissHudSevereAlert();
 #endif
 
 extern SemaphoreHandle_t xSdMutex;
+void stopActiveStageRunLocked(const char *toastMsg, bool discardLog);
 
 static inline void recceFeedWdt() {
   if (esp_task_wdt_status(nullptr) == ESP_OK) {
@@ -167,6 +168,7 @@ public:
     originSet_ = false;
     lastCrumbDist_ = -5.0f;
     unsavedDirty_.store(false, std::memory_order_relaxed);
+    disarmNoteDel();
     auto resetStateFields = [&]() {
       S.recce.noteCount = 0;
       S.recce.trackPtCount = 0;
@@ -189,13 +191,19 @@ public:
     } else {
       resetStateFields();
     }
+    ghostClearRef(acquireDataLock);
   }
 
   void enterRecce() {
     if (hudResolveStage(S).type != TYPE_RALLY)
       return;
+    if (S.runState == STATE_RUNNING ||
+        S.runState == STATE_STAGING_COUNTDOWN) {
+      stopActiveStageRunLocked(nullptr, false);
+    }
     clearArmed_.store(false, std::memory_order_relaxed);
     stageDelArmed_.store(false, std::memory_order_relaxed);
+    disarmNoteDel();
     S.recce.active = true;
     S.recce.activeTab = RECCE_TAB_LIVE;
     S.recce.editingNoteIdx = -1;
@@ -209,6 +217,13 @@ public:
         noteCount_.load(std::memory_order_acquire) == 0) {
       clearSession();
     }
+    if (lockNotes()) {
+      crumbCount_.store(0, std::memory_order_relaxed);
+      unlockNotes();
+    }
+    S.recce.trackPtCount = 0;
+    originSet_ = false;
+    cornerSampleCount_ = 0;
     lastCrumbDist_ = -5.0f;
     inCorner_ = false;
     assistReady_ = false;
@@ -230,6 +245,7 @@ public:
     S.recce.appendLastMode = false;
     clearArmed_.store(false, std::memory_order_relaxed);
     stageDelArmed_.store(false, std::memory_order_relaxed);
+    disarmNoteDel();
     hudStopTelemetryLog();
     showHudToast(S.uiLang == LANG_ES ? "RECCE GUARDADO EN PSRAM"
                                      : "RECCE SAVED IN PSRAM",
@@ -256,6 +272,15 @@ public:
     if (inCorner_)
       finalizeCorner(S.distMeters);
     clearArmed_.store(false, std::memory_order_relaxed);
+    if (lockNotes()) {
+      crumbCount_.store(0, std::memory_order_relaxed);
+      unlockNotes();
+    }
+    S.recce.trackPtCount = 0;
+    originSet_ = false;
+    inCorner_ = false;
+    cornerSampleCount_ = 0;
+    assistReady_ = false;
     if (S.recce.passNum < 99)
       S.recce.passNum++;
     S.distMeters = 0.0f;
@@ -412,6 +437,7 @@ public:
     }
     strncpy(S.recce.draftMods, nextBuf, sizeof(S.recce.draftMods) - 1);
     S.recce.draftMods[sizeof(S.recce.draftMods) - 1] = '\0';
+    assistReady_ = false;
     AudioEngine::instance().enqueueTone(1650, 20, 0.25f, 1, 0, false);
   }
 
@@ -658,6 +684,7 @@ public:
   }
 
   bool deleteSelectedNote() {
+    disarmNoteDel();
     bool deleted = false;
     if (lockNotes()) {
       uint16_t nc = noteCount_.load(std::memory_order_relaxed);
@@ -693,6 +720,29 @@ public:
     AudioEngine::instance().enqueueTone(620, 45, 0.30f, 1, 0, false);
     showHudToast(hudTr(STR_RECCE_NOTE_DELETED, S.uiLang), COLOR_AMBER, 950);
     return true;
+  }
+
+  bool triggerSelectedNoteDeleteStep() {
+    const uint16_t nc = noteCount_.load(std::memory_order_acquire);
+    if (nc == 0) {
+      disarmNoteDel();
+      return false;
+    }
+    const int16_t selIdx =
+        (int16_t)std::min<uint16_t>(S.recce.selectedNoteIdx, (uint16_t)(nc - 1));
+    const uint32_t nowMs = millis();
+    if (isNoteDelArmed(nowMs) &&
+        noteDelConfirmIdx_.load(std::memory_order_acquire) == selIdx) {
+      disarmNoteDel();
+      return deleteSelectedNote();
+    }
+    noteDelConfirmIdx_.store(selIdx, std::memory_order_relaxed);
+    noteDelConfirmUntilMs_.store(nowMs + 3800UL, std::memory_order_release);
+    AudioEngine::instance().enqueueTone(920, 36, 0.30f, 2, 24, false);
+    showHudToast(S.uiLang == LANG_ES ? "TOCA OTRA VEZ PARA BORRAR NOTA"
+                                     : "TAP AGAIN TO DELETE NOTE",
+                 COLOR_RED, 2000);
+    return false;
   }
 
   bool nudgeSelectedNote(int32_t deltaM) {
@@ -756,6 +806,7 @@ public:
     S.recce.draftMods[sizeof(S.recce.draftMods) - 1] = '\0';
     S.recce.editingNoteIdx = idx;
     S.recce.activeTab = RECCE_TAB_LIVE;
+    assistReady_ = false;
     AudioEngine::instance().enqueueTone(1440, 30, 0.25f, 1, 0, false);
     return true;
   }
@@ -763,6 +814,7 @@ public:
   void cancelEditNote() {
     S.recce.editingNoteIdx = -1;
     S.recce.draftMods[0] = '\0';
+    assistReady_ = false;
   }
 
   bool playSelectedNote() {
@@ -787,6 +839,7 @@ public:
   }
 
   void selectNoteDelta(int16_t delta) {
+    disarmNoteDel();
     uint16_t nc = noteCount_.load(std::memory_order_acquire);
     if (nc == 0) {
       S.recce.selectedNoteIdx = 0;
@@ -817,6 +870,16 @@ public:
 
       if (lockNotes(15)) {
         uint16_t nc = noteCount_.load(std::memory_order_relaxed);
+        if (speedKph >= 3.0f && nc > 0) {
+          uint16_t activeIdx = nc - 1U;
+          for (uint16_t i = 0; i < nc; i++) {
+            if ((float)notes_[i].distM + 15.0f >= distM) {
+              activeIdx = i;
+              break;
+            }
+          }
+          S.recce.selectedNoteIdx = (uint8_t)min<uint16_t>(activeIdx, 255U);
+        }
         for (uint16_t i = 0; i < nc; i++) {
           RecceNote &n = notes_[i];
           if (!n.spoken && distM >= (float)n.distM - leadM &&
@@ -852,6 +915,11 @@ public:
 
     if (S.recce.recState != 1)
       return;
+
+    if (assistReady_ && (S.distMeters - cornerStartM_ > 80.0f ||
+                         S.distMeters < cornerStartM_ - 5.0f)) {
+      assistReady_ = false;
+    }
 
     // Defer ENU origin and track recording until valid GNSS fix (or Demo Sim)
     // with non-zero coordinates
@@ -958,7 +1026,12 @@ public:
 
   // Export all 4 Recce Formats to Internal LittleFS (/recce/*) using PSRAM
   // snapshot
-  bool exportAllFormatsToSd() {
+  bool exportAllFormatsToSd(const std::atomic<bool> *abortFlag = nullptr) {
+    auto shouldAbort = [&]() -> bool {
+      return abortFlag && abortFlag->load(std::memory_order_acquire);
+    };
+    if (shouldAbort())
+      return false;
     if (!S.littleFsOk || !xSdMutex) {
       showHudToast(hudTr(STR_TOAST_FLASH_ERR, S.uiLang), COLOR_RED, 1300);
       return false;
@@ -1044,6 +1117,10 @@ public:
       showHudToast(toastLang == LANG_ES ? "¡SIN NOTAS RECCE!"
                                         : "NO RECCE NOTES!",
                    COLOR_RED, 1300);
+      return false;
+    }
+    if (shouldAbort()) {
+      free(snapNotes);
       return false;
     }
     if (xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(500)) != pdTRUE) {
@@ -1140,133 +1217,175 @@ public:
       flushBuf();
     };
 
-    {
+    bool abortedMidExport = false;
+    auto abortIfSleep = [&]() -> bool {
+      if (shouldAbort()) {
+        abortedMidExport = true;
+        return true;
+      }
+      return false;
+    };
+
+    if (!abortIfSleep()) {
       char path[64];
       snprintf(path, sizeof(path), "%s_PN.csv", base);
-      File f = LittleFS.open(path, "w");
-      if (f) {
-        f.println("idx,distance_m,gap_to_next_m,direction,grade,modifiers,"
-                  "severity,lat,lon,auto");
-        for (uint16_t i = 0; i < count; i++) {
-          if ((i & 15U) == 15U) {
-            recceFeedWdt();
-            vTaskDelay(1);
-          }
-          const RecceNote &n = snapNotes[i];
-          uint32_t nextD = (i + 1 < count) ? snapNotes[i + 1].distM
-                                           : (uint32_t)max(0.0f, stageLenM);
-          int32_t gap = max((int32_t)0, (int32_t)nextD - (int32_t)n.distM);
-          f.printf("%u,%lu,%ld,", i + 1, (unsigned long)n.distM, (long)gap);
-          writeCsvField(f, n.dir);
-          f.printf(",%u,", n.grade);
-          writeCsvField(f, n.mods);
-          f.printf(",%s,%.6f,%.6f,%u\n", n.sev, n.lat, n.lon, n.isAuto ? 1 : 0);
-        }
-        if (!f.getWriteError())
-          filesOk++;
-        f.close();
+      if (hudLittleFsWriteAtomicLocked(
+              path,
+              [&](File &f) -> bool {
+                f.println("idx,distance_m,gap_to_next_m,direction,grade,"
+                          "modifiers,severity,lat,lon,auto");
+                for (uint16_t i = 0; i < count; i++) {
+                  if ((i & 15U) == 15U) {
+                    recceFeedWdt();
+                    vTaskDelay(1);
+                    if (abortIfSleep())
+                      return false;
+                  }
+                  const RecceNote &n = snapNotes[i];
+                  uint32_t nextD = (i + 1 < count)
+                                       ? snapNotes[i + 1].distM
+                                       : (uint32_t)max(0.0f, stageLenM);
+                  int32_t gap =
+                      max((int32_t)0, (int32_t)nextD - (int32_t)n.distM);
+                  f.printf("%u,%lu,%ld,", i + 1, (unsigned long)n.distM,
+                           (long)gap);
+                  writeCsvField(f, n.dir);
+                  f.printf(",%u,", n.grade);
+                  writeCsvField(f, n.mods);
+                  f.printf(",%s,%.6f,%.6f,%u\n", n.sev, n.lat, n.lon,
+                           n.isAuto ? 1 : 0);
+                  if (f.getWriteError())
+                    return false;
+                }
+                return !f.getWriteError();
+              },
+              16U)) {
+        filesOk++;
       }
     }
 
     // 2. Co-Driver Text Pace Sheet
-    {
+    if (!abortedMidExport && !abortIfSleep()) {
       char path[64];
       snprintf(path, sizeof(path), "%s_PN.txt", base);
-      File f = LittleFS.open(path, "w");
-      if (f) {
-        f.printf("T4S3 PACENOTES - %s - PASS %u (%u NOTES)\n", stageNameSnap,
-                 passNum, count);
-        f.println(
-            "------------------------------------------------------------");
-        for (uint16_t i = 0; i < count; i++) {
-          if ((i & 15U) == 15U) {
-            recceFeedWdt();
-            vTaskDelay(1);
-          }
-          const RecceNote &n = snapNotes[i];
-          if (n.grade > 0 && !isNoGradeDir(n.dir)) {
-            f.printf("%02u  %5lum  %-7s G%u  [%s]\n", i + 1,
-                     (unsigned long)n.distM, n.dir, n.grade, n.mods);
-          } else {
-            f.printf("%02u  %5lum  %-7s     [%s]\n", i + 1,
-                     (unsigned long)n.distM, n.dir, n.mods);
-          }
-        }
-        if (!f.getWriteError())
-          filesOk++;
-        f.close();
+      if (hudLittleFsWriteAtomicLocked(
+              path,
+              [&](File &f) -> bool {
+                f.printf("T4S3 PACENOTES - %s - PASS %u (%u NOTES)\n",
+                         stageNameSnap, passNum, count);
+                f.println("---------------------------------------------------"
+                          "---------");
+                for (uint16_t i = 0; i < count; i++) {
+                  if ((i & 15U) == 15U) {
+                    recceFeedWdt();
+                    vTaskDelay(1);
+                    if (abortIfSleep())
+                      return false;
+                  }
+                  const RecceNote &n = snapNotes[i];
+                  if (n.grade > 0 && !isNoGradeDir(n.dir)) {
+                    f.printf("%02u  %5lum  %-7s G%u  [%s]\n", i + 1,
+                             (unsigned long)n.distM, n.dir, n.grade, n.mods);
+                  } else {
+                    f.printf("%02u  %5lum  %-7s     [%s]\n", i + 1,
+                             (unsigned long)n.distM, n.dir, n.mods);
+                  }
+                  if (f.getWriteError())
+                    return false;
+                }
+                return !f.getWriteError();
+              },
+              16U)) {
+        filesOk++;
       }
     }
 
     // 3. Jemba-Compatible CSV
-    {
+    if (!abortedMidExport && !abortIfSleep()) {
       char path[64];
       snprintf(path, sizeof(path), "%s_JM.csv", base);
-      File f = LittleFS.open(path, "w");
-      if (f) {
-        f.println("DIST_M,CALL,GRADE,MODIFIERS,NOTES");
-        for (uint16_t i = 0; i < count; i++) {
-          if ((i & 15U) == 15U) {
-            recceFeedWdt();
-            vTaskDelay(1);
-          }
-          const RecceNote &n = snapNotes[i];
-          f.printf("%lu,", (unsigned long)n.distM);
-          writeCsvField(f, n.dir);
-          f.printf(",%u,", (unsigned)(isNoGradeDir(n.dir) ? 0 : n.grade));
-          writeCsvField(f, n.mods);
-          f.print(',');
-          char notesComb[96];
-          if (n.grade > 0 && !isNoGradeDir(n.dir)) {
-            snprintf(notesComb, sizeof(notesComb), "%s G%u %s", n.dir, n.grade,
-                     n.mods);
-          } else {
-            snprintf(notesComb, sizeof(notesComb), "%s %s", n.dir, n.mods);
-          }
-          writeCsvField(f, notesComb);
-          f.print('\n');
-        }
-        if (!f.getWriteError())
-          filesOk++;
-        f.close();
+      if (hudLittleFsWriteAtomicLocked(
+              path,
+              [&](File &f) -> bool {
+                f.println("DIST_M,CALL,GRADE,MODIFIERS,NOTES");
+                for (uint16_t i = 0; i < count; i++) {
+                  if ((i & 15U) == 15U) {
+                    recceFeedWdt();
+                    vTaskDelay(1);
+                    if (abortIfSleep())
+                      return false;
+                  }
+                  const RecceNote &n = snapNotes[i];
+                  f.printf("%lu,", (unsigned long)n.distM);
+                  writeCsvField(f, n.dir);
+                  f.printf(",%u,",
+                           (unsigned)(isNoGradeDir(n.dir) ? 0 : n.grade));
+                  writeCsvField(f, n.mods);
+                  f.print(',');
+                  char notesComb[96];
+                  if (n.grade > 0 && !isNoGradeDir(n.dir)) {
+                    snprintf(notesComb, sizeof(notesComb), "%s G%u %s", n.dir,
+                             n.grade, n.mods);
+                  } else {
+                    snprintf(notesComb, sizeof(notesComb), "%s %s", n.dir,
+                             n.mods);
+                  }
+                  writeCsvField(f, notesComb);
+                  f.print('\n');
+                  if (f.getWriteError())
+                    return false;
+                }
+                return !f.getWriteError();
+              },
+              16U)) {
+        filesOk++;
       }
     }
 
     // 4. ESP32-S3 C++ Header Table
-    {
+    if (!abortedMidExport && !abortIfSleep()) {
       char path[64];
       snprintf(path, sizeof(path), "%s_C.h", base);
-      File f = LittleFS.open(path, "w");
-      if (f) {
-        f.println("#pragma once\n#include <stdint.h>\n");
-        f.println(
-            "struct ExportedPacenoteEntry { uint32_t dist_m; char dir[8]; "
-            "uint8_t grade; const char* mods; double lat; double lon; };\n");
-        f.println("static const ExportedPacenoteEntry STAGE_PACENOTES[] = {");
-        for (uint16_t i = 0; i < count; i++) {
-          if ((i & 15U) == 15U) {
-            recceFeedWdt();
-            vTaskDelay(1);
-          }
-          const RecceNote &n = snapNotes[i];
-          f.printf("  { %lu, ", (unsigned long)n.distM);
-          writeCString(f, n.dir);
-          f.printf(", %u, ", n.grade);
-          writeCString(f, n.mods);
-          f.printf(", %.6f, %.6f }%s\n", n.lat, n.lon,
-                   (i + 1 < count) ? "," : "");
-        }
-        f.println("};\n");
-        f.printf("static const size_t STAGE_PACENOTES_COUNT = %u;\n", count);
-        if (!f.getWriteError())
-          filesOk++;
-        f.close();
+      if (hudLittleFsWriteAtomicLocked(
+              path,
+              [&](File &f) -> bool {
+                f.println("#pragma once\n#include <stdint.h>\n");
+                f.println(
+                    "struct ExportedPacenoteEntry { uint32_t dist_m; char "
+                    "dir[8]; uint8_t grade; const char* mods; double lat; "
+                    "double lon; };\n");
+                f.println(
+                    "static const ExportedPacenoteEntry STAGE_PACENOTES[] = {");
+                for (uint16_t i = 0; i < count; i++) {
+                  if ((i & 15U) == 15U) {
+                    recceFeedWdt();
+                    vTaskDelay(1);
+                    if (abortIfSleep())
+                      return false;
+                  }
+                  const RecceNote &n = snapNotes[i];
+                  f.printf("  { %lu, ", (unsigned long)n.distM);
+                  writeCString(f, n.dir);
+                  f.printf(", %u, ", n.grade);
+                  writeCString(f, n.mods);
+                  f.printf(", %.6f, %.6f }%s\n", n.lat, n.lon,
+                           (i + 1 < count) ? "," : "");
+                  if (f.getWriteError())
+                    return false;
+                }
+                f.println("};\n");
+                f.printf("static const size_t STAGE_PACENOTES_COUNT = %u;\n",
+                         count);
+                return !f.getWriteError();
+              },
+              16U)) {
+        filesOk++;
       }
     }
 
     // 5. Companion Metadata INI (Stage Name, Pass, Driven Length, Start/Finish
     // GPS Gates)
-    {
+    if (!abortedMidExport && !abortIfSleep()) {
       float exportLenM = stageLenM;
       if (count > 0 &&
           (float)snapNotes[count - 1].distM + 100.0f > exportLenM) {
@@ -1274,17 +1393,24 @@ public:
       }
       char mPath[64];
       snprintf(mPath, sizeof(mPath), "%s_META.ini", base);
-      File mf = LittleFS.open(mPath, "w");
-      if (mf) {
-        mf.printf("name=%s\nstage_id=%s\npass=%u\nlen_m=%.1f\nsep=%u\n"
-                  "st_ok=%u\nst_lat=%.7f\nst_lon=%.7f\n"
-                  "fn_ok=%u\nfn_lat=%.7f\nfn_lon=%.7f\n",
-                  stageNameSnap, stageIdSnap, (unsigned)passNum,
-                  (double)exportLenM, gateSepSnap ? 1U : 0U, stGateOk ? 1U : 0U,
-                  stLatSnap, stLonSnap, fnGateOk ? 1U : 0U, fnLatSnap,
-                  fnLonSnap);
-        mf.close();
-      }
+      (void)hudLittleFsWriteAtomicLocked(
+          mPath,
+          [&](File &mf) -> bool {
+            mf.printf("name=%s\nstage_id=%s\npass=%u\nlen_m=%.1f\nsep=%u\n"
+                      "st_ok=%u\nst_lat=%.7f\nst_lon=%.7f\n"
+                      "fn_ok=%u\nfn_lat=%.7f\nfn_lon=%.7f\n",
+                      stageNameSnap, stageIdSnap, (unsigned)passNum,
+                      (double)exportLenM, gateSepSnap ? 1U : 0U,
+                      stGateOk ? 1U : 0U, stLatSnap, stLonSnap,
+                      fnGateOk ? 1U : 0U, fnLatSnap, fnLonSnap);
+            return !mf.getWriteError();
+          },
+          16U);
+    }
+    if (abortedMidExport) {
+      xSemaphoreGive(xSdMutex);
+      free(snapNotes);
+      return false;
     }
     if (filesOk == 4) {
       unsavedDirty_.store(false, std::memory_order_relaxed);
@@ -1621,10 +1747,12 @@ public:
         if (lockNotes(20)) {
           totalN = noteCount_.load(std::memory_order_relaxed);
           if (notes_ && totalN > 0) {
-            for (uint16_t i = 0; i < totalN; i++) {
-              if ((float)notes_[i].distM + 15.0f >= st.distMeters) {
-                previewIdx = (int16_t)i;
-                break;
+            if (st.speedKph >= 3.0f && st.recce.recState == 1) {
+              for (uint16_t i = 0; i < totalN; i++) {
+                if ((float)notes_[i].distM + 15.0f >= st.distMeters) {
+                  previewIdx = (int16_t)i;
+                  break;
+                }
               }
             }
             if (previewIdx < 0) {
@@ -2050,10 +2178,18 @@ public:
       hudDrawAaText(c, FONT_UI_SUB, "GPS", 383, 53,
                     hasNotes ? COLOR_CYAN : COLOR_MUTED, COLOR_PANEL, 1);
 
-      uint16_t delBg = hasNotes ? COLOR_RED_FILL : COLOR_PANEL;
+      const bool noteDelArmed =
+          hasNotes && isNoteDelArmed(millis()) &&
+          (noteDelConfirmIdx_.load(std::memory_order_acquire) == (int16_t)selIdx);
+      uint16_t delBg = !hasNotes ? COLOR_PANEL
+                                 : (noteDelArmed ? COLOR_RED : COLOR_RED_FILL);
       c.fillRoundRect(424, 44, 72, 30, 5, delBg);
-      c.drawRoundRect(424, 44, 72, 30, 5, hasNotes ? COLOR_RED : COLOR_BORDER);
-      hudDrawAaText(c, FONT_UI_SUB, isEs ? "BORR." : "DEL", 460, 53,
+      c.drawRoundRect(424, 44, 72, 30, 5,
+                      !hasNotes ? COLOR_BORDER
+                                : (noteDelArmed ? COLOR_WHITE : COLOR_RED));
+      const char *delLbl = noteDelArmed ? (isEs ? "CONF?" : "SURE?")
+                                        : (isEs ? "BORR." : "DEL");
+      hudDrawAaText(c, hudPickFitFont(FONT_UI_SUB, delLbl, 66), delLbl, 460, 53,
                     hasNotes ? COLOR_WHITE : COLOR_MUTED, delBg, 1);
 
       c.fillRoundRect(502, 44, 90, 30, 5, COLOR_PANEL);
@@ -2457,6 +2593,7 @@ public:
     if (ty < 42) {
       clearArmed_.store(false, std::memory_order_relaxed);
       stageDelArmed_.store(false, std::memory_order_relaxed);
+      disarmNoteDel();
       if (tx >= 530) {
         exitRecce();
         return true;
@@ -2474,6 +2611,7 @@ public:
     if (ty >= 402) {
       clearArmed_.store(false, std::memory_order_relaxed);
       stageDelArmed_.store(false, std::memory_order_relaxed);
+      disarmNoteDel();
       if (tx < 107) {
         S.recce.activeTab = RECCE_TAB_LIVE;
         return true;
@@ -2585,10 +2723,11 @@ public:
           return true;
         }
         if (tx >= 422) {
-          deleteSelectedNote();
+          triggerSelectedNoteDeleteStep();
           return true;
         }
         if (tx >= 346) {
+          disarmNoteDel();
           resnapSelectedNoteToGps();
           return true;
         }
@@ -2596,6 +2735,7 @@ public:
       }
       // 5 Note rows (y=78..332)
       if (ty >= 78 && ty <= 332) {
+        disarmNoteDel();
         if (nc > 0) {
           uint16_t selIdx =
               std::min<uint16_t>(S.recce.selectedNoteIdx, (uint16_t)(nc - 1));
@@ -2612,6 +2752,7 @@ public:
       // Bottom 6-button strip (y=334..398): -25m | -10m | +10m | +25m | EDIT |
       // PLAY
       if (ty >= 334 && ty <= 398) {
+        disarmNoteDel();
         if (tx < 101) {
           nudgeSelectedNote(-25);
         } else if (tx < 197) {
@@ -2668,6 +2809,7 @@ public:
       } else if (S.recce.draftGrade == 0) {
         S.recce.draftGrade = 4;
       }
+      assistReady_ = false;
       AudioEngine::instance().enqueueTone(1520, 16, 0.20f, 1, 0, false);
       return true;
     }
@@ -2679,6 +2821,7 @@ public:
       }
       if (!isNoGradeDir(S.recce.draftDir)) {
         S.recce.draftGrade = (uint8_t)g;
+        assistReady_ = false;
         AudioEngine::instance().enqueueTone(1200 + g * 95, 16, 0.22f, 1, 0,
                                             false);
       }
@@ -2885,6 +3028,7 @@ public:
       S.customFinLon[0] = tLon;
     }
     S.activeRecceReversed = !S.activeRecceReversed;
+    ghostClearRef(false);
     S.activePacenoteIdx = 0;
     S.lastSpokenNoteIdx = 255;
     S.recce.selectedNoteIdx = 0;
@@ -2896,6 +3040,34 @@ public:
                                      : "STAGE REVERSED (180°)",
                  COLOR_PURPLE, 1200);
     return true;
+  }
+
+  void ghostClearRef(bool acquireDataLock = false) {
+    pendingGhostLoad_.store(false, std::memory_order_release);
+    pendingGhostSave_.store(false, std::memory_order_release);
+    ghostRefValid_.store(false, std::memory_order_release);
+    if (ghostMux_ && xSemaphoreTake(ghostMux_, pdMS_TO_TICKS(15)) == pdTRUE) {
+      if (ghostRefBins_) {
+        memset(ghostRefBins_, 0, hud_pure::MAX_STAGE_GHOST_BINS * sizeof(float));
+      }
+      ghostRefCount_ = 0;
+      ghostRefTotalSec_ = 0.0f;
+      pendingGhostSlug_[0] = '\0';
+      xSemaphoreGive(ghostMux_);
+    }
+    auto clearHudFields = [&]() {
+      S.rallyGhostLoaded = false;
+      S.rallyGhostTotalSec = 0.0f;
+    };
+    if (acquireDataLock) {
+      if (xDataMutex &&
+          xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(40)) == pdTRUE) {
+        clearHudFields();
+        xSemaphoreGive(xDataMutex);
+      }
+    } else {
+      clearHudFields();
+    }
   }
 
   void ghostResetRun() {
@@ -3002,8 +3174,11 @@ public:
 
   float ghostRefTotalSec() const { return ghostRefTotalSec_; }
 
-  void processPendingFsOps() {
-    if (!S.littleFsOk || !xSdMutex)
+  void processPendingFsOps(const std::atomic<bool> *abortFlag = nullptr) {
+    auto shouldAbort = [&]() -> bool {
+      return abortFlag && abortFlag->load(std::memory_order_acquire);
+    };
+    if (!S.littleFsOk || !xSdMutex || shouldAbort())
       return;
     const bool doRefresh =
         pendingRefreshList_.exchange(false, std::memory_order_acq_rel);
@@ -3017,33 +3192,57 @@ public:
         pendingGhostSave_.exchange(false, std::memory_order_acq_rel);
     if (!doRefresh && delIdx < 0 && loadIdx < 0 && !doGhostLoad && !doGhostSave)
       return;
-    if (xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
-      if (doRefresh)
+    auto rearmAll = [&](bool r, int16_t d, int16_t l, bool gl, bool gs) {
+      if (r)
         pendingRefreshList_.store(true, std::memory_order_release);
-      if (delIdx >= 0)
-        pendingDeleteIdx_.store(delIdx, std::memory_order_release);
-      if (loadIdx >= 0)
-        pendingLoadIdx_.store(loadIdx, std::memory_order_release);
-      if (doGhostLoad)
+      if (d >= 0)
+        pendingDeleteIdx_.store(d, std::memory_order_release);
+      if (l >= 0)
+        pendingLoadIdx_.store(l, std::memory_order_release);
+      if (gl)
         pendingGhostLoad_.store(true, std::memory_order_release);
-      if (doGhostSave)
+      if (gs)
         pendingGhostSave_.store(true, std::memory_order_release);
+    };
+    if (shouldAbort() ||
+        xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+      rearmAll(doRefresh, delIdx, loadIdx, doGhostLoad, doGhostSave);
       return;
     }
     if (!LittleFS.exists("/recce"))
       LittleFS.mkdir("/recce");
 
+    if (shouldAbort()) {
+      xSemaphoreGive(xSdMutex);
+      rearmAll(doRefresh, delIdx, loadIdx, doGhostLoad, doGhostSave);
+      return;
+    }
     if (doRefresh) {
       scanSavedListLocked();
+    }
+    if (shouldAbort()) {
+      xSemaphoreGive(xSdMutex);
+      rearmAll(false, delIdx, loadIdx, doGhostLoad, doGhostSave);
+      return;
     }
     char deletedRecceFile[48] = "";
     if (delIdx >= 0) {
       deleteSavedRecceLocked((uint8_t)delIdx, deletedRecceFile,
                              sizeof(deletedRecceFile));
     }
+    if (shouldAbort()) {
+      xSemaphoreGive(xSdMutex);
+      rearmAll(false, -1, loadIdx, doGhostLoad, doGhostSave);
+      return;
+    }
     LoadedRecceApply loadedApply = {};
     if (loadIdx >= 0) {
       loadSavedRecceLocked((uint8_t)loadIdx, loadedApply);
+    }
+    if (shouldAbort()) {
+      xSemaphoreGive(xSdMutex);
+      rearmAll(false, -1, -1, doGhostLoad, doGhostSave);
+      return;
     }
     bool ghostApplyValid = false;
     bool ghostLoadedVal = false;
@@ -3080,6 +3279,7 @@ public:
         if (strcmp(S.activeRecceFile, deletedRecceFile) == 0) {
           S.activeRecceFile[0] = '\0';
           S.activeRecceName[0] = '\0';
+          ghostClearRef(false);
         }
         xSemaphoreGive(xDataMutex);
       }
@@ -3089,6 +3289,10 @@ public:
     if (loadedApply.ok) {
       if (xDataMutex &&
           xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(60)) == pdTRUE) {
+        if (S.runState == STATE_RUNNING ||
+            S.runState == STATE_STAGING_COUNTDOWN) {
+          stopActiveStageRunLocked(nullptr, false);
+        }
         S.rallyGhostLoaded = loadedApply.ghostLoaded;
         S.rallyGhostTotalSec = loadedApply.ghostTotalSec;
         S.stageIdx = 0;
@@ -3198,6 +3402,32 @@ public:
     return ok;
   }
 
+  bool copyNotePair(uint16_t idx, RecceNote &outCur, bool &outHasNext,
+                    RecceNote &outNext, uint16_t *outCount = nullptr) const {
+    outHasNext = false;
+    if (outCount)
+      *outCount = 0;
+    if (!notes_)
+      return false;
+    bool ok = false;
+    if (lockNotes(10)) {
+      const uint16_t nc = noteCount_.load(std::memory_order_acquire);
+      if (outCount)
+        *outCount = nc;
+      if (nc > 0) {
+        const uint16_t safeIdx = (idx < nc) ? idx : (uint16_t)(nc - 1U);
+        outCur = notes_[safeIdx];
+        if ((uint16_t)(safeIdx + 1U) < nc) {
+          outNext = notes_[safeIdx + 1U];
+          outHasNext = true;
+        }
+        ok = true;
+      }
+      unlockNotes();
+    }
+    return ok;
+  }
+
   uint16_t getNoteCount() const {
     return noteCount_.load(std::memory_order_acquire);
   }
@@ -3210,6 +3440,15 @@ public:
   }
   bool isStageDelArmed() const {
     return stageDelArmed_.load(std::memory_order_acquire);
+  }
+  bool isNoteDelArmed(uint32_t nowMs = millis()) const {
+    const uint32_t untilMs =
+        noteDelConfirmUntilMs_.load(std::memory_order_acquire);
+    return (untilMs != 0UL) && ((int32_t)(nowMs - untilMs) < 0);
+  }
+  void disarmNoteDel() {
+    noteDelConfirmUntilMs_.store(0UL, std::memory_order_relaxed);
+    noteDelConfirmIdx_.store(-1, std::memory_order_relaxed);
   }
   bool isUnsavedDirty() const {
     return unsavedDirty_.load(std::memory_order_acquire);
@@ -3792,51 +4031,59 @@ public:
       snprintf(base, sizeof(base), "/recce/T4S3_%s_P1", stageSlug);
       char csvPath[64];
       snprintf(csvPath, sizeof(csvPath), "%s_PN.csv", base);
-      File f = LittleFS.open(csvPath, "w");
-      if (f) {
-        f.println("idx,distance_m,gap_to_next_m,direction,grade,modifiers,"
-                  "severity,lat,lon,auto");
-        for (uint16_t i = 0; i < genCnt; i++) {
-          if ((i & 15U) == 15U) {
-            recceFeedWdt();
-            vTaskDelay(1);
-          }
-          const RecceNote &n = tmpNotes[i];
-          const uint32_t nextD = (i + 1 < genCnt)
-                                     ? tmpNotes[i + 1].distM
-                                     : (uint32_t)fmaxf(0.0f, totalLenM);
-          const int32_t gap =
-              max((int32_t)0, (int32_t)nextD - (int32_t)n.distM);
-          f.printf("%u,%lu,%ld,", (unsigned)(i + 1), (unsigned long)n.distM,
-                   (long)gap);
-          writeCsvField(f, n.dir);
-          f.printf(",%u,", (unsigned)n.grade);
-          writeCsvField(f, n.mods);
-          f.printf(",%s,%.6f,%.6f,1\n", n.sev, n.lat, n.lon);
-        }
-        f.close();
-      }
+      (void)hudLittleFsWriteAtomicLocked(
+          csvPath,
+          [&](File &f) -> bool {
+            f.println("idx,distance_m,gap_to_next_m,direction,grade,modifiers,"
+                      "severity,lat,lon,auto");
+            for (uint16_t i = 0; i < genCnt; i++) {
+              if ((i & 15U) == 15U) {
+                recceFeedWdt();
+                vTaskDelay(1);
+              }
+              const RecceNote &n = tmpNotes[i];
+              const uint32_t nextD = (i + 1 < genCnt)
+                                         ? tmpNotes[i + 1].distM
+                                         : (uint32_t)fmaxf(0.0f, totalLenM);
+              const int32_t gap =
+                  max((int32_t)0, (int32_t)nextD - (int32_t)n.distM);
+              f.printf("%u,%lu,%ld,", (unsigned)(i + 1), (unsigned long)n.distM,
+                       (long)gap);
+              writeCsvField(f, n.dir);
+              f.printf(",%u,", (unsigned)n.grade);
+              writeCsvField(f, n.mods);
+              f.printf(",%s,%.6f,%.6f,1\n", n.sev, n.lat, n.lon);
+              if (f.getWriteError())
+                return false;
+            }
+            return !f.getWriteError();
+          },
+          16U);
       char mPath[64];
       snprintf(mPath, sizeof(mPath), "%s_META.ini", base);
-      File mf = LittleFS.open(mPath, "w");
-      if (mf) {
-        const double stLat = spec.sf.valid ? 0.5 * (spec.sf.latA + spec.sf.latB)
-                                           : (double)pts[0].lat;
-        const double stLon = spec.sf.valid ? 0.5 * (spec.sf.lonA + spec.sf.lonB)
-                                           : (double)pts[0].lon;
-        const double fnLat = spec.fin.valid
-                                 ? 0.5 * (spec.fin.latA + spec.fin.latB)
-                                 : (double)pts[count - 1].lat;
-        const double fnLon = spec.fin.valid
-                                 ? 0.5 * (spec.fin.lonA + spec.fin.lonB)
-                                 : (double)pts[count - 1].lon;
-        mf.printf("name=%s\nstage_id=%s\npass=1\nlen_m=%.1f\nsep=1\n"
-                  "st_ok=1\nst_lat=%.7f\nst_lon=%.7f\n"
-                  "fn_ok=1\nfn_lat=%.7f\nfn_lon=%.7f\n",
-                  spec.name, spec.id, (double)totalLenM, stLat, stLon, fnLat,
-                  fnLon);
-        mf.close();
-      }
+      (void)hudLittleFsWriteAtomicLocked(
+          mPath,
+          [&](File &mf) -> bool {
+            const double stLat = spec.sf.valid
+                                     ? 0.5 * (spec.sf.latA + spec.sf.latB)
+                                     : (double)pts[0].lat;
+            const double stLon = spec.sf.valid
+                                     ? 0.5 * (spec.sf.lonA + spec.sf.lonB)
+                                     : (double)pts[0].lon;
+            const double fnLat = spec.fin.valid
+                                     ? 0.5 * (spec.fin.latA + spec.fin.latB)
+                                     : (double)pts[count - 1].lat;
+            const double fnLon = spec.fin.valid
+                                     ? 0.5 * (spec.fin.lonA + spec.fin.lonB)
+                                     : (double)pts[count - 1].lon;
+            mf.printf("name=%s\nstage_id=%s\npass=1\nlen_m=%.1f\nsep=1\n"
+                      "st_ok=1\nst_lat=%.7f\nst_lon=%.7f\n"
+                      "fn_ok=1\nfn_lat=%.7f\nfn_lon=%.7f\n",
+                      spec.name, spec.id, (double)totalLenM, stLat, stLon,
+                      fnLat, fnLon);
+            return !mf.getWriteError();
+          },
+          16U);
       scanSavedListLocked();
       xSemaphoreGive(xSdMutex);
     }
@@ -4030,49 +4277,57 @@ public:
       char base[48], csvPath[64], mPath[64];
       snprintf(base, sizeof(base), "/recce/T4S3_%s_P1", stageSlug);
       snprintf(csvPath, sizeof(csvPath), "%s_PN.csv", base);
-      File f = LittleFS.open(csvPath, "w");
-      if (f) {
-        f.println("idx,distance_m,gap_to_next_m,direction,grade,modifiers,"
-                  "severity,lat,lon,auto");
-        for (uint16_t i = 0; i < cnt; i++) {
-          if ((i & 15U) == 15U) {
-            recceFeedWdt();
-            vTaskDelay(1);
-          }
-          const RecceNote &n = tmp[i];
-          const uint32_t nextD =
-              (i + 1 < cnt) ? tmp[i + 1].distM : (uint32_t)totalLenM;
-          const int32_t gap =
-              max((int32_t)0, (int32_t)nextD - (int32_t)n.distM);
-          f.printf("%u,%lu,%ld,", (unsigned)(i + 1), (unsigned long)n.distM,
-                   (long)gap);
-          writeCsvField(f, n.dir);
-          f.printf(",%u,", (unsigned)n.grade);
-          writeCsvField(f, n.mods);
-          f.printf(",%s,%.6f,%.6f,0\n", n.sev, n.lat, n.lon);
-        }
-        f.close();
-      }
+      (void)hudLittleFsWriteAtomicLocked(
+          csvPath,
+          [&](File &f) -> bool {
+            f.println("idx,distance_m,gap_to_next_m,direction,grade,modifiers,"
+                      "severity,lat,lon,auto");
+            for (uint16_t i = 0; i < cnt; i++) {
+              if ((i & 15U) == 15U) {
+                recceFeedWdt();
+                vTaskDelay(1);
+              }
+              const RecceNote &n = tmp[i];
+              const uint32_t nextD =
+                  (i + 1 < cnt) ? tmp[i + 1].distM : (uint32_t)totalLenM;
+              const int32_t gap =
+                  max((int32_t)0, (int32_t)nextD - (int32_t)n.distM);
+              f.printf("%u,%lu,%ld,", (unsigned)(i + 1), (unsigned long)n.distM,
+                       (long)gap);
+              writeCsvField(f, n.dir);
+              f.printf(",%u,", (unsigned)n.grade);
+              writeCsvField(f, n.mods);
+              f.printf(",%s,%.6f,%.6f,0\n", n.sev, n.lat, n.lon);
+              if (f.getWriteError())
+                return false;
+            }
+            return !f.getWriteError();
+          },
+          16U);
       snprintf(mPath, sizeof(mPath), "%s_META.ini", base);
-      File mf = LittleFS.open(mPath, "w");
-      if (mf) {
-        const double stLat =
-            spec.sf.valid ? 0.5 * (spec.sf.latA + spec.sf.latB) : tmp[0].lat;
-        const double stLon =
-            spec.sf.valid ? 0.5 * (spec.sf.lonA + spec.sf.lonB) : tmp[0].lon;
-        const double fnLat = spec.fin.valid
-                                 ? 0.5 * (spec.fin.latA + spec.fin.latB)
-                                 : tmp[cnt - 1].lat;
-        const double fnLon = spec.fin.valid
-                                 ? 0.5 * (spec.fin.lonA + spec.fin.lonB)
-                                 : tmp[cnt - 1].lon;
-        mf.printf("name=%s\nstage_id=%s\npass=1\nlen_m=%.1f\nsep=1\n"
-                  "st_ok=1\nst_lat=%.7f\nst_lon=%.7f\n"
-                  "fn_ok=1\nfn_lat=%.7f\nfn_lon=%.7f\n",
-                  spec.name, spec.id, (double)totalLenM, stLat, stLon, fnLat,
-                  fnLon);
-        mf.close();
-      }
+      (void)hudLittleFsWriteAtomicLocked(
+          mPath,
+          [&](File &mf) -> bool {
+            const double stLat = spec.sf.valid
+                                     ? 0.5 * (spec.sf.latA + spec.sf.latB)
+                                     : tmp[0].lat;
+            const double stLon = spec.sf.valid
+                                     ? 0.5 * (spec.sf.lonA + spec.sf.lonB)
+                                     : tmp[0].lon;
+            const double fnLat = spec.fin.valid
+                                     ? 0.5 * (spec.fin.latA + spec.fin.latB)
+                                     : tmp[cnt - 1].lat;
+            const double fnLon = spec.fin.valid
+                                     ? 0.5 * (spec.fin.lonA + spec.fin.lonB)
+                                     : tmp[cnt - 1].lon;
+            mf.printf("name=%s\nstage_id=%s\npass=1\nlen_m=%.1f\nsep=1\n"
+                      "st_ok=1\nst_lat=%.7f\nst_lon=%.7f\n"
+                      "fn_ok=1\nfn_lat=%.7f\nfn_lon=%.7f\n",
+                      spec.name, spec.id, (double)totalLenM, stLat, stLon,
+                      fnLat, fnLon);
+            return !mf.getWriteError();
+          },
+          16U);
       scanSavedListLocked();
       xSemaphoreGive(xSdMutex);
     }
@@ -4137,11 +4392,7 @@ public:
       bestPass = 1;
     }
 
-    if (!LittleFS.exists(csvPath)) {
-      xSemaphoreGive(xSdMutex);
-      return 0;
-    }
-    File f = LittleFS.open(csvPath, "r");
+    File f = hudLittleFsOpenReadWithTmpFallbackLocked(csvPath);
     if (!f) {
       xSemaphoreGive(xSdMutex);
       return 0;
@@ -4290,6 +4541,8 @@ private:
   std::atomic<bool> pendingGhostSave_{false};
   std::atomic<bool> clearArmed_{false};
   std::atomic<bool> stageDelArmed_{false};
+  std::atomic<uint32_t> noteDelConfirmUntilMs_{0};
+  std::atomic<int16_t> noteDelConfirmIdx_{-1};
   std::atomic<bool> unsavedDirty_{false};
   std::atomic<bool> pendingLinkedStageReady_{false};
   char pendingLinkedStageId_[20] = "";
@@ -4400,7 +4653,7 @@ private:
   }
 
   static void parseMetaIniLocked(const char *metaPath, RecceFileEntry &e) {
-    File mf = LittleFS.open(metaPath, "r");
+    File mf = hudLittleFsOpenReadWithTmpFallbackLocked(metaPath);
     if (!mf)
       return;
     char line[96];
@@ -4461,6 +4714,8 @@ private:
       return;
 
     uint8_t cnt = 0;
+    hudLittleFsRecoverDirTmpSuffixLocked("/recce", "_PN.csv");
+    hudLittleFsRecoverDirTmpSuffixLocked("/recce", "_META.ini");
     File dir = LittleFS.open("/recce");
     if (dir && dir.isDirectory()) {
       File entry = dir.openNextFile();
@@ -4578,7 +4833,7 @@ private:
     bool loaded = false;
     float totalSec = 0.0f;
     uint16_t cnt = 0;
-    File gf = LittleFS.open(gPath, "r");
+    File gf = hudLittleFsOpenReadWithTmpFallbackLocked(gPath);
     if (gf && gf.size() >= 12) {
       uint32_t magic = 0;
       float tot = 0.0f;
@@ -4653,17 +4908,22 @@ private:
       xSemaphoreGive(ghostMux_);
     }
     if (cnt >= 4 && tot > 1.0f) {
-      File gf = LittleFS.open(gPath, "w");
-      if (gf) {
-        uint32_t magic = 0x52474831UL;
-        uint16_t res = 1;
-        gf.write((const uint8_t *)&magic, 4);
-        gf.write((const uint8_t *)&tot, 4);
-        gf.write((const uint8_t *)&cnt, 2);
-        gf.write((const uint8_t *)&res, 2);
-        gf.write((const uint8_t *)snap, (size_t)cnt * sizeof(float));
-        gf.close();
-      }
+      const size_t bytes = (size_t)cnt * sizeof(float);
+      const size_t totalBytes = 12U + bytes;
+      (void)hudLittleFsWriteAtomicLocked(
+          gPath,
+          [&](File &gf) -> bool {
+            uint32_t magic = 0x52474831UL;
+            uint16_t res = 1;
+            const size_t w1 = gf.write((const uint8_t *)&magic, 4);
+            const size_t w2 = gf.write((const uint8_t *)&tot, 4);
+            const size_t w3 = gf.write((const uint8_t *)&cnt, 2);
+            const size_t w4 = gf.write((const uint8_t *)&res, 2);
+            const size_t w5 = gf.write((const uint8_t *)snap, bytes);
+            return (w1 == 4U && w2 == 4U && w3 == 2U && w4 == 2U &&
+                    w5 == bytes);
+          },
+          totalBytes, totalBytes);
     }
     free(snap);
   }
@@ -4686,7 +4946,7 @@ private:
       return false;
     char csvPath[64];
     snprintf(csvPath, sizeof(csvPath), "%s_PN.csv", entry.basePath);
-    File f = LittleFS.open(csvPath, "r");
+    File f = hudLittleFsOpenReadWithTmpFallbackLocked(csvPath);
     if (!f)
       return false;
 
@@ -5362,6 +5622,9 @@ public:
         Serial.printf("[TLOG] hdr_fail path=%s gz=%d\n", name,
                       useGzip_ ? 1 : 0);
         logFile_.close();
+        if (name[0] && LittleFS.exists(name)) {
+          LittleFS.remove(name);
+        }
         curLogPath_[0] = '\0';
         fileOpen_.store(false, std::memory_order_release);
         xSemaphoreGive(xSdMutex);
@@ -5382,6 +5645,9 @@ public:
     } else {
       lastOpenErr_.store(5, std::memory_order_relaxed);
       Serial.printf("[TLOG] open_fail path=%s\n", name);
+      if (hudLittleFsFreeBytesLocked() < MIN_FREE_FLASH_BYTES) {
+        hudLittleFsRaiseStorageFullWarn();
+      }
     }
     bool opened = (bool)logFile_;
     if (opened) {
@@ -5547,12 +5813,29 @@ public:
 
     if (!wantWriteRow) {
       bool flushOk = flushBufferLocked();
+      bool halted = false;
       if (!flushOk) {
         errStreak_++;
+        if (errStreak_ >= 2) {
+          logFile_.close();
+          curLogPath_[0] = '\0';
+          csvUsed_ = 0;
+          fileOpen_.store(false, std::memory_order_release);
+          halted = true;
+        }
       } else {
         errStreak_ = 0;
       }
       xSemaphoreGive(xSdMutex);
+      if (halted) {
+        updateSharedLogState(true, false, false, false, true, true);
+        UiLang l = HudI18n::instance().lang();
+        AudioEngine::instance().enqueueTone(620, 90, 0.40f, 3, 45, true);
+        showHudSevereAlert(l == LANG_ES ? "MEMORIA LLENA" : "FLASH FULL",
+                           l == LANG_ES ? "NO GRABA · DESCARGA USB"
+                                        : "NOT RECORDING · DOWNLOAD USB",
+                           COLOR_RED, 2000UL, SEVERE_ICON_FLASH);
+      }
       return;
     }
 

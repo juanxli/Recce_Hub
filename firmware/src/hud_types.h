@@ -24,9 +24,9 @@
 #define PIN_BTN_3 1
 #define PIN_BTN_BOOT 0
 
-#define PIN_LED_DATA 48 // 23x LEDs (WS2812B DI or HD107S DI via SN74LV1T34)
+#define PIN_LED_DATA 2 // 23x LEDs (HD107S DI via SN74LV1T34; microSD unused)
 #ifndef PIN_LED_CLK
-#define PIN_LED_CLK 2 // HD107S SPI2 SCLK -> CI via SN74LV1T34 (microSD unused)
+#define PIN_LED_CLK 48 // HD107S SPI2 SCLK -> CI via SN74LV1T34
 #endif
 #ifndef HUD_LED_DRIVER_HD107S
 #define HUD_LED_DRIVER_HD107S 1 // 0 = WS2812B RMT (1-wire), 1 = HD107S SPI2 DMA
@@ -836,6 +836,7 @@ struct TrackProState {
   int8_t lastCrossedIdx = -1;
   bool pitLimiterOn = false;
   bool inPitLane = false;
+  bool onMainTrack = false;
   uint8_t pitSpeedLimitKph = 60;
   bool brakeBoardActive = false;
   float brakeTargetMeters = 0.0f;
@@ -1211,8 +1212,13 @@ struct HUDState {
   double gpsLon = 0.0;
   float gpsAltM = 0.0f;
   float gpsHeadingDeg = 0.0f;
+  double fusedLat = 0.0;
+  double fusedLon = 0.0;
+  float fusedHeadingDeg = 0.0f;
+  bool poseFusedOk = false;
   float distMeters = 0.0f;
   float elapsedSec = 0.0f;
+  int64_t runStartUs = 0;
   float avgSpeedKph = 0.0f;
   float deltaSec = 0.0f;
   float deltaRateSps = 0.0f;
@@ -1394,6 +1400,7 @@ struct HUDState {
 
   // Test Timers
   float ledTestTimerSec = 0.0f;
+  float thermalStressSec = 0.0f; // >0: thermal stress test (LEDs/OLED uncapped + CPU burn)
   float ledPreviewTimerSec = 0.0f;
   float shiftTestTimerSec = 0.0f;
   uint16_t shiftPreTestRpm = 0;
@@ -1601,8 +1608,7 @@ inline StageDef hudResolveStage(const HUDState &hs, uint8_t idx = 255) {
       if (hs.activeTrackTargetSec > 0.0f) {
         def.targetSec = hs.activeTrackTargetSec;
       }
-    } else if (def.type == TYPE_RALLY && hs.activeRecceFile[0] &&
-               hs.activeTrackLenKm > 0.05f) {
+    } else if (def.type == TYPE_RALLY && hs.activeTrackLenKm > 0.05f) {
       def.lengthKm = hs.activeTrackLenKm;
       def.splitsKm[0] = def.lengthKm * 0.25f;
       def.splitsKm[1] = def.lengthKm * 0.50f;

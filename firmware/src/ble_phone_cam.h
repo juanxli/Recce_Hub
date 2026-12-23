@@ -1723,8 +1723,35 @@ private:
                    !xferCancelReq_.load(std::memory_order_acquire) &&
                    (connHandle_.load(std::memory_order_acquire) != 0xFFFF ||
                     coord.hasPhoneDataSub()) &&
-                   (millis() - waitStart) < 450UL) {
+                   S.powerPhase != PHASE_SLEEP &&
+                   (millis() - waitStart) < 900UL) {
               vTaskDelay(pdMS_TO_TICKS(4));
+            }
+            if (!xferAckReq_.load(std::memory_order_acquire) &&
+                !xferCancelReq_.load(std::memory_order_acquire) &&
+                (connHandle_.load(std::memory_order_acquire) != 0xFFFF ||
+                 coord.hasPhoneDataSub()) &&
+                S.powerPhase != PHASE_SLEEP) {
+              uint32_t graceStart = millis();
+              while (!xferAckReq_.load(std::memory_order_acquire) &&
+                     !xferCancelReq_.load(std::memory_order_acquire) &&
+                     (connHandle_.load(std::memory_order_acquire) != 0xFFFF ||
+                      coord.hasPhoneDataSub()) &&
+                     S.powerPhase != PHASE_SLEEP &&
+                     (millis() - graceStart) < 250UL) {
+                vTaskDelay(pdMS_TO_TICKS(4));
+              }
+            }
+            if (!xferAckReq_.load(std::memory_order_acquire)) {
+              if (!xferCancelReq_.load(std::memory_order_acquire) &&
+                  (connHandle_.load(std::memory_order_acquire) != 0xFFFF ||
+                   coord.hasPhoneDataSub()) &&
+                  S.powerPhase != PHASE_SLEEP) {
+                appendLogRing(S.phone.logLines, S.phone.logCount,
+                              "[DATA] Window ACK timeout - abort");
+              }
+              aborted = true;
+              break;
             }
           } else {
             vTaskDelay(pdMS_TO_TICKS(22));
@@ -1983,6 +2010,8 @@ private:
   void onCentralDropHandled() {
     if (connectReq_)
       return;
+    if (pPhoneClient_ && pPhoneClient_->isConnected())
+      return;
     bool wasLinked = false;
     withPhoneCamDataLock([&]() {
       if (connHandle_.load(std::memory_order_acquire) != 0xFFFF)
@@ -2077,6 +2106,7 @@ private:
     if (pPhoneClient_->isConnected())
       pPhoneClient_->disconnect();
     BleRadioCoordinator::waitGapConnIdle(600);
+    dropPending_ = false;
 
     NimBLEAddress addr1(std::string(dialMac), usedType);
     Serial.printf("[PHN_BLE] Dialing %s (type=%u)...\n", dialMac,
@@ -2089,6 +2119,7 @@ private:
                     err1, (unsigned)altType);
       BleRadioCoordinator::waitGapConnIdle(600);
       vTaskDelay(pdMS_TO_TICKS(140));
+      dropPending_ = false;
       if (!dialAborted() && S.powerPhase != PHASE_SLEEP) {
         NimBLEAddress addr2(std::string(dialMac), altType);
         ok = pPhoneClient_->connect(addr2, true);
@@ -2102,6 +2133,7 @@ private:
       if (pPhoneClient_->isConnected())
         pPhoneClient_->disconnect();
       BleRadioCoordinator::waitGapConnIdle(600);
+      dropPending_ = false;
       releaseDial();
       if (dialAborted())
         return false;
@@ -4458,71 +4490,82 @@ private:
 
         // Every 3rd auto-retry while camera is away, run a brief 2s silent
         // background scan to pick up rotated MACs / newly powered-on cameras.
-        if (!useBgFound && bProto != CAM_NONE && !bleUiOpen &&
-            curRunState != STATE_STAGING_COUNTDOWN && reconnectFails_ >= 2U &&
-            ((++bgScanCycle_) % 3U) == 0U) {
-          portENTER_CRITICAL(&camActionMux_);
-          bgMatchProto_ = bProto;
-          strncpy(bgMatchMac_, bMac, sizeof(bgMatchMac_) - 1);
-          bgMatchMac_[sizeof(bgMatchMac_) - 1] = '\0';
-          strncpy(bgMatchName_, bName, sizeof(bgMatchName_) - 1);
-          bgMatchName_[sizeof(bgMatchName_) - 1] = '\0';
-          bgFoundReady_ = false;
-          bgFoundScore_ = 0;
-          bgFoundRssi_ = -127;
-          bgFoundMac_[0] = '\0';
-          bgFoundName_[0] = '\0';
-          portEXIT_CRITICAL(&camActionMux_);
-          bgScanStartMs_ = millis();
-          bgScanActive_.store(true, std::memory_order_release);
-          coord.requestScan(SCAN_CAM, 2);
-          nextReconnectMs_ = millis() + 3000UL;
-        } else if ((useBgFound ? dialMacBuf[0] : bMac[0]) &&
-                   bProto != CAM_NONE) {
-          const char *effMac = useBgFound ? dialMacBuf : bMac;
-          const char *effName = useBgFound
-                                    ? (dialNameBuf[0] ? dialNameBuf : effMac)
-                                    : (bName[0] ? bName : effMac);
-          bool restored = false;
-          if (!cmdMutex_ ||
-              xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(30)) == pdTRUE) {
-            if (!connectReq_) {
-              targetProto_ = bProto;
-              strncpy(targetMac_, effMac, sizeof(targetMac_) - 1);
-              targetMac_[sizeof(targetMac_) - 1] = '\0';
-              strncpy(targetName_, effName, sizeof(targetName_) - 1);
-              targetName_[sizeof(targetName_) - 1] = '\0';
-              targetAddrType_ = dialTypeBuf;
-              instaClientMode_ =
-                  (bProto == CAM_INSTA360) && bondedInstaClientMode_;
-              restored = true;
-            }
-            if (cmdMutex_)
-              xSemaphoreGive(cmdMutex_);
-          }
-          if (restored) {
-            bool radioBusy = false;
-            if (!connectCentralCamera(false, radioBusy)) {
-              withPhoneCamDataLock([&]() {
-                if (S.cam.state == CAM_CONNECTING)
-                  S.cam.state = CAM_LOST;
-              });
-              if (radioBusy) {
-                nextReconnectMs_ = millis() + 1000UL;
-              } else {
-                if (reconnectFails_ < 4U)
-                  reconnectFails_++;
-                nextReconnectMs_ =
-                    millis() + camAutoRetryDelayMs(reconnectFails_);
-              }
-            }
+        const bool wantBgScan =
+            (!useBgFound && bProto != CAM_NONE && !bleUiOpen &&
+             curRunState != STATE_STAGING_COUNTDOWN && reconnectFails_ >= 2U);
+        if (wantBgScan && ((bgScanCycle_ + 1U) % 3U) == 0U) {
+          if (coord.isDialBusy() || coord.isManualDialPending() ||
+              coord.isObdAutoDialPending() || coord.isScanning()) {
+            nextReconnectMs_ = millis() + 1000UL;
           } else {
-            nextReconnectMs_ = millis() + 500UL;
+            bgScanCycle_++;
+            portENTER_CRITICAL(&camActionMux_);
+            bgMatchProto_ = bProto;
+            strncpy(bgMatchMac_, bMac, sizeof(bgMatchMac_) - 1);
+            bgMatchMac_[sizeof(bgMatchMac_) - 1] = '\0';
+            strncpy(bgMatchName_, bName, sizeof(bgMatchName_) - 1);
+            bgMatchName_[sizeof(bgMatchName_) - 1] = '\0';
+            bgFoundReady_ = false;
+            bgFoundScore_ = 0;
+            bgFoundRssi_ = -127;
+            bgFoundMac_[0] = '\0';
+            bgFoundName_[0] = '\0';
+            portEXIT_CRITICAL(&camActionMux_);
+            bgScanStartMs_ = millis();
+            bgScanActive_.store(true, std::memory_order_release);
+            coord.requestScan(SCAN_CAM, 2);
+            nextReconnectMs_ = millis() + 3000UL;
           }
         } else {
-          if (reconnectFails_ < 4U)
-            reconnectFails_++;
-          nextReconnectMs_ = millis() + camAutoRetryDelayMs(reconnectFails_);
+          if (wantBgScan) {
+            bgScanCycle_++;
+          }
+          if ((useBgFound ? dialMacBuf[0] : bMac[0]) && bProto != CAM_NONE) {
+            const char *effMac = useBgFound ? dialMacBuf : bMac;
+            const char *effName = useBgFound
+                                      ? (dialNameBuf[0] ? dialNameBuf : effMac)
+                                      : (bName[0] ? bName : effMac);
+            bool restored = false;
+            if (!cmdMutex_ ||
+                xSemaphoreTake(cmdMutex_, pdMS_TO_TICKS(30)) == pdTRUE) {
+              if (!connectReq_) {
+                targetProto_ = bProto;
+                strncpy(targetMac_, effMac, sizeof(targetMac_) - 1);
+                targetMac_[sizeof(targetMac_) - 1] = '\0';
+                strncpy(targetName_, effName, sizeof(targetName_) - 1);
+                targetName_[sizeof(targetName_) - 1] = '\0';
+                targetAddrType_ = dialTypeBuf;
+                instaClientMode_ =
+                    (bProto == CAM_INSTA360) && bondedInstaClientMode_;
+                restored = true;
+              }
+              if (cmdMutex_)
+                xSemaphoreGive(cmdMutex_);
+            }
+            if (restored) {
+              bool radioBusy = false;
+              if (!connectCentralCamera(false, radioBusy)) {
+                withPhoneCamDataLock([&]() {
+                  if (S.cam.state == CAM_CONNECTING)
+                    S.cam.state = CAM_LOST;
+                });
+                if (radioBusy) {
+                  nextReconnectMs_ = millis() + 1000UL;
+                } else {
+                  if (reconnectFails_ < 4U)
+                    reconnectFails_++;
+                  nextReconnectMs_ =
+                      millis() + camAutoRetryDelayMs(reconnectFails_);
+                }
+              }
+            } else {
+              nextReconnectMs_ = millis() + 500UL;
+            }
+          } else {
+            if (reconnectFails_ < 4U)
+              reconnectFails_++;
+            nextReconnectMs_ = millis() + camAutoRetryDelayMs(reconnectFails_);
+          }
         }
       }
 

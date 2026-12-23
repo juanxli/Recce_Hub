@@ -277,8 +277,8 @@ static const CarMountPreset kCarMountPresets[CAR_MOUNT_PRESET_COUNT] = {
     {"REAR DECK", "BANDEJA TRAS.", "REAR", "TRASERA", 0.00f, -1.10f, 139, 314},
 };
 
-static volatile bool s_saveSettingsReq = false;
-static volatile bool s_backupCfgFsReq = false;
+static std::atomic<bool> s_saveSettingsReq{false};
+static std::atomic<bool> s_backupCfgFsReq{false};
 static bool s_nvsMissingCalBackup = false;
 static bool s_mountPickerOpen = false;
 static bool s_lapDebugOpen = false;
@@ -563,7 +563,9 @@ struct EvImuPowerFilter {
   uint8_t medIdx = 0;
   float lpf1 = 0.0f;
   float lpf2 = 0.0f;
+  float fastLedLpf = 0.0f;
   float outLongG = 0.0f;
+  float outLedLongG = 0.0f;
   float bumpEnv = 0.0f;
   float bumpHoldSec = 0.0f;
   float gnssLongFilt = 0.0f;
@@ -579,7 +581,7 @@ struct EvImuPowerFilter {
     for (int i = 0; i < 5; i++)
       medBuf[i] = 0.0f;
     medIdx = 0;
-    lpf1 = lpf2 = outLongG = 0.0f;
+    lpf1 = lpf2 = fastLedLpf = outLongG = outLedLongG = 0.0f;
     bumpEnv = bumpHoldSec = 0.0f;
     gnssLongFilt = 0.0f;
     gnssAgeSec = 99.0f;
@@ -628,7 +630,7 @@ struct EvImuPowerFilter {
     if (!initialized) {
       for (int i = 0; i < 5; i++)
         medBuf[i] = clampedIn;
-      lpf1 = lpf2 = outLongG = clampedIn;
+      lpf1 = lpf2 = fastLedLpf = outLongG = outLedLongG = clampedIn;
       initialized = true;
     } else {
       medBuf[medIdx] = clampedIn;
@@ -636,33 +638,44 @@ struct EvImuPowerFilter {
     }
     const float medLong = median5(medBuf);
 
-    // Mount-angle-independent road bump detector (vertical G + pitch/roll
-    // shock) Pitch gating disabled below 8 km/h so slow indoor bench tilts stay
-    // responsive.
-    const float vertShock = constrain((vertDynG - 0.11f) / 0.26f, 0.0f, 1.0f);
+    // Mount-angle-independent road bump detector (vertical G + severe pitch/roll
+    // shock; threshold set high enough that normal braking dive & cornering
+    // body roll never trigger pothole hold).
+    const float vertShock = constrain((vertDynG - 0.14f) / 0.28f, 0.0f, 1.0f);
     const float pitchShock =
         (speedKph >= 8.0f)
-            ? constrain((pitchRollRads - 0.30f) / 0.70f, 0.0f, 1.0f)
+            ? constrain((pitchRollRads - 0.72f) / 0.90f, 0.0f, 1.0f)
             : 0.0f;
     const float instBump = max(vertShock, pitchShock);
-    if (instBump > 0.22f) {
-      bumpHoldSec = max(bumpHoldSec, 0.22f);
+    if (instBump > 0.30f) {
+      bumpHoldSec = max(bumpHoldSec, 0.10f);
     } else if (bumpHoldSec > 0.0f) {
       bumpHoldSec = max(0.0f, bumpHoldSec - dt);
     }
     if (instBump > bumpEnv) {
       bumpEnv += (instBump - bumpEnv) * 0.45f;
     } else if (bumpHoldSec <= 0.0f) {
-      bumpEnv += (instBump - bumpEnv) * (dt / (0.20f + dt));
+      bumpEnv += (instBump - bumpEnv) * (dt / (0.14f + dt));
     }
     const float bumpFactor =
-        constrain(max(bumpEnv, bumpHoldSec > 0.0f ? 0.88f : 0.0f), 0.0f, 1.0f);
+        constrain(max(bumpEnv, bumpHoldSec > 0.0f ? 0.65f : 0.0f), 0.0f, 1.0f);
 
-    // 2nd-order critically damped LPF: crisp ~1.0Hz on smooth roads, stretches
-    // to ~0.95s + clamps impulse innovation during potholes/expansion joints.
-    const float tauBase = (speedKph >= 6.0f) ? 0.12f : 0.08f;
-    const float tauEff = tauBase + bumpFactor * 0.85f;
-    const float maxStepG = 0.65f - bumpFactor * 0.55f;
+    // Dedicated crisp LED longitudinal channel: 5-sample median spike filter +
+    // fast ~18ms single-pole LPF (stretches gently to ~50ms only on severe
+    // vertical pothole impacts) for immediate, flicker-free side LED response.
+    const float tauLed = 0.018f + vertShock * 0.034f;
+    fastLedLpf += (medLong - fastLedLpf) * (dt / (tauLed + dt));
+    float cleanLedG = fastLedLpf;
+    if (speedKph < 2.0f && fabsf(cleanLedG) < 0.015f) {
+      cleanLedG = 0.0f;
+    }
+    outLedLongG = cleanLedG;
+
+    // 2nd-order critically damped LPF for numeric screen kW readout: crisp
+    // ~0.065s on smooth tarmac, stretches moderately during potholes.
+    const float tauBase = (speedKph >= 6.0f) ? 0.065f : 0.050f;
+    const float tauEff = tauBase + bumpFactor * 0.28f;
+    const float maxStepG = 0.85f - bumpFactor * 0.55f;
     const float a = dt / (tauEff + dt);
     const float err = constrain(medLong - lpf1, -maxStepG, maxStepG);
     lpf1 += err * a;
@@ -686,6 +699,7 @@ struct EvImuPowerFilter {
 
 static EvImuPowerFilter s_evImuFilter;
 static float s_evDisplayLongG = 0.0f;
+static float s_evLedLongG = 0.0f;
 
 static inline float getEvDisplayLongGAtomic() {
   portENTER_CRITICAL(&hudFastMux());
@@ -694,9 +708,17 @@ static inline float getEvDisplayLongGAtomic() {
   return v;
 }
 
-static inline void setEvDisplayLongGAtomic(float v) {
+static inline float getEvLedLongGAtomic() {
+  portENTER_CRITICAL(&hudFastMux());
+  const float v = s_evLedLongG;
+  portEXIT_CRITICAL(&hudFastMux());
+  return v;
+}
+
+static inline void setEvDisplayLongGAtomic(float v, float vLed = 0.0f) {
   portENTER_CRITICAL(&hudFastMux());
   s_evDisplayLongG = isfinite(v) ? v : 0.0f;
+  s_evLedLongG = isfinite(vLed) ? vLed : s_evDisplayLongG;
   portEXIT_CRITICAL(&hudFastMux());
 }
 
@@ -780,19 +802,29 @@ uint8_t GAMMA22[256];
 HardwareSerial GPSSerial(1);
 SFE_UBLOX_GNSS_SERIAL ublox;
 static Bmi088 *bmi = nullptr;
+static uint8_t s_bmiAccelAddr = 0x18;
+static uint8_t s_bmiGyroAddr = 0x68;
 static bool s_imuCalSaved = false;
 static hud_pure::ImuGravityFilter s_imuGravFilter;
 static hud_pure::VelocityFusionFilter s_velFusion;
 static hud_pure::ImuMountYawEstimator s_imuYawEst;
 static hud_pure::ShortDeadReckoner s_shortDr;
+static hud_pure::TrackPoseFusion2D s_poseFusion;
 static float s_lastSavedYawDeg = 0.0f;
+static int8_t s_lastSavedPoseYawSign = 0;
 static hud_pure::GnssJitterTracker s_gnssJitter;
 static bool s_canvasReady = false;
 static volatile bool s_sleepRequested = false;
 std::atomic<bool> s_sleepPhaseFlag{false};
 static std::atomic<bool> s_sensorParked{false};
+static TaskHandle_t hCore1FsBgTask = nullptr;
+static std::atomic<bool> s_fsBgParked{false};
 static bool s_sleepConfirmArmed = false;
 static uint32_t s_emptyDataConfirmUntilMs = 0;
+static uint32_t s_delRecceConfirmUntilMs = 0;
+static int16_t s_delRecceConfirmIdx = -1;
+static uint32_t s_trackActionConfirmUntilMs = 0;
+static uint32_t s_pitLapsClearConfirmUntilMs = 0;
 static volatile bool s_wipeRecordedDataReq = false;
 
 enum DeferredBleOp : uint8_t {
@@ -1268,11 +1300,9 @@ static void initSy6970Safe(bool tmpPresent) {
   setSy6970RegMasked(SY6970_REG_SYS, 0x0E, 0x0A);
   setSy6970RegMasked(SY6970_REG_VREG, 0xFC,
                      (uint8_t)(((4208U - 3840U) / 16U) << 2));
-  // Full SY6970 hardware battery-path IR compensation for fast charging across
-  // T4-S3 PCB + switch + leads: REG_08H = 0xFD -> BAT_COMP=140mOhm [111],
-  // VCLAMP=+224mV [111] (allows up to 4.432V at SY6970 BAT pin under load),
-  // TREG=80C [01]
-  amoled.SY.writeRegister(0x08, 0xFD);
+  // SY6970 hardware battery-path IR compensation matching VTC6_EXT_PATH_OHM:
+  // REG_08H = 0x95 -> BAT_COMP=80mOhm [100], VCLAMP=+160mV [101], TREG=80C [01]
+  amoled.SY.writeRegister(0x08, 0x95);
   setSy6970RegMasked(0x07, 0x01, 0x00);
   amoled.SY.setPrechargeCurr(256);
   amoled.SY.enableChargingTermination();
@@ -1532,7 +1562,6 @@ static void initMissingCarProfilesLocked() {
 }
 
 static constexpr const char *kConfigBackupPath = "/config_backup.json";
-static constexpr const char *kConfigBackupTmpPath = "/config_backup.tmp";
 
 static bool parseJsonFloatArray(const char *json, const char *key, float *out,
                                 int count) {
@@ -1582,8 +1611,10 @@ static bool parseJsonIntField(const char *json, const char *key, int &outVal) {
   return true;
 }
 
-static bool saveCalibrationBackupToLittleFs() {
+static bool saveCalibrationBackupToLittleFs(bool abortOnSleep = true) {
   if (!S.littleFsOk || !xSdMutex)
+    return false;
+  if (abortOnSleep && s_sleepPhaseFlag.load(std::memory_order_acquire))
     return false;
 
   TouchCalData tc = {};
@@ -1679,18 +1710,10 @@ static bool saveCalibrationBackupToLittleFs() {
   }
 
   bool ok = false;
-  if (n > 20 && xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(400)) == pdTRUE) {
-    File f = LittleFS.open(kConfigBackupTmpPath, FILE_WRITE);
-    if (f) {
-      size_t wr = f.write((const uint8_t *)buf, (size_t)n);
-      f.close();
-      if (wr == (size_t)n) {
-        LittleFS.remove(kConfigBackupPath);
-        ok = LittleFS.rename(kConfigBackupTmpPath, kConfigBackupPath);
-      } else {
-        LittleFS.remove(kConfigBackupTmpPath);
-      }
-    }
+  if (n > 20 &&
+      !(abortOnSleep && s_sleepPhaseFlag.load(std::memory_order_acquire)) &&
+      xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(400)) == pdTRUE) {
+    ok = hudLittleFsWriteAtomicBytesLocked(kConfigBackupPath, buf, (size_t)n);
     xSemaphoreGive(xSdMutex);
   }
   free(buf);
@@ -1703,21 +1726,19 @@ static bool restoreCalibrationBackupFromLittleFs() {
   char *buf = nullptr;
   size_t len = 0;
   if (xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(400)) == pdTRUE) {
-    if (LittleFS.exists(kConfigBackupPath)) {
-      File f = LittleFS.open(kConfigBackupPath, FILE_READ);
-      if (f) {
-        size_t sz = (size_t)f.size();
-        if (sz >= 24U && sz <= 4096U) {
-          buf = (char *)ps_calloc(1, sz + 1U);
-          if (!buf)
-            buf = (char *)calloc(1, sz + 1U);
-          if (buf) {
-            len = f.read((uint8_t *)buf, sz);
-            buf[len] = '\0';
-          }
+    File f = hudLittleFsOpenReadWithTmpFallbackLocked(kConfigBackupPath);
+    if (f) {
+      size_t sz = (size_t)f.size();
+      if (sz >= 24U && sz <= 4096U) {
+        buf = (char *)ps_calloc(1, sz + 1U);
+        if (!buf)
+          buf = (char *)calloc(1, sz + 1U);
+        if (buf) {
+          len = f.read((uint8_t *)buf, sz);
+          buf[len] = '\0';
         }
-        f.close();
       }
+      f.close();
     }
     xSemaphoreGive(xSdMutex);
   }
@@ -1891,6 +1912,7 @@ void saveSettingsNvs() {
   float imuRotMat[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
   float imuYawRad = 0.0f;
   bool imuYawLck = false;
+  int8_t poseYawSgn = 0;
   double gLat = 0.0, gLon = 0.0;
   float gAlt = 0.0f;
   bool cGateOk[STAGE_COUNT] = {};
@@ -1968,6 +1990,9 @@ void saveSettingsNvs() {
   imuYawRad = s_imuYawEst.yawRad;
   portEXIT_CRITICAL(&hudFastMux());
   imuYawLck = S.imuYawLocked;
+  poseYawSgn = s_poseFusion.yawSignLocked
+                   ? ((s_poseFusion.yawSign >= 0.0f) ? (int8_t)1 : (int8_t)-1)
+                   : (int8_t)0;
   if (!S.demoSimOn && !hud_pure::isNullIslandCoord(S.gpsLat, S.gpsLon) &&
       (S.gpsFixOk || g_lastGnssRxMs != 0)) {
     s_lastGnssLat = S.gpsLat;
@@ -2049,6 +2074,7 @@ void saveSettingsNvs() {
   }
   p.putFloat("imuYawRad", imuYawRad);
   p.putBool("imuYawLck", imuYawLck);
+  p.putChar("imuYwSgn", poseYawSgn);
   p.putBytes("cGateOk", cGateOk, sizeof(cGateOk));
   p.putBytes("fGateOk", fGateOk, sizeof(fGateOk));
   for (int i = 0; i < STAGE_COUNT; i++) {
@@ -2241,6 +2267,17 @@ void loadSettingsNvs() {
   s_imuYawEst.locked = S.imuYawLocked;
   S.imuMountYawDeg = s_imuYawEst.yawDeg();
   s_lastSavedYawDeg = S.imuMountYawDeg;
+  const int8_t loadedPoseYawSgn = p.getChar("imuYwSgn", 0);
+  if (loadedPoseYawSgn > 0) {
+    s_poseFusion.setLockedYawSign(1.0f);
+    s_lastSavedPoseYawSign = 1;
+  } else if (loadedPoseYawSgn < 0) {
+    s_poseFusion.setLockedYawSign(-1.0f);
+    s_lastSavedPoseYawSign = -1;
+  } else {
+    s_poseFusion.resetYawSignCal(-1.0f);
+    s_lastSavedPoseYawSign = 0;
+  }
   if (cfgVer >= 2) {
     if (p.isKey("cGateOk") &&
         p.getBytesLength("cGateOk") == sizeof(S.customGateValid)) {
@@ -2523,6 +2560,7 @@ static uint16_t s_recceRunSnapCnt = 0;
 void resetStageRunState(bool keepSpeed = false) {
   s_recceRunSnapRev = 0xFFFFFFFFUL;
   S.elapsedSec = 0.0f;
+  S.runStartUs = 0;
   S.distMeters = 0.0f;
   S.deltaSec = 0.0f;
   S.avgSpeedKph = 0.0f;
@@ -2587,6 +2625,43 @@ void stopActiveStageRunLocked(const char *toastMsg = "RUN STOPPED",
       shownToast = "ÁRBOL ABORTADO";
     showHudToast(shownToast, hudCol(COLOR_AMBER), 1000);
   }
+}
+
+static void hudSelectDriverUnifiedLocked(uint8_t idx,
+                                         bool discardLog = false) {
+  idx = idx % MAX_DRIVER_PROFILES;
+  if (S.runState == STATE_RUNNING || S.runState == STATE_STAGING_COUNTDOWN) {
+    stopActiveStageRunLocked(nullptr, discardLog);
+  }
+  TrackSessionManager::instance().selectDriverLocked(S, idx);
+  TrackProEngine::instance().clearDriverReference();
+  TrackProEngine::instance().resetLapRun(true);
+}
+
+static void hudToggleTrackReverseDirLocked(bool withTone = true) {
+  if (S.runState == STATE_RUNNING || S.runState == STATE_STAGING_COUNTDOWN) {
+    stopActiveStageRunLocked(nullptr);
+  }
+  S.trackReverseDir = !S.trackReverseDir;
+  TrackProEngine::instance().clearAllReferences();
+  TrackProEngine::instance().resetLapRun(true);
+  const TrackGateSpec revTrk =
+      TrackSessionManager::instance().getActiveTrack();
+  if (revTrk.id[0]) {
+    TrackSessionManager::instance().requestLoadTrackRefAsync(revTrk.id,
+                                                             S.trackReverseDir);
+  }
+  RecceEngine::instance().ghostClearRef(false);
+  if (withTone) {
+    AudioEngine::instance().enqueueTone(S.trackReverseDir ? 1350 : 1750, 24,
+                                        0.22f, 1, 0, false);
+  }
+  showHudToast(
+      S.trackReverseDir
+          ? (S.uiLang == LANG_ES ? "SENTIDO: INVERSO (180°)"
+                                 : "TRACK DIR: REVERSE (180°)")
+          : (S.uiLang == LANG_ES ? "SENTIDO: NORMAL" : "TRACK DIR: FORWARD"),
+      S.trackReverseDir ? COLOR_PURPLE : COLOR_EMERALD, 1200);
 }
 
 void selectStage(uint8_t idx) {
@@ -2767,6 +2842,9 @@ void hudToggleStageFlagLocked(uint8_t idx, bool isFinish) {
     if (S.customGateValid[idx]) {
       S.customGateValid[idx] = false;
       S.gpsGatePassed = false;
+      if (idx == 0) {
+        TrackSessionManager::instance().resetCustomSfToFreeLocked(S);
+      }
       showHudToast(unifiedSf ? (S.uiLang == LANG_ES ? "PUERTA S/M BORRADA"
                                                     : "S/F GATE CLEARED")
                              : (S.uiLang == LANG_ES ? "SALIDA BORRADA"
@@ -2921,13 +2999,14 @@ static void hudRepeatLastPacenoteLocked() {
     return;
   const uint16_t recceCnt = RecceEngine::instance().getNoteCount();
   if (recceCnt > 0) {
-    const RecceNote *rnotes = RecceEngine::instance().getNotes();
-    if (rnotes) {
-      uint16_t idx =
-          (S.lastSpokenNoteIdx < recceCnt)
-              ? S.lastSpokenNoteIdx
-              : min((uint16_t)S.activePacenoteIdx, (uint16_t)(recceCnt - 1U));
-      const RecceNote &rn = rnotes[idx];
+    const uint16_t reqIdx =
+        (S.lastSpokenNoteIdx < recceCnt) ? S.lastSpokenNoteIdx
+                                         : S.activePacenoteIdx;
+    RecceNote rn = {};
+    RecceNote unusedNext = {};
+    bool unusedHasNext = false;
+    if (RecceEngine::instance().copyNotePair(reqIdx, rn, unusedHasNext,
+                                             unusedNext)) {
       char audioMods[64] = "";
       const bool repInto = hudRecceHasModToken(rn.mods, "INTO");
       hudFormatModsForAudio(rn.mods, audioMods, sizeof(audioMods), true);
@@ -2955,7 +3034,9 @@ static void hudRepeatLastPacenoteLocked() {
 // STAGE LAUNCH / COUNTDOWN SEQUENCER (RALLY / TRACK / DRAG)
 // ============================================================================
 static inline bool hudHasTimingGpsLock(const HUDState &s) {
-  return s.demoSimOn || (s.gpsFixOk && s.satsUsed >= 6);
+  return s.demoSimOn || (s.gpsFixOk && s.satsUsed >= 6) ||
+         (s.poseFusedOk && s_poseFusion.coastingSec <= 3.5f &&
+          max(s.satsUsed, s.satsTracked) >= 6);
 }
 
 void startStageCountdown() {
@@ -3047,6 +3128,7 @@ void releaseStageLaunchNow() {
   S.greenGoFlash = true;
   S.greenGoExpireMs = millis() + 950;
   S.elapsedSec = 0.0f;
+  S.runStartUs = esp_timer_get_time();
   S.distMeters = 0.0f;
   S.gpsGatePassed = false;
   if (S.demoSimOn) {
@@ -3070,31 +3152,34 @@ void releaseStageLaunchNow() {
     if (!isHillClimbActive(S, st)) {
       AudioEngine::instance().enqueueCue(CUE_GO, false);
       RecceEngine::instance().resetSpokenFlags();
-      uint16_t recceCnt = RecceEngine::instance().getNoteCount();
       float stageLenM = st.lengthKm * 1000.0f;
-      if (recceCnt > 0) {
-        const RecceNote *rn = RecceEngine::instance().getNotes();
-        if (rn && rn[0].distM <= 140) {
-          int gapNext = (recceCnt > 1)
-                            ? max(0, (int)rn[1].distM - (int)rn[0].distM - 35)
-                            : 100;
-          const char *lnk0 = hudRecceLinkToken(rn[0].mods);
+      RecceNote rn0 = {};
+      RecceNote rn1 = {};
+      bool hasRn1 = false;
+      uint16_t recceCnt = 0;
+      if (RecceEngine::instance().copyNotePair(0, rn0, hasRn1, rn1,
+                                               &recceCnt) &&
+          recceCnt > 0) {
+        if (rn0.distM <= 140) {
+          int gapNext =
+              hasRn1 ? max(0, (int)rn1.distM - (int)rn0.distM - 35) : 100;
+          const char *lnk0 = hudRecceLinkToken(rn0.mods);
           const bool expInto0 = (lnk0 != nullptr && strcmp(lnk0, "INTO") == 0);
           const bool passInto0 =
               expInto0 || (!lnk0 && gapNext <= (int)RALLY_LAYOUT_INTO_GAP_M);
           char audioMods0[64] = "";
-          hudFormatModsForAudio(rn[0].mods, audioMods0, sizeof(audioMods0),
-                                true);
-          bool isRed = (strcmp(rn[0].sev, "RED") == 0);
-          bool nearFin = ((float)rn[0].distM >= stageLenM - 350.0f);
-          AudioEngine::instance().enqueuePacenote((int)rn[0].distM, rn[0].dir,
-                                                  rn[0].grade, audioMods0,
+          hudFormatModsForAudio(rn0.mods, audioMods0, sizeof(audioMods0), true);
+          bool isRed = (strcmp(rn0.sev, "RED") == 0);
+          bool nearFin = ((float)rn0.distM >= stageLenM - 350.0f);
+          AudioEngine::instance().enqueuePacenote((int)rn0.distM, rn0.dir,
+                                                  rn0.grade, audioMods0,
                                                   passInto0, isRed, nearFin);
           RecceEngine::instance().markNoteSpoken(0);
           S.activePacenoteIdx = 0;
           S.lastSpokenNoteIdx = 0;
         }
-      } else if (S.stageIdx != 0 || S.demoSimOn) {
+      } else if (RecceEngine::instance().getNoteCount() == 0 &&
+                 (S.stageIdx != 0 || S.demoSimOn)) {
         const Pacenote &p0 = PACENOTES[0];
         uint8_t g0 = parsePacenoteGrade(p0.grade, 6);
         bool isInto0 = (p0.distToNext <= RALLY_LAYOUT_INTO_GAP_M);
@@ -3150,12 +3235,15 @@ static void armDeepSleepWakeupsAndSleep(bool waitFingerRelease) {
   gpio_deep_sleep_hold_en();
 
   // Wake Source 1: BTN 2 (RTC_GPIO21 LOW -> instant wake)
+  rtc_gpio_init((gpio_num_t)PIN_BTN_2);
+  rtc_gpio_set_direction((gpio_num_t)PIN_BTN_2, RTC_GPIO_MODE_INPUT_ONLY);
   rtc_gpio_pullup_en((gpio_num_t)PIN_BTN_2);
   rtc_gpio_pulldown_dis((gpio_num_t)PIN_BTN_2);
   esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_BTN_2, 0);
 
-  // Wake Source 2: Screen Touch IRQ (RTC_GPIO8 LOW -> verified >=900ms
-  // long-press in setup())
+  // Wake Source 2: Screen Touch IRQ (RTC_GPIO8 LOW -> instant tap-to-wake)
+  rtc_gpio_init((gpio_num_t)PIN_TP_INT);
+  rtc_gpio_set_direction((gpio_num_t)PIN_TP_INT, RTC_GPIO_MODE_INPUT_ONLY);
   rtc_gpio_pullup_en((gpio_num_t)PIN_TP_INT);
   rtc_gpio_pulldown_dis((gpio_num_t)PIN_TP_INT);
   esp_sleep_enable_ext1_wakeup(1ULL << PIN_TP_INT, ESP_EXT1_WAKEUP_ANY_LOW);
@@ -3163,70 +3251,15 @@ static void armDeepSleepWakeupsAndSleep(bool waitFingerRelease) {
   esp_deep_sleep_start();
 }
 
-static bool probeCst226TouchHeldEarly() {
-  if (digitalRead(PIN_TP_INT) == LOW)
-    return true;
-  Wire.beginTransmission(CST226SE_I2C_ADDR);
-  Wire.write((uint8_t)0x00);
-  if (Wire.endTransmission(false) != 0)
-    return false;
-  uint8_t buf[7] = {};
-  if (Wire.requestFrom(CST226SE_I2C_ADDR, (uint8_t)7) != 7)
-    return false;
-  for (int i = 0; i < 7; i++)
-    buf[i] = Wire.read();
-  if (buf[6] != 0xAB || buf[0] == 0xAB || buf[5] == 0x80)
-    return false;
-  uint8_t pts = buf[5] & 0x7F;
-  return (pts >= 1 && pts <= 5);
-}
+static bool s_wakeHoldCompleted = false;
 
-static void verifyTouchLongPressWakeOrResleep() {
-  gpio_deep_sleep_hold_dis();
-  gpio_hold_dis((gpio_num_t)PIN_PMU_EN);
-  gpio_hold_dis((gpio_num_t)PIN_TP_RST);
-
-  if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_EXT1) {
-    return;
-  }
-
-  // Keep 5V boost OFF & AMOLED black while verifying a >=900ms intentional
-  // screen hold
-  pinMode(PIN_5V_EN, OUTPUT);
-  digitalWrite(PIN_5V_EN, LOW);
-  pinMode(PIN_PMU_EN, OUTPUT);
-  digitalWrite(PIN_PMU_EN, HIGH);
-  pinMode(PIN_TP_RST, OUTPUT);
-  digitalWrite(PIN_TP_RST, HIGH);
-  pinMode(PIN_TP_INT, INPUT_PULLUP);
-  pinMode(PIN_BTN_2, INPUT_PULLUP);
-
-  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000);
-  const uint32_t t0 = millis();
-  uint32_t lastTouchMs = t0;
-  constexpr uint32_t LONG_TAP_WAKE_MS = 900UL;
-
-  while ((millis() - t0) < LONG_TAP_WAKE_MS) {
-    if (digitalRead(PIN_BTN_2) == LOW) {
-      break; // Instant wake if BTN 2 pressed during hold
-    }
-    if (probeCst226TouchHeldEarly()) {
-      lastTouchMs = millis();
-    } else if ((millis() - lastTouchMs) > 220UL) {
-      // Accidental short bump/tap — go straight back to deep sleep with screen
-      // still off
-      Wire.end();
-      armDeepSleepWakeupsAndSleep(false);
-    }
-    delay(15);
-  }
-  Wire.end();
-}
+static void verifyTouchLongPressWakeOrResleep();
 
 static uint16_t s_gnssDbdSavedEntries = 0;
 static uint16_t s_gnssDbdRestoredEntries = 0;
 static volatile bool s_gnssDbdDumpReq = false;
-static bool ubloxReadNavigationDatabaseToLittleFs(uint16_t maxWaitMs = 2200);
+static bool ubloxReadNavigationDatabaseToLittleFs(uint16_t maxWaitMs = 2200,
+                                                  bool abortOnSleep = true);
 
 static void saveUbloxSosBackup() {
   uint8_t sosPayload[16] = {0x00, 0x00, 0x00, 0x00};
@@ -3273,25 +3306,32 @@ void enterDeepSleep() {
     S.powerPhase = PHASE_SLEEP;
   }
   s_sleepPhaseFlag.store(true, std::memory_order_release);
+  if (hCore1FsBgTask) {
+    xTaskNotifyGive(hCore1FsBgTask);
+  }
   AudioEngine::instance().stopAll();
   BleRadioCoordinator::instance().stopAllForSleep();
   BleObdEngine::instance().disconnectClient();
   PhoneBridgeEngine::instance().disconnectClient();
   CamBleEngine::instance().disconnectClient();
 
-  // 3. Cooperative self-park wait (<=1200ms) for all Core 0 tasks
+  // 3. Cooperative self-park wait (<=2500ms) for all Core 0 tasks + Core 1
+  // background LittleFS task
   bool sensorDone = false;
   const uint32_t parkT0 = millis();
-  while ((millis() - parkT0) < 1200UL) {
+  while ((millis() - parkT0) < 2500UL) {
     sensorDone =
         (!hSensorTask) || s_sensorParked.load(std::memory_order_acquire);
+    const bool fsBgDone =
+        (!hCore1FsBgTask) || s_fsBgParked.load(std::memory_order_acquire);
     const bool audioDone = (!AudioEngine::instance().isInitialized()) ||
                            AudioEngine::instance().isSleepParked();
     const bool obdDone = BleObdEngine::instance().isSleepParked();
     const bool phoneDone = PhoneBridgeEngine::instance().isSleepParked();
     const bool camDone = CamBleEngine::instance().isSleepParked();
     const bool scanDone = BleRadioCoordinator::instance().isSleepParked();
-    if (sensorDone && audioDone && obdDone && phoneDone && camDone && scanDone)
+    if (sensorDone && fsBgDone && audioDone && obdDone && phoneDone &&
+        camDone && scanDone)
       break;
     esp_task_wdt_reset();
     vTaskDelay(pdMS_TO_TICKS(10));
@@ -3305,15 +3345,15 @@ void enterDeepSleep() {
   esp_task_wdt_deinit();
 
   saveSettingsNvs();
-  s_backupCfgFsReq = false;
-  (void)saveCalibrationBackupToLittleFs();
+  s_backupCfgFsReq.store(false, std::memory_order_release);
+  (void)saveCalibrationBackupToLittleFs(false);
   saveBattNvs();
   saveFaultsNvs();
   showHudToast(S.uiLang == LANG_ES ? "REPOSO PROFUNDO..." : "DEEP SLEEP...",
                hudCol(COLOR_RED), 400);
   if (RecceEngine::instance().getNoteCount() > 0 &&
       RecceEngine::instance().isUnsavedDirty() && S.littleFsOk) {
-    RecceEngine::instance().exportAllFormatsToSd();
+    RecceEngine::instance().exportAllFormatsToSd(nullptr);
   }
   TelemetryLogger::instance().closeFile();
   TrackSessionManager::instance().flushSyncBeforeSleep();
@@ -3326,7 +3366,7 @@ void enterDeepSleep() {
   // Only access MAX-M10S UART if Sensor200Hz cleanly parked
   if (sensorDone && S.ubloxOnline) {
     if (S.littleFsOk && S.gpsFixOk && S.satsUsed >= 4) {
-      (void)ubloxReadNavigationDatabaseToLittleFs(1800);
+      (void)ubloxReadNavigationDatabaseToLittleFs(1800, false);
     }
     saveUbloxSosBackup();
     ublox.powerOff(0, 200);
@@ -3367,45 +3407,244 @@ inline void setGammaLed(uint8_t idx, uint8_t r, uint8_t g, uint8_t b,
       HudRgb(gammaScale(r, inten), gammaScale(g, inten), gammaScale(b, inten));
 }
 
+static bool cst226WakePollTouched(bool &outExplicitLift) {
+  outExplicitLift = false;
+  uint8_t buf[7] = {0};
+  Wire.beginTransmission(CST226SE_I2C_ADDR);
+  Wire.write((uint8_t)0x00);
+  if (Wire.endTransmission(false) != 0)
+    return false;
+  if (Wire.requestFrom((int)CST226SE_I2C_ADDR, 7) != 7)
+    return false;
+  for (int i = 0; i < 7; i++)
+    buf[i] = Wire.read();
+
+  if (buf[5] == 0x80) {
+    outExplicitLift = true;
+    return false;
+  }
+  if (buf[6] != 0xAB || buf[0] == 0xAB)
+    return false;
+
+  const uint8_t pts = buf[5] & 0x7F;
+  const uint8_t st0 = buf[0] & 0x0F;
+  if (pts >= 1 && pts <= 5) {
+    if (st0 == 0x00) {
+      outExplicitLift = true;
+      return false;
+    }
+    return true;
+  }
+  Wire.beginTransmission(CST226SE_I2C_ADDR);
+  Wire.write((uint8_t)0x00);
+  Wire.write((uint8_t)0xAB);
+  Wire.endTransmission();
+  outExplicitLift = true;
+  return false;
+}
+
+static void verifyTouchLongPressWakeOrResleep() {
+  const esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+  gpio_deep_sleep_hold_dis();
+  gpio_hold_dis((gpio_num_t)PIN_PMU_EN);
+  gpio_hold_dis((gpio_num_t)PIN_TP_RST);
+  pinMode(PIN_PMU_EN, OUTPUT);
+  digitalWrite(PIN_PMU_EN, HIGH);
+  pinMode(PIN_TP_RST, OUTPUT);
+  digitalWrite(PIN_TP_RST, HIGH);
+  rtc_gpio_deinit((gpio_num_t)PIN_BTN_2);
+  rtc_gpio_deinit((gpio_num_t)PIN_TP_INT);
+  pinMode(PIN_BTN_2, INPUT_PULLUP);
+  pinMode(PIN_TP_INT, INPUT_PULLUP);
+
+  if (wakeCause != ESP_SLEEP_WAKEUP_EXT0 &&
+      wakeCause != ESP_SLEEP_WAKEUP_EXT1) {
+    return;
+  }
+
+  pinMode(PIN_5V_EN, OUTPUT);
+  digitalWrite(PIN_5V_EN, HIGH);
+  initGamma22Lut();
+  delay(25);
+
+#if HUD_LED_DRIVER_HD107S
+  ledBus.begin(PIN_LED_DATA, leds, TOTAL_LEDS, PIN_LED_CLK);
+#else
+  ledBus.begin(PIN_LED_DATA, leds, TOTAL_LEDS);
+#endif
+  ledBus.setBrightness(200);
+  ledBus.clear(true);
+
+  if (wakeCause == ESP_SLEEP_WAKEUP_EXT1) {
+    Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000);
+  }
+
+  constexpr uint32_t kHoldMs = 1100UL;
+  const uint32_t startMs = millis();
+  uint32_t lastHeldMs = startMs;
+  bool heldFull = false;
+
+  auto setBootHoldRing = [&](int ringIdx, uint8_t r, uint8_t g, uint8_t b,
+                             float inten) {
+    if (ringIdx >= 0 && ringIdx <= 6) {
+      const int sideI = 6 - ringIdx;
+      setGammaLed((uint8_t)(NUM_TOP_LEDS + sideI), r, g, b, inten);
+      setGammaLed((uint8_t)(NUM_TOP_LEDS + NUM_SIDE_LEDS + sideI), r, g, b,
+                  inten);
+    } else if (ringIdx >= 7 && ringIdx <= 11) {
+      const int dx = ringIdx - 7;
+      setGammaLed((uint8_t)dx, r, g, b, inten);
+      if (dx != 4) {
+        setGammaLed((uint8_t)(8 - dx), r, g, b, inten);
+      }
+    }
+  };
+
+  while (true) {
+    const uint32_t now = millis();
+    const bool btnHeld = (digitalRead(PIN_BTN_2) == LOW);
+    bool touchHeld = false;
+    if (wakeCause == ESP_SLEEP_WAKEUP_EXT1) {
+      bool explicitLift = false;
+      const bool i2cTouched = cst226WakePollTouched(explicitLift);
+      const bool irqLow = (digitalRead(PIN_TP_INT) == LOW);
+      touchHeld = i2cTouched || (irqLow && !explicitLift);
+      if (explicitLift && !btnHeld && (now - startMs) >= 120UL) {
+        break;
+      }
+    }
+    if (btnHeld || touchHeld) {
+      lastHeldMs = now;
+    }
+    const uint32_t releaseTimeoutMs =
+        (wakeCause == ESP_SLEEP_WAKEUP_EXT0) ? 45UL : 130UL;
+    if ((now - lastHeldMs) >= releaseTimeoutMs) {
+      break;
+    }
+
+    const float frac = constrain((float)(now - startMs) / (float)kHoldMs, 0.0f, 1.0f);
+    const float head = frac * 11.5f;
+    for (int i = 0; i < TOTAL_LEDS; i++)
+      leds[i] = HudRgb(0, 0, 0);
+    for (int k = 0; k <= 11; k++) {
+      const float d = head - (float)k;
+      if (d >= 0.0f) {
+        const float pwm = constrain(d + 0.15f, 0.0f, 1.0f);
+        const bool isLead = (d < 1.15f);
+        setBootHoldRing(k, isLead ? 220 : 0, isLead ? 252 : 215, 255, pwm);
+      }
+    }
+    ledBus.show(true);
+
+    if ((now - startMs) >= kHoldMs) {
+      heldFull = true;
+      break;
+    }
+    delay(16);
+  }
+
+  if (!heldFull) {
+    for (int step = 5; step >= 0; step--) {
+      const float sc = (float)step / 6.0f;
+      for (int i = 0; i < TOTAL_LEDS; i++) {
+        leds[i].r = (uint8_t)((float)leds[i].r * sc);
+        leds[i].g = (uint8_t)((float)leds[i].g * sc);
+        leds[i].b = (uint8_t)((float)leds[i].b * sc);
+      }
+      ledBus.show(true);
+      delay(30);
+    }
+    ledBus.clear(true);
+    delay(8);
+    ledBus.endForSleep();
+    if (wakeCause == ESP_SLEEP_WAKEUP_EXT1) {
+      Wire.end();
+    }
+    digitalWrite(PIN_5V_EN, LOW);
+    armDeepSleepWakeupsAndSleep(false);
+  }
+
+  for (int i = 0; i < TOTAL_LEDS; i++)
+    setGammaLed((uint8_t)i, 0, 240, 150, 1.0f);
+  ledBus.show(true);
+  delay(150);
+  for (int i = 0; i < TOTAL_LEDS; i++)
+    leds[i] = HudRgb(0, 0, 0);
+  setGammaLed(3, 0, 230, 140, 0.35f);
+  setGammaLed(4, 0, 229, 255, 0.50f);
+  setGammaLed(5, 0, 230, 140, 0.35f);
+  ledBus.show(true);
+
+  if (wakeCause == ESP_SLEEP_WAKEUP_EXT1) {
+    Wire.end();
+  }
+  s_wakeHoldCompleted = true;
+}
+
 static void renderSingleSideTower(uint8_t baseOffset, float sideLatG,
-                                  const HUDState &st) {
+                                  float dispLongG, const HUDState &st) {
   const float gScale = constrain(st.gMeterRangeG, 1.0f, 3.0f) / 1.5f;
   const bool latActive = (sideLatG > 0.03f);
   const float latUnits =
       latActive ? ((sideLatG - 0.03f) / (1.18f * gScale)) * 3.5f : 0.0f;
   const bool evImuSmooth =
       st.evMode && !st.demoSimOn && (st.evTelemetrySource == EV_SRC_IMU_FUSION);
-  const float effLongG = evImuSmooth ? getEvDisplayLongGAtomic() : st.longG;
-  const bool isBrk = evImuSmooth ? (st.evRegenKw >= 0.5f ||
-                                    st.evFricG > 0.03f || effLongG > 0.04f)
-                                 : (st.longG > 0.03f);
+  const float effLongG = evImuSmooth ? getEvLedLongGAtomic() : dispLongG;
+  const float enterBrkG =
+      evImuSmooth ? max(0.036f, st.evDragG + 0.010f) : 0.03f;
+  const bool isBrk = evImuSmooth ? (effLongG > enterBrkG) : (dispLongG > 0.03f);
   const bool isAcc = !isBrk && (effLongG < -0.03f);
 
   if (st.evMode) {
     const bool opp = (st.evSideLedStyle == EV_TOWERS_OPPOSE);
-    const float regenNorm = constrain(
+    // Derive instant EV regen/friction split from crisp effLongG in IMU fusion
+    // mode so LED bars respond without screen kW double-LPF lag, while keeping
+    // live CAN BMS power in OBD HV CAN mode.
+    float ledRegenG = st.evRegenG;
+    float ledFricG = st.evFricG;
+    float ledRegenNorm = constrain(
         st.evRegenKw / max(25.0f, (float)st.evMaxRegenKw), 0.0f, 1.0f);
+    if (evImuSmooth) {
+      if (isBrk) {
+        const float nonFricCapG = max(0.04f, st.evRegenCapG + st.evDragG);
+        ledRegenG = min(effLongG, nonFricCapG);
+        ledFricG = max(0.0f, effLongG - ledRegenG);
+        const float motorBrkG = max(0.0f, ledRegenG - st.evDragG);
+        const float vMps = max(0.0f, st.speedKph / 3.6f);
+        const float mKg = max(800.0f, (float)st.evMassKg);
+        const float fastRegenKw =
+            (motorBrkG * mKg * 9.80665f * vMps * 0.88f) / 1000.0f;
+        ledRegenNorm = constrain(
+            max(fastRegenKw / max(25.0f, (float)st.evMaxRegenKw),
+                motorBrkG / max(0.15f, st.evMaxRegenG)),
+            0.0f, 1.0f);
+      } else {
+        ledRegenG = 0.0f;
+        ledFricG = 0.0f;
+        ledRegenNorm = 0.0f;
+      }
+    }
     uint8_t rr = 0, rg = 0, rb = 0, fr = 0, fg = 0, fb = 0;
-    getEvRegenToneRgb(max(0.20f, regenNorm), rr, rg, rb);
-    getBrakeToneRgb(max(0.50f, st.evFricG * 1.1f), fr, fg, fb);
+    getEvRegenToneRgb(max(0.20f, ledRegenNorm), rr, rg, rb);
+    getBrakeToneRgb(max(0.50f, ledFricG * 1.1f), fr, fg, fb);
 
-    const bool hasFric = (st.evFricG > 0.03f);
+    const bool hasFric = (ledFricG > 0.03f);
     const float totBrkUnits =
         isBrk
             ? min(7.0f, (max(0.0f, effLongG - 0.03f) / (1.07f * gScale)) * 7.0f)
             : 0.0f;
-    const float sumG = max(0.001f, st.evRegenG + st.evFricG);
-    const float fricShare = hasFric ? min(1.0f, st.evFricG / sumG) : 0.0f;
+    const float sumG = max(0.001f, ledRegenG + ledFricG);
+    const float fricShare = hasFric ? min(1.0f, ledFricG / sumG) : 0.0f;
     const float fricUnits =
         hasFric ? max(min(totBrkUnits, 0.95f), totBrkUnits * fricShare) : 0.0f;
     const float oppFricUnits =
-        hasFric ? constrain(((st.evFricG - 0.02f) / (0.85f * gScale)) * 7.0f,
+        hasFric ? constrain(((ledFricG - 0.02f) / (0.85f * gScale)) * 7.0f,
                             1.0f, 7.0f)
                 : 0.0f;
     const float oppRegenUnits =
         isBrk && opp
-            ? min(5.0f, max((st.evRegenG / max(0.25f, st.evMaxRegenG)) * 4.2f,
-                            regenNorm * 4.8f))
+            ? min(5.0f, max((ledRegenG / max(0.25f, st.evMaxRegenG)) * 4.2f,
+                            ledRegenNorm * 4.8f))
             : 0.0f;
 
     const float absAccG = isAcc ? (-effLongG) : 0.0f;
@@ -3492,10 +3731,10 @@ static void renderSingleSideTower(uint8_t baseOffset, float sideLatG,
 
   // ICE Dual-Axis Longitudinal (Red Brake / Green Accel) + Cyan Lateral G
   const float brakeUnits =
-      isBrk ? ((st.longG - 0.03f) / (1.07f * gScale)) * 7.0f : 0.0f;
+      isBrk ? ((dispLongG - 0.03f) / (1.07f * gScale)) * 7.0f : 0.0f;
   const float accelUnits =
-      isAcc ? ((-st.longG - 0.03f) / (0.92f * gScale)) * 7.0f : 0.0f;
-  const float absLong = fabsf(st.longG);
+      isAcc ? ((-dispLongG - 0.03f) / (0.92f * gScale)) * 7.0f : 0.0f;
+  const float absLong = fabsf(dispLongG);
 
   for (int i = 0; i < NUM_SIDE_LEDS; i++) {
     float longInt = 0.0f;
@@ -3544,10 +3783,40 @@ void renderSideGTowers(const HUDState &st) {
        (st.shiftLightsOn && (st.obdOk || st.demoSimOn)))) {
     return; // RPM Ladder owns the side towers
   }
-  const float leftLatG = (st.latG < 0.0f) ? (-st.latG) : 0.0f;
-  const float rightLatG = (st.latG > 0.0f) ? st.latG : 0.0f;
-  renderSingleSideTower(NUM_TOP_LEDS, leftLatG, st);
-  renderSingleSideTower(NUM_TOP_LEDS + NUM_SIDE_LEDS, rightLatG, st);
+  static float s_ledLatG = 0.0f;
+  static float s_ledLongG = 0.0f;
+  static uint32_t s_ledGPrevMs = 0;
+  const uint32_t nowMs = millis();
+  const float targetLatG = hud_pure::inertialLatG(st.latG);
+  if (st.powerPhase != PHASE_RUN || (!st.imuOnline && !st.demoSimOn)) {
+    s_ledLatG = 0.0f;
+    s_ledLongG = 0.0f;
+    s_ledGPrevMs = nowMs;
+  } else {
+    float dt =
+        (s_ledGPrevMs > 0) ? ((float)(nowMs - s_ledGPrevMs) * 0.001f) : 0.016f;
+    s_ledGPrevMs = nowMs;
+    dt = constrain(dt, 0.004f, 0.12f);
+    // Fast-attack (~12ms) / clean-release (~22ms) filter eliminates sluggish
+    // overhang while preventing single-frame LED boundary chatter.
+    const bool latRising = (fabsf(targetLatG) >= fabsf(s_ledLatG)) ||
+                           ((targetLatG * s_ledLatG) < 0.0f);
+    const bool longRising = (fabsf(st.longG) >= fabsf(s_ledLongG)) ||
+                            ((st.longG * s_ledLongG) < 0.0f);
+    const float alphaLat = 1.0f - expf(-dt / (latRising ? 0.012f : 0.022f));
+    const float alphaLong = 1.0f - expf(-dt / (longRising ? 0.012f : 0.022f));
+    s_ledLatG += (targetLatG - s_ledLatG) * alphaLat;
+    s_ledLongG += (st.longG - s_ledLongG) * alphaLong;
+    if (fabsf(s_ledLatG) < 0.010f && fabsf(targetLatG) < 0.015f)
+      s_ledLatG = 0.0f;
+    if (fabsf(s_ledLongG) < 0.010f && fabsf(st.longG) < 0.015f)
+      s_ledLongG = 0.0f;
+  }
+  const float leftLatG = (s_ledLatG < 0.0f) ? (-s_ledLatG) : 0.0f;
+  const float rightLatG = (s_ledLatG > 0.0f) ? s_ledLatG : 0.0f;
+  renderSingleSideTower(NUM_TOP_LEDS, leftLatG, s_ledLongG, st);
+  renderSingleSideTower(NUM_TOP_LEDS + NUM_SIDE_LEDS, rightLatG, s_ledLongG,
+                        st);
 }
 
 static void renderOuterChassisAids(const HUDState &st, uint32_t nowMs) {
@@ -3597,11 +3866,188 @@ static void renderOuterChassisAids(const HUDState &st, uint32_t nowMs) {
   }
 }
 
+#ifndef HUD_LED_BENCH_DIAG_ON_BOOT
+#define HUD_LED_BENCH_DIAG_ON_BOOT 0 // Production boot (enable 1 for standalone scope/LED bench test)
+#endif
+static volatile bool s_ledBenchDiagReq = false;
+static bool s_ledWalkDiag = false;
+
+// ---- Thermal stress test (serial: THERMAL_STRESS [sec] / THERMAL_STOP) ----
+// Burns both cores at low priority while S.thermalStressSec > 0. Yields 1 tick
+// per ~18 ms so the idle-task watchdog is still fed.
+static TaskHandle_t s_thermalBurnTasks[2] = {nullptr, nullptr};
+static void thermalBurnTask(void *) {
+  volatile uint32_t acc = 1;
+  for (;;) {
+    if (S.thermalStressSec > 0.0f) {
+      const uint32_t t0 = millis();
+      while ((uint32_t)(millis() - t0) < 18U) {
+        for (int i = 0; i < 2000; i++)
+          acc = acc * 1664525U + 1013904223U;
+      }
+      vTaskDelay(1);
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+  }
+}
+static void thermalStressEnsureBurnTasks() {
+  for (int c = 0; c < 2; c++) {
+    if (!s_thermalBurnTasks[c])
+      xTaskCreatePinnedToCore(thermalBurnTask, "thermBurn", 2048, nullptr, 1,
+                              &s_thermalBurnTasks[c], c);
+  }
+}
+
+#if HUD_LED_DRIVER_HD107S
+static void runStandaloneLedBenchDiag() {
+  Serial.printf("[LED_BENCH] PHASE 1 (6s): DATA=GPIO%d (500Hz) CLK=GPIO%d (250Hz)\n",
+                PIN_LED_DATA, PIN_LED_CLK);
+  AudioEngine::instance().enqueueTone(1200, 70, 0.30f, 1, 0, false);
+  ledBus.releaseBusForDiag();
+  const uint32_t t0 = millis();
+  uint32_t step = 0;
+  while ((uint32_t)(millis() - t0) < 6000UL) {
+    digitalWrite(PIN_LED_DATA, (step & 1U) ? HIGH : LOW);
+    digitalWrite(PIN_LED_CLK, (step & 2U) ? HIGH : LOW);
+    step++;
+    delay(1);
+    if ((step & 0x7FU) == 0) {
+      esp_task_wdt_reset();
+    }
+  }
+
+  Serial.printf("[LED_BENCH] PHASE 2 (50kHz bitbang walk 1..%u)\n",
+                (unsigned)TOTAL_LEDS);
+  AudioEngine::instance().enqueueTone(1800, 60, 0.30f, 2, 60, false);
+  ledBus.bitbangSingleRed(-1);
+  delay(150);
+  for (int idx = 0; idx < TOTAL_LEDS; idx++) {
+    ledBus.bitbangSingleRed(idx, 24, 4);
+    esp_task_wdt_reset();
+    delay(220);
+  }
+  ledBus.bitbangSingleRed(-1);
+
+  const bool ok = ledBus.reinitAfterDiag();
+  ledBus.clear(true);
+  AudioEngine::instance().enqueueTone(800, 80, 0.28f, 1, 0, false);
+  Serial.printf("[LED_BENCH] DONE reinit=%d err=%d\n", ok ? 1 : 0,
+                ledBus.lastInitErr());
+}
+#endif
+
+struct HudLedTestInfo {
+  int stage;
+  const char *title;
+  const char *desc;
+  uint16_t color;
+  float totalPct;
+};
+
+static HudLedTestInfo hudGetLedTestInfo(float ledTestTimerSec, bool isEs) {
+  const float elapsed = constrain(20.0f - ledTestTimerSec, 0.0f, 19.999f);
+  int stage = 11;
+  if (elapsed < 2.0f)
+    stage = 0;
+  else if (elapsed < 3.8f)
+    stage = 1;
+  else if (elapsed < 5.4f)
+    stage = 2;
+  else if (elapsed < 7.0f)
+    stage = 3;
+  else if (elapsed < 8.6f)
+    stage = 4;
+  else if (elapsed < 10.6f)
+    stage = 5;
+  else if (elapsed < 12.0f)
+    stage = 6;
+  else if (elapsed < 13.8f)
+    stage = 7;
+  else if (elapsed < 15.4f)
+    stage = 8;
+  else if (elapsed < 17.0f)
+    stage = 9;
+  else if (elapsed < 18.5f)
+    stage = 10;
+
+  static const char *const kNamesEn[12] = {
+      "1/12 RGBW CHECK",       "2/12 ARCH ORDER 1-23",
+      "3/12 DELTA - (AHEAD)",  "4/12 DELTA PURPLE PB",
+      "5/12 DELTA + (BEHIND)", "6/12 SHIFT + RPM LADDER",
+      "7/12 REDLINE STROBE",   "8/12 G-FORCE ACC/BRK/LAT",
+      "9/12 EV REGEN / FRIC",  "10/12 ABS / ESC / TC",
+      "11/12 PIT / OUTLAP",    "12/12 SEVERE ERROR"};
+  static const char *const kNamesEs[12] = {
+      "1/12 TEST RGBW",        "2/12 ORDEN ARCO 1-23",
+      "3/12 DELTA - (MEJOR)",  "4/12 DELTA MORADO PB",
+      "5/12 DELTA + (PEOR)",   "6/12 CAMBIO + RPM",
+      "7/12 CORTE RPM",        "8/12 FUERZAS G",
+      "9/12 EV REGEN / FRENO", "10/12 ABS / ESC / TC",
+      "11/12 PIT / OUTLAP",    "12/12 ERROR GRAVE"};
+  static const char *const kDescEn[12] = {
+      "ALL 23: RED GREEN BLUE WHITE",   "LEFT -> TOP -> RIGHT",
+      "LEFT -> RIGHT GREEN",            "GREEN -> PURPLE (CONTINUOUS)",
+      "RIGHT -> LEFT RED",              "TOP SHIFT + SIDE RPM",
+      "ALL 23 RED STROBE",              "SIDE BARS LONG + LAT G",
+      "CYAN REGEN + RED FRIC",          "TOP CORNER STROBES",
+      "BLUE PIT / AMBER OUTLAP",        "RED / WHITE ALARM FLASH"};
+  static const char *const kDescEs[12] = {
+      "TODOS: ROJO VERDE AZUL BLANCO",  "IZQ -> ARRIBA -> DER",
+      "IZQ -> DER VERDE",               "VERDE -> MORADO (SIN REINICIO)",
+      "DER -> IZQ ROJO",                "CAMBIO ARRIBA + RPM LADOS",
+      "DESTELLO ROJO CORTE",            "BARRAS LAT Y LONG G",
+      "CIAN REGEN + ROJO FRENO",        "DESTELLOS ABS ESC TC",
+      "AZUL PIT / AMBAR OUTLAP",        "FLASH ROJO / BLANCO ALARMA"};
+  static const uint16_t kCols[12] = {
+      COLOR_WHITE, COLOR_CYAN,   COLOR_EMERALD, COLOR_PURPLE,
+      COLOR_RED,   COLOR_AMBER,  COLOR_RED,     COLOR_CYAN,
+      COLOR_CYAN,  COLOR_YELLOW, COLOR_AMBER,   COLOR_RED};
+
+  HudLedTestInfo info;
+  info.stage = stage;
+  info.title = isEs ? kNamesEs[stage] : kNamesEn[stage];
+  info.desc = isEs ? kDescEs[stage] : kDescEn[stage];
+  info.color = kCols[stage];
+  info.totalPct = elapsed / 20.0f;
+  return info;
+}
+
 void updateHardwareLeds(const HUDState &st) {
   if (st.powerPhase == PHASE_SLEEP) {
     ledBus.clear(true);
     return;
   }
+
+  if (s_ledWalkDiag) {
+    static uint32_t s_walkLastMs = 0;
+    static uint8_t s_walkIdx = 0;
+    const uint32_t nowMs = millis();
+    if (s_walkLastMs == 0 || (uint32_t)(nowMs - s_walkLastMs) >= 250UL) {
+      s_walkLastMs = nowMs;
+      s_walkIdx = (uint8_t)((s_walkIdx + 1U) % TOTAL_LEDS);
+      Serial.printf("[LED_WALK] idx=%u/%u tx=%lu txErr=%d\n",
+                    (unsigned)s_walkIdx, (unsigned)TOTAL_LEDS,
+                    (unsigned long)ledBus.txCount(), ledBus.lastTxErr());
+    }
+    ledBus.setBrightness(255);
+    for (int i = 0; i < TOTAL_LEDS; i++) {
+      leds[i] = (i == (int)s_walkIdx) ? HudRgb(24, 0, 0) : HudRgb(0, 0, 0);
+    }
+    ledBus.show(true);
+    return;
+  }
+
+  // Thermal stress: all LEDs full white, 65% cap + mA limiter lifted.
+  if (st.thermalStressSec > 0.0f) {
+    ledBus.setUncapped(true);
+    ledBus.setBrightness(255);
+    for (int i = 0; i < TOTAL_LEDS; i++)
+      leds[i] = HudRgb(255, 255, 255);
+    ledBus.show(true);
+    return;
+  }
+  ledBus.setUncapped(false);
 
   uint8_t ledPct = min((uint8_t)100, st.ledBrightPct);
   uint8_t masterBrt =
@@ -3612,94 +4058,90 @@ void updateHardwareLeds(const HUDState &st) {
 
   uint32_t nowMs = millis();
 
-  if (st.powerPhase == PHASE_BOOT) {
-    const float p =
-        constrain((float)max<uint8_t>(1, st.bootPostStage) / 4.0f, 0.25f, 1.0f);
-    for (int i = 0; i < NUM_TOP_LEDS; i++) {
-      float lvl = constrain(p * (float)NUM_TOP_LEDS - (float)i, 0.0f, 1.0f);
-      if (lvl > 0.02f)
-        setGammaLed((uint8_t)i, 0, 229, 255, lvl);
+  static uint32_t s_bootAnimT0 = 0;
+  if (st.powerPhase != PHASE_BOOT) {
+    s_bootAnimT0 = 0;
+  } else {
+    // GT3 Symmetric Ignition Sweep: climbs left & right towers bottom->top,
+    // meets at top-center in a white/cyan flash, then settles into a calm halo.
+    if (s_bootAnimT0 == 0) {
+      s_bootAnimT0 = nowMs;
     }
-    for (int i = 0; i < NUM_SIDE_LEDS; i++) {
-      float lvl =
-          constrain(p * (float)NUM_SIDE_LEDS - (float)(6 - i), 0.0f, 1.0f);
-      if (lvl > 0.02f) {
-        setGammaLed((uint8_t)(NUM_TOP_LEDS + i), 0, 229, 255, lvl);
-        setGammaLed((uint8_t)(NUM_TOP_LEDS + NUM_SIDE_LEDS + i), 0, 229, 255,
-                    lvl);
+    const float t = (float)(nowMs - s_bootAnimT0) * 0.001f;
+    auto setBootRing = [&](int ringIdx, uint8_t r, uint8_t g, uint8_t b,
+                           float inten) {
+      if (ringIdx >= 0 && ringIdx <= 6) {
+        const int sideI = 6 - ringIdx; // 0=bottom (6), 6=top (0)
+        setGammaLed((uint8_t)(NUM_TOP_LEDS + sideI), r, g, b, inten);
+        setGammaLed((uint8_t)(NUM_TOP_LEDS + NUM_SIDE_LEDS + sideI), r, g, b,
+                    inten);
+      } else if (ringIdx >= 7 && ringIdx <= 11) {
+        const int dx = ringIdx - 7; // 0..4 from outer edge to center
+        setGammaLed((uint8_t)dx, r, g, b, inten);
+        if (dx != 4) {
+          setGammaLed((uint8_t)(8 - dx), r, g, b, inten);
+        }
       }
+    };
+    if (t < 0.95f) {
+      const float head = (t / 0.95f) * 11.5f;
+      for (int k = 0; k <= 11; k++) {
+        const float d = head - (float)k;
+        if (d >= 0.0f && d < 3.4f) {
+          const float inten = constrain(1.0f - (d / 3.4f), 0.08f, 1.0f);
+          const bool isLead = (d < 0.9f);
+          setBootRing(k, isLead ? 180 : 0, isLead ? 248 : 230,
+                      isLead ? 255 : 150, inten);
+        }
+      }
+    } else if (t < 1.50f) {
+      const float u = (t - 0.95f) / 0.55f;
+      const float wave = u * 11.5f;
+      for (int k = 0; k <= 11; k++) {
+        const int ringFromBase = 11 - k; // 0=center -> 11=bottom towers
+        const float dist = fabsf(wave - (float)ringFromBase);
+        if (dist < 2.6f) {
+          const float inten =
+              constrain((1.0f - dist / 2.6f) * (1.0f - u * 0.35f), 0.06f, 1.0f);
+          setBootRing(k, (u < 0.25f) ? 255 : 0, 235, 255, inten);
+        }
+      }
+    } else {
+      const float breath = 0.30f + 0.25f * sinf((t - 1.50f) * 4.2f);
+      setGammaLed(3, 0, 230, 140, breath * 0.75f);
+      setGammaLed(4, 0, 229, 255, breath);
+      setGammaLed(5, 0, 230, 140, breath * 0.75f);
     }
-    ledBus.show();
+    ledBus.show(true);
     return;
   }
 
   if (st.powerPhase == PHASE_GNSS_ACQ) {
-    uint8_t sr = 255, sg = 42, sb = 75;
+    // Low-EMI GNSS acquisition indicator: pure DC (0/255 only, zero PWM
+    // chopping), <=15 mA total, ~0.5 Hz heartbeat (1 SPI2 burst/sec max).
+    uint8_t sr = 255, sg = 0, sb = 0;
     if (st.sats >= 16) {
       sr = 0;
-      sg = 230;
-      sb = 118;
+      sg = 255;
+      sb = 0;
     } else if (st.sats >= 10) {
       sr = 0;
-      sg = 229;
+      sg = 255;
       sb = 255;
     } else if (st.sats >= 4) {
       sr = 255;
-      sg = 179;
+      sg = 255;
       sb = 0;
     }
-    const float phase = (float)(nowMs % 1400UL) / 1400.0f;
-    const float scanPos =
-        ((phase < 0.5f) ? (phase * 2.0f) : ((1.0f - phase) * 2.0f)) * 8.0f;
-    const int satFill =
-        (int)lroundf(((float)min<uint8_t>(22, st.sats) / 22.0f) * 9.0f);
-    for (int i = 0; i < NUM_TOP_LEDS; i++) {
-      float dist = fabsf((float)i - scanPos);
-      if (dist < 1.2f)
-        setGammaLed((uint8_t)i, 255, 243, 176, 1.0f - dist * 0.5f);
-      else if (i < satFill)
-        setGammaLed((uint8_t)i, sr, sg, sb, 0.92f);
-    }
-    int tier = 1;
-    uint8_t hr = 255, hg = 42, hb = 75;
-    if (st.hdop <= 0.8f) {
-      tier = 7;
-      hr = 0;
-      hg = 230;
-      hb = 118;
-    } else if (st.hdop <= 1.0f) {
-      tier = 6;
-      hr = 0;
-      hg = 230;
-      hb = 118;
-    } else if (st.hdop <= 1.5f) {
-      tier = 5;
-      hr = 0;
-      hg = 229;
-      hb = 255;
-    } else if (st.hdop <= 2.0f) {
-      tier = 4;
-      hr = 0;
-      hg = 229;
-      hb = 255;
-    } else if (st.hdop <= 3.0f) {
-      tier = 3;
-      hr = 255;
-      hg = 179;
-      hb = 0;
-    } else if (st.hdop <= 5.0f) {
-      tier = 2;
-      hr = 255;
-      hg = 109;
-      hb = 0;
-    }
-    for (int i = 0; i < NUM_SIDE_LEDS; i++) {
-      if ((6 - i) < tier) {
-        setGammaLed((uint8_t)(NUM_TOP_LEDS + i), hr, hg, hb, 0.95f);
-        setGammaLed((uint8_t)(NUM_TOP_LEDS + NUM_SIDE_LEDS + i), hr, hg, hb,
-                    0.95f);
+    const bool acqBlinkOn = ((nowMs / 1000UL) & 1UL) == 0;
+    if (masterBrt > 0 && acqBlinkOn) {
+      leds[4] = HudRgb(sr, sg, sb);
+      if (st.sats >= 4) {
+        leds[15] = HudRgb(sr, sg, sb);
+        leds[22] = HudRgb(sr, sg, sb);
       }
     }
+    ledBus.setBrightness(min<uint8_t>(masterBrt, 40U));
     ledBus.show();
     return;
   }
@@ -3711,14 +4153,146 @@ void updateHardwareLeds(const HUDState &st) {
     return;
   }
 
-  // 1. LED Test Override
+  // 1. LED Test Override — 20-second 12-stage Full HUD Function Showcase
   if (st.ledTestTimerSec > 0.0f) {
-    int step = constrain((int)(4.0f - st.ledTestTimerSec), 0, 3);
-    HudRgb palette[4] = {HudRgb(255, 23, 68), HudRgb(0, 230, 118),
-                         HudRgb(41, 121, 255), HudRgb(255, 255, 255)};
-    for (int i = 0; i < TOTAL_LEDS; i++)
-      leds[i] = palette[step];
-    ledBus.show();
+    const float elapsed = constrain(20.0f - st.ledTestTimerSec, 0.0f, 19.999f);
+    const HudLedTestInfo info =
+        hudGetLedTestInfo(st.ledTestTimerSec, st.uiLang == LANG_ES);
+    const int stage = info.stage;
+
+    if (stage == 0) {
+      const int sub = constrain((int)(elapsed * 2.0f), 0, 3);
+      const HudRgb pal[4] = {HudRgb(255, 0, 0), HudRgb(0, 255, 0),
+                           HudRgb(0, 0, 255), HudRgb(255, 255, 255)};
+      for (int i = 0; i < TOTAL_LEDS; i++)
+        leds[i] = pal[sub];
+    } else if (stage == 1) {
+      static const uint8_t kArchSeq[TOTAL_LEDS] = {
+          15, 14, 13, 12, 11, 10, 9, 0,  1,  2,  3, 4,
+          5,  6,  7,  8,  16, 17, 18, 19, 20, 21, 22};
+      const int pIdx =
+          constrain((int)(((elapsed - 2.0f) / 1.8f) * (float)TOTAL_LEDS), 0,
+                    TOTAL_LEDS - 1);
+      setGammaLed(kArchSeq[pIdx], 0, 229, 255, 1.0f);
+      if (pIdx > 0)
+        setGammaLed(kArchSeq[pIdx - 1], 0, 120, 180, 0.35f);
+    } else if (stage == 2 || stage == 3 || stage == 4) {
+      const float t0 = (stage == 2) ? 3.8f : ((stage == 3) ? 5.4f : 7.0f);
+      const float u = constrain((elapsed - t0) / 1.6f, 0.0f, 1.0f);
+      const float prog =
+          (stage == 2) ? (4.5f * u)
+                       : ((stage == 3) ? (4.5f + 2.5f * u) : (7.0f * u));
+      const uint8_t r = (stage == 4) ? 255 : ((stage == 3) ? 224 : 0);
+      const uint8_t g = (stage == 4) ? 23 : ((stage == 3) ? 64 : 230);
+      const uint8_t b = (stage == 4) ? 68 : ((stage == 3) ? 251 : 118);
+      const bool isAhead = (stage == 2 || stage == 3);
+      for (int k = 0; k < 7; k++) {
+        const float pwm = constrain(prog - (float)k, 0.0f, 1.0f);
+        if (pwm > 0.04f) {
+          const int idx = isAhead ? (1 + k) : (7 - k);
+          setGammaLed((uint8_t)idx, r, g, b, pwm);
+        }
+      }
+    } else if (stage == 5) {
+      const float u = constrain((elapsed - 8.6f) / 2.0f, 0.0f, 1.0f);
+      const float prog5 = u * 5.0f;
+      for (int k = 0; k < NUM_TOP_LEDS; k++) {
+        const float pwm = constrain(prog5 - (float)abs(k - 4), 0.0f, 1.0f);
+        if (pwm > 0.04f) {
+          const bool ctr = (k >= 3 && k <= 5);
+          const bool edge = (k == 0 || k == 8);
+          setGammaLed((uint8_t)k, ctr ? 0 : 255, ctr ? 230 : (edge ? 23 : 234),
+                      ctr ? 118 : (edge ? 68 : 0), pwm);
+        }
+      }
+      const int litSide = min(7, (int)lroundf(u * 7.0f));
+      for (int i = 0; i < NUM_SIDE_LEDS; i++) {
+        const int barIdx = 6 - i;
+        if (barIdx < litSide) {
+          const uint8_t sr = (barIdx < 4) ? 0 : 255;
+          const uint8_t sg = (barIdx < 4) ? 230 : 234;
+          const uint8_t sb = (barIdx < 4) ? 118 : 0;
+          setGammaLed((uint8_t)(NUM_TOP_LEDS + i), sr, sg, sb, 1.0f);
+          setGammaLed((uint8_t)(NUM_TOP_LEDS + NUM_SIDE_LEDS + i), sr, sg, sb,
+                      1.0f);
+        }
+      }
+    } else if (stage == 6) {
+      if (((nowMs / 160UL) % 2UL) == 0) {
+        for (int i = 0; i < TOTAL_LEDS; i++)
+          setGammaLed((uint8_t)i, 255, 23, 68, 1.0f);
+      }
+    } else if (stage == 7) {
+      const float loc = elapsed - 12.0f;
+      const bool brkPhase = (loc >= 0.9f);
+      const float u =
+          constrain((brkPhase ? (loc - 0.9f) : loc) / 0.9f, 0.0f, 1.0f);
+      const float units = u * 7.0f;
+      const float latUnits = u * 3.5f;
+      for (int i = 0; i < NUM_SIDE_LEDS; i++) {
+        const float longI =
+            constrain(units - (float)(brkPhase ? i : (6 - i)), 0.0f, 1.0f);
+        if (longI > 0.04f) {
+          setGammaLed((uint8_t)(NUM_TOP_LEDS + i), brkPhase ? 255 : 0,
+                      brkPhase ? 23 : 230, brkPhase ? 68 : 118, longI);
+          setGammaLed((uint8_t)(NUM_TOP_LEDS + NUM_SIDE_LEDS + i),
+                      brkPhase ? 255 : 0, brkPhase ? 23 : 230,
+                      brkPhase ? 68 : 118, longI);
+        }
+        const float latI = constrain(latUnits - (float)abs(i - 3), 0.0f, 1.0f);
+        if (latI > 0.04f) {
+          const uint8_t sideBase =
+              brkPhase ? (NUM_TOP_LEDS + NUM_SIDE_LEDS) : NUM_TOP_LEDS;
+          setGammaLed((uint8_t)(sideBase + i), 0, 229, 255, latI);
+        }
+      }
+    } else if (stage == 8) {
+      const float u = constrain((elapsed - 13.8f) / 1.6f, 0.0f, 1.0f);
+      const int regenLeds = 1 + (int)floorf(u * 4.0f);
+      for (int i = 0; i < NUM_SIDE_LEDS; i++) {
+        const bool fric = (i < 2);
+        const bool reg = ((6 - i) < regenLeds);
+        if (fric || reg) {
+          setGammaLed((uint8_t)(NUM_TOP_LEDS + i), fric ? 255 : 0,
+                      fric ? 35 : 229, fric ? 60 : 220, 0.95f);
+          setGammaLed((uint8_t)(NUM_TOP_LEDS + NUM_SIDE_LEDS + i),
+                      fric ? 255 : 0, fric ? 35 : 229, fric ? 60 : 220, 0.95f);
+        }
+      }
+    } else if (stage == 9) {
+      const bool absEven = ((nowMs / 85UL) % 2UL) == 0;
+      const bool escOn = ((nowMs / 115UL) % 2UL) == 0;
+      const bool tcOn = ((nowMs / 95UL) % 2UL) == 0;
+      setGammaLed(0, 255, absEven ? 23 : 255, absEven ? 68 : 255, 1.0f);
+      setGammaLed(8, 255, absEven ? 23 : 255, absEven ? 68 : 255, 1.0f);
+      if (escOn)
+        setGammaLed(1, 255, 234, 0, 1.0f);
+      if (tcOn)
+        setGammaLed(7, 0, 176, 255, 1.0f);
+    } else if (stage == 10) {
+      if ((elapsed - 17.0f) < 0.75f) {
+        const bool flip = ((nowMs / 130UL) % 2UL) == 0;
+        for (int i = 0; i < NUM_TOP_LEDS; i++) {
+          const bool isBlue = (((i + (flip ? 1 : 0)) & 1) == 0);
+          setGammaLed((uint8_t)i, 0, isBlue ? 176 : 229, isBlue ? 255 : 249,
+                      0.95f);
+        }
+      } else {
+        const float phase = (float)(nowMs % 1400UL) / 1400.0f * 4.2f;
+        for (int k = 0; k < 5; k++) {
+          const float inten = max(0.18f, 1.0f - fabsf((float)k - phase) * 0.5f);
+          setGammaLed((uint8_t)(4 - k), 255, 175, 0, inten);
+          setGammaLed((uint8_t)(4 + k), 255, 175, 0, inten);
+        }
+      }
+    } else {
+      const bool redPhase = ((nowMs / 160UL) % 2UL) == 0;
+      for (int i = 0; i < TOTAL_LEDS; i++) {
+        setGammaLed((uint8_t)i, 255, redPhase ? 23 : 255, redPhase ? 68 : 255,
+                    1.0f);
+      }
+    }
+    ledBus.show(true);
     return;
   }
 
@@ -3741,6 +4315,17 @@ void updateHardwareLeds(const HUDState &st) {
     if (on) {
       for (int i = 0; i < TOTAL_LEDS; i++)
         setGammaLed(i, 0, 230, 118, 1.0f);
+    }
+    ledBus.show();
+    return;
+  }
+
+  // 2b. Red-Light Foul Flash (~1200 ms, survives transition to STATE_RUNNING)
+  if (DragTimer::instance().isRedFoulFlashActive(nowMs)) {
+    bool on = ((nowMs / 100UL) % 2UL) == 0;
+    if (on) {
+      for (int i = 0; i < TOTAL_LEDS; i++)
+        setGammaLed((uint8_t)i, 255, 23, 68, 1.0f);
     }
     ledBus.show();
     return;
@@ -3984,9 +4569,12 @@ void updateHardwareLeds(const HUDState &st) {
       setGammaLed(0, hr, hg, hb, 0.85f);
       setGammaLed(8, hr, hg, hb, 0.85f);
     }
+  }
 
-    // 8. ICE Shift Progression [0,8] & Optional SIDE_RPM_LADDER (Green ->
-    // Yellow ONLY before blinking Red; gear-adaptive early lead-in in G1/G2)
+  // 8. ICE Shift Progression [0,8] & Optional SIDE_RPM_LADDER (Green ->
+  // Yellow ONLY before blinking Red; gear-adaptive early lead-in in G1/G2).
+  // Kept active during Track STINT_COOL cooldown laps and LAP_OUTLAP outlaps.
+  if (!inRedlineStrobe && activeStageDef.type != TYPE_DASH) {
     const uint16_t effShiftStart = hud_pure::gearAdaptiveShiftStartRpm(
         st.shiftStartRpm, st.redlineRpm, st.gear);
     if (shiftGateActive && st.rpm >= effShiftStart) {
@@ -4153,11 +4741,12 @@ void computeEvPowerAndBraking(float longG, float speedKph,
   const bool evAct = isEvPowerActive(S);
   if (imuSmoothMode && dtSec > 0.0005f) {
     const float dt = constrain(dtSec, 0.001f, 0.05f);
-    // Extra output smoothing + slew cap eliminates residual bump/speed spikes
-    const float outTau = 0.11f + s_evImuFilter.bumpEnv * 0.28f;
+    // Snappy output smoothing eliminates residual bump spikes without sluggish
+    // overhang on throttle/regen transitions
+    const float outTau = 0.045f + s_evImuFilter.bumpEnv * 0.11f;
     const float aOut = dt / (outTau + dt);
     const float maxSlewKw =
-        max(160.0f, 1.35f * max(40.0f, (float)S.evMaxDriveKw)) * dt;
+        max(220.0f, 1.85f * max(40.0f, (float)S.evMaxDriveKw)) * dt;
     const float dPwr =
         constrain((tgtPowerKw - s_evImuFilter.smoothPowerKw) * aOut, -maxSlewKw,
                   maxSlewKw);
@@ -4504,8 +5093,8 @@ void stepDemoPhysics(float dt, uint32_t nowMs) {
     S.speedKph = constrain(S.speedKph + acc * 3.6f * dt, 35.0f, 215.0f);
     desiredLongG = -acc / 9.81f;
     desiredLatG = (phase > 0.48f && phase < 0.85f)
-                      ? (1.05f * sinf((phase - 0.48f) * 8.4f))
-                      : 0.05f;
+                      ? (1.05f * sinf((phase - 0.48f) * 16.98f))
+                      : 0.0f;
     S.distMeters += (S.speedKph / 3.6f) * dt;
   } else {
     float cycle = fmodf(S.distMeters, 240.0f) / 240.0f;
@@ -4515,8 +5104,8 @@ void stepDemoPhysics(float dt, uint32_t nowMs) {
     S.speedKph = constrain(S.speedKph + acc * 3.6f * dt, 28.0f, 185.0f);
     desiredLongG = -acc / 9.81f;
     desiredLatG = (cycle > 0.50f && cycle < 0.88f)
-                      ? (0.95f * sinf((cycle - 0.50f) * 8.0f))
-                      : 0.04f;
+                      ? (0.95f * sinf((cycle - 0.50f) * 16.53f))
+                      : 0.0f;
     S.distMeters += (S.speedKph / 3.6f) * dt;
   }
 
@@ -4625,6 +5214,10 @@ void stepDemoPhysics(float dt, uint32_t nowMs) {
       hdg += 360.0f;
     S.gpsHeadingDeg = hdg;
   }
+  S.fusedLat = S.gpsLat;
+  S.fusedLon = S.gpsLon;
+  S.fusedHeadingDeg = S.gpsHeadingDeg;
+  S.poseFusedOk = true;
   S.sats = 18;
   S.satsUsed = 18;
   S.satsTracked = 18;
@@ -4704,8 +5297,7 @@ static bool ubloxConstellationsMatchRam(bool twoGnss = false,
       checkBool(UBLOX_CFG_SIGNAL_BDS_ENA, 1U) &&
       checkBool(UBLOX_CFG_SIGNAL_BDS_B1_ENA, 0U) &&
       checkBool(UBLOX_CFG_SIGNAL_BDS_B1C_ENA, 1U) &&
-      checkBool(UBLOX_CFG_SIGNAL_GLO_ENA, 0U) &&
-      checkBool(UBLOX_CFG_SIGNAL_SBAS_ENA, 0U)) {
+      checkBool(UBLOX_CFG_SIGNAL_GLO_ENA, 0U)) {
     s_ubxConstellProfile = 1;
     return true;
   }
@@ -4746,7 +5338,27 @@ static bool configureUbloxM10Constellations(uint16_t maxWaitMs = 200,
     return false;
   }
 
-  // BDS B1C, no GLO/SBAS)
+  // Profile 1: 10 Hz 3-GNSS (GPS + Galileo + BDS B1C) + SBAS (EGNOS/WAAS
+  // differential corrections for tighter track accuracy), falling back cleanly
+  // to SBAS-off if a specific M10 ROM NACKs 4 concurrent signal groups.
+  auto sendProf1Sbas = [&](uint8_t lyr) -> bool {
+    ublox.newCfgValset(lyr);
+    ublox.addCfgValset(UBLOX_CFG_SIGNAL_GPS_ENA, true);
+    ublox.addCfgValset(UBLOX_CFG_SIGNAL_GPS_L1CA_ENA, true);
+    ublox.addCfgValset(UBLOX_CFG_SIGNAL_GAL_ENA, true);
+    ublox.addCfgValset(UBLOX_CFG_SIGNAL_GAL_E1_ENA, true);
+    ublox.addCfgValset(UBLOX_CFG_SIGNAL_BDS_ENA, true);
+    ublox.addCfgValset(UBLOX_CFG_SIGNAL_BDS_B1_ENA, false);
+    ublox.addCfgValset(UBLOX_CFG_SIGNAL_BDS_B1C_ENA, true);
+    ublox.addCfgValset(UBLOX_CFG_SIGNAL_GLO_ENA, false);
+    ublox.addCfgValset(UBLOX_CFG_SIGNAL_GLO_L1_ENA, false);
+    ublox.addCfgValset(UBLOX_CFG_SIGNAL_SBAS_ENA, true);
+    ublox.addCfgValset(UBLOX_CFG_SIGNAL_SBAS_L1CA_ENA, true);
+    ublox.addCfgValset(UBLOX_CFG_SIGNAL_QZSS_ENA, false);
+    ublox.addCfgValset(UBLOX_CFG_PM_OPERATEMODE, (uint8_t)0);
+    ublox.addCfgValset(UBLOX_CFG_NAVSPG_FIXMODE, (uint8_t)3);
+    return ublox.sendCfgValset(maxWaitMs);
+  };
   auto sendProf1Full = [&](uint8_t lyr) -> bool {
     ublox.newCfgValset(lyr);
     ublox.addCfgValset(UBLOX_CFG_SIGNAL_GPS_ENA, true);
@@ -4780,7 +5392,8 @@ static bool configureUbloxM10Constellations(uint16_t maxWaitMs = 200,
     ublox.addCfgValset(UBLOX_CFG_SIGNAL_SBAS_L1CA_ENA, false);
     return ublox.sendCfgValset(maxWaitMs);
   };
-  if (tryUbxCfgLayers(layer, sendProf1Full) ||
+  if (tryUbxCfgLayers(layer, sendProf1Sbas) ||
+      tryUbxCfgLayers(layer, sendProf1Full) ||
       tryUbxCfgLayers(layer, sendProf1SigOnly)) {
     s_ubxConstellProfile = 1;
     return true;
@@ -4822,10 +5435,13 @@ static bool configureUbloxM10Sensitivity(bool highRateDrive,
 
   auto sendInfil = [&](uint8_t lyr) -> bool {
     ublox.newCfgValset(lyr);
+    // 10 deg elevation + 18 dB-Hz C/N0 while driving rejects weak barrier/ground
+    // multipath reflections that trigger cornering HDOP jumps while preserving
+    // cabin windshield sky view.
     ublox.addCfgValset(UBLOX_CFG_NAVSPG_INFIL_MINELEV,
                        (int8_t)(highRateDrive ? 10 : 5));
     ublox.addCfgValset(UBLOX_CFG_NAVSPG_INFIL_MINCNO,
-                       (uint8_t)(highRateDrive ? 16 : 10));
+                       (uint8_t)(highRateDrive ? 18 : 10));
     return ublox.sendCfgValset(maxWaitMs);
   };
   if (sendInfil(layer))
@@ -4868,21 +5484,25 @@ static bool applyUbloxDualMode(bool movingDyn, bool highRate18Hz,
   ublox.newCfgValset(layer);
   ublox.addCfgValset(UBLOX_CFG_RATE_NAV, (uint16_t)1);
   if (highRate18Hz) {
-    // Manual 18Hz mode: 2-GNSS (GPS + Galileo), ~18.18 Hz, Automotive dynamics
+    // Manual 18Hz mode: 2-GNSS (GPS + Galileo), ~18.18 Hz, Airborne <2g
+    // dynamics (removes street-car cornering overshoot without AIRBORNE4g's
+    // wider noise floor under HDOP 1.2-1.8 cabin sky masking)
     ublox.addCfgValset(UBLOX_CFG_RATE_MEAS, (uint16_t)55);
     ublox.addCfgValset(UBLOX_CFG_NAVSPG_DYNMODEL,
-                       (uint8_t)DYN_MODEL_AUTOMOTIVE);
+                       (uint8_t)DYN_MODEL_AIRBORNE2g);
     ublox.addCfgValset(UBLOX_CFG_MOT_GNSSSPEED_THRS, (uint8_t)0);
     ublox.addCfgValset(UBLOX_CFG_MOT_GNSSDIST_THRS, (uint16_t)0);
     ublox.addCfgValset(UBLOX_CFG_MSGOUT_UBX_NAV_DOP_UART1, (uint8_t)9);
     ublox.addCfgValset(UBLOX_CFG_MSGOUT_UBX_NAV_SAT_UART1,
                        (uint8_t)(enableHighRateNavSat ? 18 : 0));
   } else if (movingDyn) {
-    // Active / moving 10 Hz: 3-GNSS 1575.42 MHz (GPS+GAL+BDS B1C), Automotive
-    // dynamics, static hold OFF, DOP 2.0 Hz, NAV-SAT 1.0 Hz.
+    // Active / moving 10 Hz: 3-GNSS 1575.42 MHz (GPS+GAL+BDS B1C), Airborne
+    // <2g motorsport dynamics (handles up to 2G car cornering with zero
+    // automotive tangent lag and tighter noise floor at HDOP 1.2-1.8),
+    // static hold OFF, DOP 2.0 Hz, NAV-SAT 1.0 Hz.
     ublox.addCfgValset(UBLOX_CFG_RATE_MEAS, (uint16_t)100);
     ublox.addCfgValset(UBLOX_CFG_NAVSPG_DYNMODEL,
-                       (uint8_t)DYN_MODEL_AUTOMOTIVE);
+                       (uint8_t)DYN_MODEL_AIRBORNE2g);
     ublox.addCfgValset(UBLOX_CFG_MOT_GNSSSPEED_THRS, (uint8_t)0);
     ublox.addCfgValset(UBLOX_CFG_MOT_GNSSDIST_THRS, (uint16_t)0);
     ublox.addCfgValset(UBLOX_CFG_MSGOUT_UBX_NAV_DOP_UART1, (uint8_t)5);
@@ -4919,7 +5539,7 @@ static bool applyUbloxDrag25Mode(bool enableDrag25, bool fallbackMovingDyn,
   ublox.newCfgValset(VAL_LAYER_RAM);
   ublox.addCfgValset(UBLOX_CFG_RATE_NAV, (uint16_t)1);
   ublox.addCfgValset(UBLOX_CFG_RATE_MEAS, (uint16_t)40); // 25 Hz (2-GNSS)
-  ublox.addCfgValset(UBLOX_CFG_NAVSPG_DYNMODEL, (uint8_t)DYN_MODEL_AUTOMOTIVE);
+  ublox.addCfgValset(UBLOX_CFG_NAVSPG_DYNMODEL, (uint8_t)DYN_MODEL_AIRBORNE4g);
   ublox.addCfgValset(UBLOX_CFG_MOT_GNSSSPEED_THRS, (uint8_t)0);
   ublox.addCfgValset(UBLOX_CFG_MOT_GNSSDIST_THRS, (uint16_t)0);
   ublox.addCfgValset(UBLOX_CFG_MSGOUT_UBX_NAV_DOP_UART1, (uint8_t)12);
@@ -4933,7 +5553,6 @@ static bool applyUbloxDrag25Mode(bool enableDrag25, bool fallbackMovingDyn,
 }
 
 static constexpr const char *kGnssDbdPath = "/gnss_dbd.bin";
-static constexpr const char *kGnssDbdTmpPath = "/gnss_dbd.tmp";
 static constexpr size_t kGnssDbdMaxBytes = 32768U;
 static constexpr uint32_t kGnssDbdMagic = 0x44424431UL;
 
@@ -4957,8 +5576,11 @@ static uint32_t gnssDbdCrc32(const uint8_t *data, size_t len) {
 
 // PSRAM-buffered, TWDT-safe UBX-MGA-DBD dump to LittleFS (avoids SparkFun's
 // ~43 KB internal-SRAM UBX_MGA_DBD_t leak and 3.1s tight spin).
-static bool ubloxReadNavigationDatabaseToLittleFs(uint16_t maxWaitMs) {
+static bool ubloxReadNavigationDatabaseToLittleFs(uint16_t maxWaitMs,
+                                                  bool abortOnSleep) {
   if (!S.littleFsOk || !xSdMutex)
+    return false;
+  if (abortOnSleep && s_sleepPhaseFlag.load(std::memory_order_acquire))
     return false;
   uint8_t *buf = (uint8_t *)ps_malloc(kGnssDbdMaxBytes);
   if (!buf)
@@ -4969,12 +5591,24 @@ static bool ubloxReadNavigationDatabaseToLittleFs(uint16_t maxWaitMs) {
       esp_task_wdt_reset();
     }
   };
+  auto sleepAbort = [&]() -> bool {
+    return abortOnSleep && s_sleepPhaseFlag.load(std::memory_order_acquire);
+  };
 
   size_t drained = 0;
   while (GPSSerial.available() > 0 && drained < 2048U) {
+    if (sleepAbort()) {
+      free(buf);
+      return false;
+    }
     GPSSerial.read();
     if ((++drained & 255U) == 0U)
       feedWdt();
+  }
+
+  if (sleepAbort()) {
+    free(buf);
+    return false;
   }
 
   // Poll UBX-MGA-DBD (0x13 0x80, len=0): ckA=0x93, ckB=0xCC
@@ -5007,6 +5641,10 @@ static bool ubloxReadNavigationDatabaseToLittleFs(uint16_t maxWaitMs) {
   bool done = false;
 
   while (!done && (millis() - startMs) < maxWaitMs) {
+    if (sleepAbort()) {
+      free(buf);
+      return false;
+    }
     feedWdt();
     if (GPSSerial.available() <= 0) {
       if (entryCount > 0 && (millis() - lastDbdRxMs) >= 350UL) {
@@ -5106,6 +5744,11 @@ static bool ubloxReadNavigationDatabaseToLittleFs(uint16_t maxWaitMs) {
     }
   }
 
+  if (sleepAbort()) {
+    free(buf);
+    return false;
+  }
+
   bool savedOk = false;
   if (entryCount > 0 && outLen >= 16U) {
     GnssDbdFileHeader hdr = {};
@@ -5114,18 +5757,14 @@ static bool ubloxReadNavigationDatabaseToLittleFs(uint16_t maxWaitMs) {
     hdr.crc32 = gnssDbdCrc32(buf, outLen);
     hdr.entryCount = entryCount;
     if (xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
-      File f = LittleFS.open(kGnssDbdTmpPath, FILE_WRITE);
-      if (f) {
-        size_t w1 = f.write((const uint8_t *)&hdr, sizeof(hdr));
-        size_t w2 = f.write(buf, outLen);
-        f.close();
-        if (w1 == sizeof(hdr) && w2 == outLen) {
-          LittleFS.remove(kGnssDbdPath);
-          savedOk = LittleFS.rename(kGnssDbdTmpPath, kGnssDbdPath);
-        } else {
-          LittleFS.remove(kGnssDbdTmpPath);
-        }
-      }
+      const size_t totalBytes = sizeof(hdr) + outLen;
+      savedOk = hudLittleFsWriteAtomicLocked(
+          kGnssDbdPath,
+          [&](File &f) -> bool {
+            return f.write((const uint8_t *)&hdr, sizeof(hdr)) == sizeof(hdr) &&
+                   f.write(buf, outLen) == outLen;
+          },
+          totalBytes, totalBytes);
       xSemaphoreGive(xSdMutex);
     }
     if (savedOk) {
@@ -5147,26 +5786,25 @@ static bool ubloxReadNavigationDatabaseToLittleFs(uint16_t maxWaitMs) {
 
 // Bounds-checked, PSRAM-buffered UBX-MGA-DBD push from LittleFS on GNSS boot.
 static bool ubloxPushAssistNowDatabaseFromLittleFs(uint16_t paceMs = 2) {
-  if (!S.littleFsOk || !xSdMutex)
+  if (!S.littleFsOk || !xSdMutex ||
+      s_sleepPhaseFlag.load(std::memory_order_acquire))
     return false;
   GnssDbdFileHeader hdr = {};
   uint8_t *buf = nullptr;
   bool readOk = false;
 
   if (xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
-    if (LittleFS.exists(kGnssDbdPath)) {
-      File f = LittleFS.open(kGnssDbdPath, FILE_READ);
-      if (f) {
-        if (f.read((uint8_t *)&hdr, sizeof(hdr)) == sizeof(hdr) &&
-            hdr.magic == kGnssDbdMagic && hdr.dataLen >= 16U &&
-            hdr.dataLen <= kGnssDbdMaxBytes) {
-          buf = (uint8_t *)ps_malloc(hdr.dataLen);
-          if (buf && f.read(buf, hdr.dataLen) == hdr.dataLen) {
-            readOk = true;
-          }
+    File f = hudLittleFsOpenReadWithTmpFallbackLocked(kGnssDbdPath);
+    if (f) {
+      if (f.read((uint8_t *)&hdr, sizeof(hdr)) == sizeof(hdr) &&
+          hdr.magic == kGnssDbdMagic && hdr.dataLen >= 16U &&
+          hdr.dataLen <= kGnssDbdMaxBytes) {
+        buf = (uint8_t *)ps_malloc(hdr.dataLen);
+        if (buf && f.read(buf, hdr.dataLen) == hdr.dataLen) {
+          readOk = true;
         }
-        f.close();
       }
+      f.close();
     }
     xSemaphoreGive(xSdMutex);
   }
@@ -5188,11 +5826,20 @@ static bool ubloxPushAssistNowDatabaseFromLittleFs(uint16_t paceMs = 2) {
     }
   };
 
+  if (s_sleepPhaseFlag.load(std::memory_order_acquire)) {
+    free(buf);
+    return false;
+  }
+
   const uint32_t startMs = millis();
   size_t off = 0;
   uint32_t pktsPushed = 0;
   size_t bytesPushed = 0;
   while (off + 8U <= hdr.dataLen) {
+    if (s_sleepPhaseFlag.load(std::memory_order_acquire)) {
+      free(buf);
+      return false;
+    }
     if (buf[off] != 0xB5U || buf[off + 1U] != 0x62U || buf[off + 2U] != 0x13U ||
         buf[off + 3U] != 0x80U) {
       break;
@@ -5245,15 +5892,21 @@ static bool initUbloxM10(bool bootDrive, uint32_t &outBaud) {
       esp_task_wdt_reset();
     }
   };
+  auto sleepRequested = []() -> bool {
+    return s_sleepPhaseFlag.load(std::memory_order_acquire) ||
+           S.powerPhase == PHASE_SLEEP;
+  };
   auto drainGnssRx = [&](size_t maxBytes = 2048U) {
     size_t n = 0;
     while (GPSSerial.available() > 0 && n < maxBytes) {
+      if (sleepRequested())
+        return;
       GPSSerial.read();
       if ((++n & 255U) == 0U)
         feedWdt();
     }
   };
-  if (S.powerPhase == PHASE_SLEEP)
+  if (sleepRequested())
     return false;
   static const uint32_t kFastBauds[2] = {460800UL, 9600UL};
   static const uint32_t kWakeBauds[5] = {460800UL, 9600UL, 230400UL, 115200UL,
@@ -5262,12 +5915,16 @@ static bool initUbloxM10(bool bootDrive, uint32_t &outBaud) {
   uint32_t detectedBaud = 0;
   auto probeBaudList = [&](const uint32_t *bauds, uint8_t count) -> uint32_t {
     for (uint8_t bi = 0; bi < count; bi++) {
-      if (S.powerPhase == PHASE_SLEEP)
+      if (sleepRequested())
         return 0;
       feedWdt();
       GPSSerial.updateBaudRate(bauds[bi]);
       delay(12);
+      if (sleepRequested())
+        return 0;
       drainGnssRx();
+      if (sleepRequested())
+        return 0;
       const uint16_t waitMs = (bauds[bi] >= 115200UL) ? 55U : 115U;
       if (ublox.begin(GPSSerial, waitMs)) {
         return bauds[bi];
@@ -5281,15 +5938,21 @@ static bool initUbloxM10(bool bootDrive, uint32_t &outBaud) {
   detectedBaud = probeBaudList(kFastBauds, 2);
   // Phase 2 (~1.3s worst case): send 9600-baud 0xFF wake byte and sweep all
   // possible bauds if Phase 1 missed (e.g. cold boot / powerOff wake).
-  if (detectedBaud == 0 && S.powerPhase != PHASE_SLEEP) {
+  if (detectedBaud == 0 && !sleepRequested()) {
     feedWdt();
     GPSSerial.updateBaudRate(9600UL);
     GPSSerial.write((uint8_t)0xFF);
     GPSSerial.flush();
-    delay(160);
-    feedWdt();
+    for (int w = 0; w < 8; w++) {
+      if (sleepRequested())
+        return false;
+      delay(20);
+      feedWdt();
+    }
     detectedBaud = probeBaudList(kWakeBauds, 5);
   }
+  if (sleepRequested())
+    return false;
   // Publish initial GNSS success immediately so boot POST screen turns GREEN;
   // leave gnssBootProbeDone for sensorTask on misses so brief retries do not
   // flash transient GNSS ERR.
@@ -5306,20 +5969,24 @@ static bool initUbloxM10(bool bootDrive, uint32_t &outBaud) {
     s_gnssProbeMissCount = 0;
   }
   if (detectedBaud == 0) {
-    if (S.powerPhase == PHASE_SLEEP)
+    if (sleepRequested())
       return false;
     if (s_gnssProbeMissCount < 255U)
       s_gnssProbeMissCount++;
     if (s_gnssProbeMissCount >= 3U) {
       auto snoopBaud = [&](uint32_t baud, uint8_t hdr[4]) -> uint16_t {
         hdr[0] = hdr[1] = hdr[2] = hdr[3] = 0;
+        if (sleepRequested())
+          return 0;
         feedWdt();
         GPSSerial.updateBaudRate(baud);
         delay(15);
+        if (sleepRequested())
+          return 0;
         drainGnssRx();
         const uint32_t t0 = millis();
         uint16_t cnt = 0;
-        while ((millis() - t0) < 120UL && S.powerPhase != PHASE_SLEEP) {
+        while ((millis() - t0) < 120UL && !sleepRequested()) {
           feedWdt();
           size_t iterRead = 0;
           while (GPSSerial.available() > 0 && iterRead < 512U) {
@@ -5338,7 +6005,11 @@ static bool initUbloxM10(bool bootDrive, uint32_t &outBaud) {
       };
       uint8_t b230[4] = {}, b115[4] = {};
       const uint16_t rx230 = snoopBaud(230400UL, b230);
+      if (sleepRequested())
+        return false;
       const uint16_t rx115 = snoopBaud(115200UL, b115);
+      if (sleepRequested())
+        return false;
       Serial.printf("[GNSS_PROBE] FAIL #%u rx230k=%u(%02X %02X %02X %02X) "
                     "rx115k=%u(%02X %02X %02X %02X)\n",
                     (unsigned)s_gnssProbeMissCount, (unsigned)rx230, b230[0],
@@ -5351,19 +6022,31 @@ static bool initUbloxM10(bool bootDrive, uint32_t &outBaud) {
   }
 
   uint32_t negotiatedBaud = detectedBaud;
-  if (detectedBaud < 460800UL && S.powerPhase != PHASE_SLEEP) {
+  if (detectedBaud < 460800UL && !sleepRequested()) {
     auto trySetBaud = [&](uint32_t targetBaud) -> bool {
+      if (sleepRequested())
+        return false;
       feedWdt();
       if (!ublox.setSerialRate(targetBaud, COM_PORT_UART1, VAL_LAYER_RAM_BBR,
                                150)) {
+        if (sleepRequested())
+          return false;
         ublox.setSerialRate(targetBaud, COM_PORT_UART1, VAL_LAYER_RAM, 150);
       }
+      if (sleepRequested())
+        return false;
       delay(25);
+      if (sleepRequested())
+        return false;
       GPSSerial.updateBaudRate(targetBaud);
       drainGnssRx();
+      if (sleepRequested())
+        return false;
       return ublox.begin(GPSSerial, 150);
     };
     auto restoreDetectedBaud = [&]() {
+      if (sleepRequested())
+        return;
       GPSSerial.updateBaudRate(detectedBaud);
       delay(15);
       drainGnssRx();
@@ -5371,14 +6054,24 @@ static bool initUbloxM10(bool bootDrive, uint32_t &outBaud) {
     };
     if (trySetBaud(460800UL)) {
       negotiatedBaud = 460800UL;
+    } else if (sleepRequested()) {
+      return false;
     } else {
       restoreDetectedBaud();
+      if (sleepRequested())
+        return false;
       if (detectedBaud < 230400UL && trySetBaud(230400UL)) {
         negotiatedBaud = 230400UL;
+      } else if (sleepRequested()) {
+        return false;
       } else if (detectedBaud < 115200UL) {
         restoreDetectedBaud();
+        if (sleepRequested())
+          return false;
         if (trySetBaud(115200UL)) {
           negotiatedBaud = 115200UL;
+        } else if (sleepRequested()) {
+          return false;
         } else {
           restoreDetectedBaud();
           negotiatedBaud = detectedBaud;
@@ -5390,24 +6083,40 @@ static bool initUbloxM10(bool bootDrive, uint32_t &outBaud) {
     }
   }
 
+  if (sleepRequested())
+    return false;
   outBaud = negotiatedBaud;
   feedWdt();
   if (!configureUbloxM10Protocols(200)) {
+    if (sleepRequested())
+      return false;
     delay(60);
+    if (sleepRequested())
+      return false;
     configureUbloxM10Protocols(200);
   }
+  if (sleepRequested())
+    return false;
   feedWdt();
   feedWdt();
   bool constellationsRewritten = false;
   const bool boot18Hz = (S.gnssRateMode == GNSS_RATE_18HZ);
   if (!ubloxConstellationsMatchRam(boot18Hz, 80)) {
+    if (sleepRequested())
+      return false;
     constellationsRewritten = true;
     if (!configureUbloxM10Constellations(200, boot18Hz)) {
+      if (sleepRequested())
+        return false;
       delay(100);
+      if (sleepRequested())
+        return false;
       configureUbloxM10Constellations(200, boot18Hz);
     }
     // Rewriting CFG-SIGNAL restarts the M10 GNSS core (~300-500 ms).
     for (int w = 0; w < 5; w++) {
+      if (sleepRequested())
+        return false;
       delay(100);
       feedWdt();
     }
@@ -5416,36 +6125,50 @@ static bool initUbloxM10(bool bootDrive, uint32_t &outBaud) {
                   "preserve hot-start\n",
                   (unsigned)s_ubxConstellProfile);
   }
+  if (sleepRequested())
+    return false;
   s_ubxProtoVerHi = ublox.getProtocolVersionHigh(150);
   s_ubxProtoVerLo = ublox.getProtocolVersionLow(150);
   Serial.printf("[GNSS] ver=%u.%u prof=%u baud=%lu\n",
                 (unsigned)s_ubxProtoVerHi, (unsigned)s_ubxProtoVerLo,
                 (unsigned)s_ubxConstellProfile, (unsigned long)negotiatedBaud);
+  if (sleepRequested())
+    return false;
   auto sendItfm = [&](uint8_t lyr) -> bool {
     ublox.newCfgValset(lyr);
     ublox.addCfgValset(UBLOX_CFG_ITFM_ENABLE, true);
     ublox.addCfgValset(UBLOX_CFG_ITFM_ANTSETTING, (uint8_t)0);
     return ublox.sendCfgValset(200);
   };
-  if (!sendItfm(VAL_LAYER_RAM_BBR)) {
+  if (!sendItfm(VAL_LAYER_RAM_BBR) && !sleepRequested()) {
     (void)sendItfm(VAL_LAYER_RAM);
   }
+  if (sleepRequested())
+    return false;
   auto sendAna = [&](uint8_t lyr) -> bool {
     ublox.newCfgValset(lyr);
     ublox.addCfgValset(UBLOX_CFG_ANA_USE_ANA, true);
     return ublox.sendCfgValset(200);
   };
-  if (!sendAna(VAL_LAYER_RAM_BBR)) {
+  if (!sendAna(VAL_LAYER_RAM_BBR) && !sleepRequested()) {
     (void)sendAna(VAL_LAYER_RAM);
   }
+  if (sleepRequested())
+    return false;
   delay(constellationsRewritten ? 60 : 20);
+  if (sleepRequested())
+    return false;
   feedWdt();
   const bool bootAcq1 = !bootDrive && (S.gnssRateMode == GNSS_RATE_AUTO);
   if (bootAcq1) {
-    if (!applyUbloxAcq1Mode(200, VAL_LAYER_RAM_BBR) &&
+    if (!applyUbloxAcq1Mode(200, VAL_LAYER_RAM_BBR) && !sleepRequested() &&
         !applyUbloxAcq1Mode(200, VAL_LAYER_RAM)) {
+      if (sleepRequested())
+        return false;
       delay(80);
-      if (!applyUbloxAcq1Mode(200, VAL_LAYER_RAM_BBR)) {
+      if (sleepRequested())
+        return false;
+      if (!applyUbloxAcq1Mode(200, VAL_LAYER_RAM_BBR) && !sleepRequested()) {
         applyUbloxAcq1Mode(200, VAL_LAYER_RAM);
       }
     }
@@ -5453,33 +6176,55 @@ static bool initUbloxM10(bool bootDrive, uint32_t &outBaud) {
     const bool bootHighRateNavSat = S.gpsDebugOpen;
     if (!applyUbloxDualMode(bootDrive, boot18Hz, 200, VAL_LAYER_RAM_BBR,
                             bootHighRateNavSat) &&
+        !sleepRequested() &&
         !applyUbloxDualMode(bootDrive, boot18Hz, 200, VAL_LAYER_RAM,
                             bootHighRateNavSat)) {
+      if (sleepRequested())
+        return false;
       delay(80);
+      if (sleepRequested())
+        return false;
       if (!applyUbloxDualMode(bootDrive, boot18Hz, 200, VAL_LAYER_RAM_BBR,
-                              bootHighRateNavSat)) {
+                              bootHighRateNavSat) &&
+          !sleepRequested()) {
         applyUbloxDualMode(bootDrive, boot18Hz, 200, VAL_LAYER_RAM,
                            bootHighRateNavSat);
       }
     }
   }
+  if (sleepRequested())
+    return false;
   if (!ublox.setAutoPVTcallbackPtr(&onUbloxAutoPvtCb, VAL_LAYER_RAM_BBR, 200) &&
+      !sleepRequested() &&
       !ublox.setAutoPVTcallbackPtr(&onUbloxAutoPvtCb, VAL_LAYER_RAM, 200)) {
+    if (sleepRequested())
+      return false;
     delay(80);
+    if (sleepRequested())
+      return false;
     if (!ublox.setAutoPVTcallbackPtr(&onUbloxAutoPvtCb, VAL_LAYER_RAM_BBR,
-                                     200)) {
+                                     200) &&
+        !sleepRequested()) {
       ublox.setAutoPVTcallbackPtr(&onUbloxAutoPvtCb, VAL_LAYER_RAM, 200);
     }
   }
+  if (sleepRequested())
+    return false;
   const uint8_t dopRate = bootAcq1 ? 1 : (boot18Hz ? 9 : 5);
   const uint8_t satRate =
       bootAcq1 ? 1 : (boot18Hz ? (S.gpsDebugOpen ? 18 : 0) : 10);
-  if (!ublox.setAutoDOPrate(dopRate, false, VAL_LAYER_RAM_BBR, 200)) {
+  if (!ublox.setAutoDOPrate(dopRate, false, VAL_LAYER_RAM_BBR, 200) &&
+      !sleepRequested()) {
     ublox.setAutoDOPrate(dopRate, false, VAL_LAYER_RAM, 200);
   }
-  if (!ublox.setAutoNAVSATrate(satRate, false, VAL_LAYER_RAM_BBR, 200)) {
+  if (sleepRequested())
+    return false;
+  if (!ublox.setAutoNAVSATrate(satRate, false, VAL_LAYER_RAM_BBR, 200) &&
+      !sleepRequested()) {
     ublox.setAutoNAVSATrate(satRate, false, VAL_LAYER_RAM, 200);
   }
+  if (sleepRequested())
+    return false;
   if (!hud_pure::isNullIslandCoord(s_lastGnssLat, s_lastGnssLon)) {
     uint8_t mgaPayload[20] = {};
     hud_pure::buildUbxMgaIniPosLlh(s_lastGnssLat, s_lastGnssLon, s_lastGnssAlt,
@@ -5496,6 +6241,8 @@ static bool initUbloxM10(bool bootDrive, uint32_t &outBaud) {
                         SFE_UBLOX_PACKET_VALIDITY_NOT_DEFINED};
     (void)ublox.sendCommand(&mgaPkt, 0);
   }
+  if (sleepRequested())
+    return false;
   {
     // Never inject uncalibrated ESP32-S3 RC RTC time after deep sleep;
     // on soft reboot, use wide 600 s uncertainty so Doppler search never
@@ -5525,6 +6272,8 @@ static bool initUbloxM10(bool bootDrive, uint32_t &outBaud) {
       }
     }
   }
+  if (sleepRequested())
+    return false;
   (void)ubloxPushAssistNowDatabaseFromLittleFs(2);
   return true;
 }
@@ -5717,6 +6466,12 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
   int32_t pendingUtcNano = 0;
   double prevGnssLat = 0.0, prevGnssLon = 0.0;
   bool hasPrevGnss = false;
+  double drEpochPrevLat = 0.0, drEpochPrevLon = 0.0;
+  bool hasDrEpochPrev = false;
+  float drAccumDt = 0.0f;
+  double fusedEpochPrevLat = 0.0, fusedEpochPrevLon = 0.0;
+  bool hasFusedEpochPrev = false;
+  float fusedStepAccumDt = 0.0f;
   float mountLastHeadDeg = 0.0f;
   bool mountHasHead = false;
   bool hasPrevITow = false;
@@ -5726,6 +6481,12 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
   bool pending25HzStep = false;
   float prevGnssSpdKph = 0.0f;
   bool hasPrevGnssSpd = false;
+  uint8_t imuBadStreak = 0;
+  uint8_t imuStuckStreak = 0;
+  bool imuHasPrevRaw = false;
+  float imuPrevRawA[3] = {};
+  float imuPrevRawW[3] = {};
+  uint32_t lastImuRetryMs = millis();
 
   for (;;) {
     if (s_sleepPhaseFlag.load(std::memory_order_acquire) ||
@@ -5766,128 +6527,260 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
     float rawAbsAx = 0.0f, rawAbsAy = 0.0f, rawAbsAz = 0.0f;
     float rawWx = 0.0f, rawWy = 0.0f, rawWz = 0.0f;
     bool imuReadOk = false;
+    bool imuFaultTriggered = false;
+    const char *imuFaultReason = nullptr;
+    bool imuRecoveredThisTick = false;
+    float imuRecAx = 0.0f, imuRecAy = 0.0f, imuRecAz = 1.0f;
+    float imuRecWx = 0.0f, imuRecWy = 0.0f, imuRecWz = 0.0f;
     bool wantZeroImu = s_zeroImuReq;
     if (S.imuOnline && bmi &&
         (!S.demoSimOn || wantZeroImu || s_imuCalStep > 0) && xWireMutex &&
         xSemaphoreTake(xWireMutex, pdMS_TO_TICKS(3)) == pdTRUE) {
-      bmi->readSensor();
-      const float sAx = bmi->getAccelX_mss() / 9.80665f;
-      const float sAy = bmi->getAccelY_mss() / 9.80665f;
-      const float sAz = bmi->getAccelZ_mss() / 9.80665f;
-      const float sWx = bmi->getGyroX_rads();
-      const float sWy = bmi->getGyroY_rads();
-      const float sWz = bmi->getGyroZ_rads();
-      float rot[9];
-      portENTER_CRITICAL(&hudFastMux());
-      s_imuCalLiveRawA[0] = sAx;
-      s_imuCalLiveRawA[1] = sAy;
-      s_imuCalLiveRawA[2] = sAz;
-      s_imuCalLiveRawW[0] = sWx;
-      s_imuCalLiveRawW[1] = sWy;
-      s_imuCalLiveRawW[2] = sWz;
-      memcpy(rot, s_imuRotMatFast, sizeof(rot));
-      portEXIT_CRITICAL(&hudFastMux());
-
-      if (s_imuCalCaptureReq) {
-        if (calAccN == 0) {
-          calMinAx = calMaxAx = sAx;
-          calMinAy = calMaxAy = sAy;
-          calMinAz = calMaxAz = sAz;
-          calPeakW = 0.0f;
-        } else {
-          if (sAx < calMinAx)
-            calMinAx = sAx;
-          if (sAx > calMaxAx)
-            calMaxAx = sAx;
-          if (sAy < calMinAy)
-            calMinAy = sAy;
-          if (sAy > calMaxAy)
-            calMaxAy = sAy;
-          if (sAz < calMinAz)
-            calMinAz = sAz;
-          if (sAz > calMaxAz)
-            calMaxAz = sAz;
-        }
-        const float wMag = hud_pure::ImuGravityFilter::hypot3(sWx, sWy, sWz);
-        if (wMag > calPeakW)
-          calPeakW = wMag;
-        calSumAx += sAx;
-        calSumAy += sAy;
-        calSumAz += sAz;
-        calSumWx += sWx;
-        calSumWy += sWy;
-        calSumWz += sWz;
-        if (++calAccN >= 64) {
-          const float invC = 1.0f / (float)calAccN;
-          const float spread = hud_pure::ImuGravityFilter::hypot3(
-              calMaxAx - calMinAx, calMaxAy - calMinAy, calMaxAz - calMinAz);
-          portENTER_CRITICAL(&hudFastMux());
-          s_imuCalCapA[0] = calSumAx * invC;
-          s_imuCalCapA[1] = calSumAy * invC;
-          s_imuCalCapA[2] = calSumAz * invC;
-          s_imuCalCapW[0] = calSumWx * invC;
-          s_imuCalCapW[1] = calSumWy * invC;
-          s_imuCalCapW[2] = calSumWz * invC;
-          s_imuCalCapSpreadG = spread;
-          s_imuCalCapMaxW = calPeakW;
-          portEXIT_CRITICAL(&hudFastMux());
-          calAccN = 0;
-          calSumAx = calSumAy = calSumAz = 0.0f;
-          calSumWx = calSumWy = calSumWz = 0.0f;
-          s_imuCalCaptureReq = false;
-          s_imuCalSampleReady = true;
-        }
-      } else if (calAccN > 0) {
-        calAccN = 0;
-        calSumAx = calSumAy = calSumAz = 0.0f;
-        calSumWx = calSumWy = calSumWz = 0.0f;
-      }
-
-      hud_pure::applyImuRotMat(rot, sAx, sAy, sAz, rawAbsAx, rawAbsAy,
-                               rawAbsAz);
-      hud_pure::applyImuRotMat(rot, sWx, sWy, sWz, rawWx, rawWy, rawWz);
-      if (wantZeroImu) {
-        zeroSumAx += rawAbsAx;
-        zeroSumAy += rawAbsAy;
-        zeroSumAz += rawAbsAz;
-        zeroSumWx += rawWx;
-        zeroSumWy += rawWy;
-        zeroSumWz += rawWz;
-        if (++zeroAccN >= 32) {
-          const float invN = 1.0f / (float)zeroAccN;
-          pendingZeroAx = zeroSumAx * invN;
-          pendingZeroAy = zeroSumAy * invN;
-          pendingZeroAz = zeroSumAz * invN;
-          pendingZeroWx = zeroSumWx * invN;
-          pendingZeroWy = zeroSumWy * invN;
-          pendingZeroWz = zeroSumWz * invN;
-          zeroAccN = 0;
-          zeroSumAx = zeroSumAy = zeroSumAz = 0.0f;
-          zeroSumWx = zeroSumWy = zeroSumWz = 0.0f;
-          pendingZeroImu = true;
+      Wire.beginTransmission(s_bmiAccelAddr);
+      const bool accAck = (Wire.endTransmission() == 0);
+      Wire.beginTransmission(s_bmiGyroAddr);
+      const bool gyroAck = (Wire.endTransmission() == 0);
+      if (!accAck || !gyroAck) {
+        if (imuBadStreak < 255U)
+          imuBadStreak++;
+        if (imuBadStreak >= 5U) {
+          imuFaultTriggered = true;
+          imuFaultReason = "I2C";
         }
       } else {
-        zeroAccN = 0;
-        zeroSumAx = zeroSumAy = zeroSumAz = 0.0f;
-        zeroSumWx = zeroSumWy = zeroSumWz = 0.0f;
-        s_imuGravFilter.step(rawAbsAx, rawAbsAy, rawAbsAz, rawWx, rawWy, rawWz,
-                             dt, cachedSpdKph);
-        rawUnrotAx = s_imuGravFilter.longG;
-        rawUnrotAy = s_imuGravFilter.latG;
-        portENTER_CRITICAL(&hudFastMux());
-        s_imuYawEst.applyYaw(rawUnrotAx, rawUnrotAy, rawAx, rawAy);
-        portEXIT_CRITICAL(&hudFastMux());
-        rawGz = s_imuGravFilter.yawRateDps;
-        imuReadOk = true;
-        if (!S.demoSimOn && rawAx <= -0.18f &&
-            ((S.runState == STATE_STAGING_COUNTDOWN && S.drag.greenLit) ||
-             (S.runState == STATE_IDLE && S.drag.autoArmed) ||
-             (S.runState == STATE_RUNNING && !S.drag.hasReaction))) {
-          portENTER_CRITICAL(&hudFastMux());
-          if (S.imuLaunchUs == 0) {
-            S.imuLaunchUs = esp_timer_get_time();
+        bmi->readSensor();
+        const float sAx = bmi->getAccelX_mss() / 9.80665f;
+        const float sAy = bmi->getAccelY_mss() / 9.80665f;
+        const float sAz = bmi->getAccelZ_mss() / 9.80665f;
+        const float sWx = bmi->getGyroX_rads();
+        const float sWy = bmi->getGyroY_rads();
+        const float sWz = bmi->getGyroZ_rads();
+        const bool rawFiniteOk = isfinite(sAx) && isfinite(sAy) &&
+                                 isfinite(sAz) && isfinite(sWx) &&
+                                 isfinite(sWy) && isfinite(sWz);
+        const bool rawRangeOk = rawFiniteOk && fabsf(sAx) <= 13.0f &&
+                                fabsf(sAy) <= 13.0f && fabsf(sAz) <= 13.0f &&
+                                fabsf(sWx) <= 18.5f && fabsf(sWy) <= 18.5f &&
+                                fabsf(sWz) <= 18.5f;
+        const bool rawAllZeroAccel =
+            (sAx == 0.0f && sAy == 0.0f && sAz == 0.0f);
+        if (!rawRangeOk || rawAllZeroAccel) {
+          if (imuBadStreak < 255U)
+            imuBadStreak++;
+          if (imuBadStreak >= 5U) {
+            imuFaultTriggered = true;
+            imuFaultReason = "RANGE";
           }
-          portEXIT_CRITICAL(&hudFastMux());
+        } else {
+          imuBadStreak = 0;
+          const bool sameRaw =
+              imuHasPrevRaw && sAx == imuPrevRawA[0] &&
+              sAy == imuPrevRawA[1] && sAz == imuPrevRawA[2] &&
+              sWx == imuPrevRawW[0] && sWy == imuPrevRawW[1] &&
+              sWz == imuPrevRawW[2];
+          if (sameRaw) {
+            if (imuStuckStreak < 255U)
+              imuStuckStreak++;
+          } else {
+            imuStuckStreak = 0;
+            imuPrevRawA[0] = sAx;
+            imuPrevRawA[1] = sAy;
+            imuPrevRawA[2] = sAz;
+            imuPrevRawW[0] = sWx;
+            imuPrevRawW[1] = sWy;
+            imuPrevRawW[2] = sWz;
+            imuHasPrevRaw = true;
+          }
+          if (imuStuckStreak >= 20U) {
+            imuFaultTriggered = true;
+            imuFaultReason = "STUCK";
+          } else {
+            float rot[9];
+            portENTER_CRITICAL(&hudFastMux());
+            s_imuCalLiveRawA[0] = sAx;
+            s_imuCalLiveRawA[1] = sAy;
+            s_imuCalLiveRawA[2] = sAz;
+            s_imuCalLiveRawW[0] = sWx;
+            s_imuCalLiveRawW[1] = sWy;
+            s_imuCalLiveRawW[2] = sWz;
+            memcpy(rot, s_imuRotMatFast, sizeof(rot));
+            portEXIT_CRITICAL(&hudFastMux());
+
+            if (s_imuCalCaptureReq) {
+              if (calAccN == 0) {
+                calMinAx = calMaxAx = sAx;
+                calMinAy = calMaxAy = sAy;
+                calMinAz = calMaxAz = sAz;
+                calPeakW = 0.0f;
+              } else {
+                if (sAx < calMinAx)
+                  calMinAx = sAx;
+                if (sAx > calMaxAx)
+                  calMaxAx = sAx;
+                if (sAy < calMinAy)
+                  calMinAy = sAy;
+                if (sAy > calMaxAy)
+                  calMaxAy = sAy;
+                if (sAz < calMinAz)
+                  calMinAz = sAz;
+                if (sAz > calMaxAz)
+                  calMaxAz = sAz;
+              }
+              const float wMag =
+                  hud_pure::ImuGravityFilter::hypot3(sWx, sWy, sWz);
+              if (wMag > calPeakW)
+                calPeakW = wMag;
+              calSumAx += sAx;
+              calSumAy += sAy;
+              calSumAz += sAz;
+              calSumWx += sWx;
+              calSumWy += sWy;
+              calSumWz += sWz;
+              if (++calAccN >= 64) {
+                const float invC = 1.0f / (float)calAccN;
+                const float spread = hud_pure::ImuGravityFilter::hypot3(
+                    calMaxAx - calMinAx, calMaxAy - calMinAy,
+                    calMaxAz - calMinAz);
+                portENTER_CRITICAL(&hudFastMux());
+                s_imuCalCapA[0] = calSumAx * invC;
+                s_imuCalCapA[1] = calSumAy * invC;
+                s_imuCalCapA[2] = calSumAz * invC;
+                s_imuCalCapW[0] = calSumWx * invC;
+                s_imuCalCapW[1] = calSumWy * invC;
+                s_imuCalCapW[2] = calSumWz * invC;
+                s_imuCalCapSpreadG = spread;
+                s_imuCalCapMaxW = calPeakW;
+                portEXIT_CRITICAL(&hudFastMux());
+                calAccN = 0;
+                calSumAx = calSumAy = calSumAz = 0.0f;
+                calSumWx = calSumWy = calSumWz = 0.0f;
+                s_imuCalCaptureReq = false;
+                s_imuCalSampleReady = true;
+              }
+            } else if (calAccN > 0) {
+              calAccN = 0;
+              calSumAx = calSumAy = calSumAz = 0.0f;
+              calSumWx = calSumWy = calSumWz = 0.0f;
+            }
+
+            hud_pure::applyImuRotMat(rot, sAx, sAy, sAz, rawAbsAx, rawAbsAy,
+                                     rawAbsAz);
+            hud_pure::applyImuRotMat(rot, sWx, sWy, sWz, rawWx, rawWy, rawWz);
+            if (wantZeroImu) {
+              zeroSumAx += rawAbsAx;
+              zeroSumAy += rawAbsAy;
+              zeroSumAz += rawAbsAz;
+              zeroSumWx += rawWx;
+              zeroSumWy += rawWy;
+              zeroSumWz += rawWz;
+              if (++zeroAccN >= 32) {
+                const float invN = 1.0f / (float)zeroAccN;
+                pendingZeroAx = zeroSumAx * invN;
+                pendingZeroAy = zeroSumAy * invN;
+                pendingZeroAz = zeroSumAz * invN;
+                pendingZeroWx = zeroSumWx * invN;
+                pendingZeroWy = zeroSumWy * invN;
+                pendingZeroWz = zeroSumWz * invN;
+                zeroAccN = 0;
+                zeroSumAx = zeroSumAy = zeroSumAz = 0.0f;
+                zeroSumWx = zeroSumWy = zeroSumWz = 0.0f;
+                pendingZeroImu = true;
+              }
+            } else {
+              zeroAccN = 0;
+              zeroSumAx = zeroSumAy = zeroSumAz = 0.0f;
+              zeroSumWx = zeroSumWy = zeroSumWz = 0.0f;
+              s_imuGravFilter.step(rawAbsAx, rawAbsAy, rawAbsAz, rawWx, rawWy,
+                                   rawWz, dt, cachedSpdKph);
+              rawUnrotAx = s_imuGravFilter.longG;
+              rawUnrotAy = s_imuGravFilter.latG;
+              portENTER_CRITICAL(&hudFastMux());
+              s_imuYawEst.applyYaw(rawUnrotAx, rawUnrotAy, rawAx, rawAy);
+              portEXIT_CRITICAL(&hudFastMux());
+              rawGz = s_imuGravFilter.yawRateDps;
+              imuReadOk = true;
+              if (!S.demoSimOn) {
+                const int64_t imuNowUs = esp_timer_get_time();
+                const bool awaitingDragLaunch =
+                    (S.runState != STATE_RUNNING || S.runStartUs == 0);
+                portENTER_CRITICAL(&hudFastMux());
+                if (S.imuLaunchUs != 0 &&
+                    ((rawAx > -0.10f && S.speedKph < 2.0f) ||
+                     (awaitingDragLaunch &&
+                      (imuNowUs - S.imuLaunchUs) > 250000LL))) {
+                  S.imuLaunchUs = 0;
+                }
+                if (rawAx <= -0.18f && S.imuLaunchUs == 0 &&
+                    ((S.runState == STATE_STAGING_COUNTDOWN &&
+                      S.drag.greenLit) ||
+                     (S.runState == STATE_IDLE && S.drag.autoArmed) ||
+                     (S.runState == STATE_RUNNING && S.runStartUs == 0 &&
+                      !S.drag.hasReaction))) {
+                  S.imuLaunchUs = imuNowUs;
+                }
+                portEXIT_CRITICAL(&hudFastMux());
+              }
+            }
+          }
+        }
+      }
+      xSemaphoreGive(xWireMutex);
+    } else if (!S.imuOnline && !S.demoSimOn && S.runState == STATE_IDLE &&
+               !S.recce.active && S.powerPhase == PHASE_RUN &&
+               (nowMs - lastImuRetryMs) >= 5000UL && xWireMutex &&
+               xSemaphoreTake(xWireMutex, pdMS_TO_TICKS(3)) == pdTRUE) {
+      lastImuRetryMs = nowMs;
+      uint8_t tryAcc = 0, tryGyro = 0;
+      static const uint8_t kBmiPairs[2][2] = {{0x18, 0x68}, {0x19, 0x69}};
+      for (int p = 0; p < 2; p++) {
+        Wire.beginTransmission(kBmiPairs[p][0]);
+        const bool aOk = (Wire.endTransmission() == 0);
+        Wire.beginTransmission(kBmiPairs[p][1]);
+        const bool gOk = (Wire.endTransmission() == 0);
+        if (aOk && gOk) {
+          tryAcc = kBmiPairs[p][0];
+          tryGyro = kBmiPairs[p][1];
+          break;
+        }
+      }
+      if (tryAcc != 0 && tryGyro != 0) {
+        if (bmi) {
+          delete bmi;
+          bmi = nullptr;
+        }
+        bmi = new Bmi088(Wire, tryAcc, tryGyro);
+        esp_task_wdt_reset();
+        if (bmi && bmi->begin() >= 0) {
+          bmi->setOdr(Bmi088::ODR_400HZ);
+          bmi->setRange(Bmi088::ACCEL_RANGE_12G, Bmi088::GYRO_RANGE_1000DPS);
+          float bx = 0.0f, by = 0.0f, bz = 0.0f;
+          float gxSum = 0.0f, gySum = 0.0f, gzSum = 0.0f;
+          for (int i = 0; i < 12; i++) {
+            bmi->readSensor();
+            bx += bmi->getAccelX_mss() / 9.80665f;
+            by += bmi->getAccelY_mss() / 9.80665f;
+            bz += bmi->getAccelZ_mss() / 9.80665f;
+            gxSum += bmi->getGyroX_rads();
+            gySum += bmi->getGyroY_rads();
+            gzSum += bmi->getGyroZ_rads();
+            esp_task_wdt_reset();
+            delay(3);
+          }
+          s_bmiAccelAddr = tryAcc;
+          s_bmiGyroAddr = tryGyro;
+          imuRecAx = bx / 12.0f;
+          imuRecAy = by / 12.0f;
+          imuRecAz = bz / 12.0f;
+          imuRecWx = gxSum / 12.0f;
+          imuRecWy = gySum / 12.0f;
+          imuRecWz = gzSum / 12.0f;
+          imuBadStreak = 0;
+          imuStuckStreak = 0;
+          imuHasPrevRaw = false;
+          imuRecoveredThisTick = true;
+        } else {
+          delete bmi;
+          bmi = nullptr;
         }
       }
       xSemaphoreGive(xWireMutex);
@@ -5975,14 +6868,14 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
                                     // under 2.5A override
           localThPaused = false;
           thFoldbackCache = false;
-          // Continuously enforce 3250mA input limit, 4.3V VINDPM, full
-          // 140mOhm/+224mV IR comp + 80C TREG (0xFD), and 2496mA (2.5A) max
+          // Continuously enforce 3250mA input limit, 4.3V VINDPM,
+          // 80mOhm/+160mV IR comp + 80C TREG (0x95), and 2496mA (2.5A) max
           // fast charge
           enforceSy6970InputLimit3250Locked();
           amoled.SY.writeRegister(0x0D, 0x91); // Absolute VINDPM = 4.30V
           amoled.SY.writeRegister(0x08,
-                                  0xFD); // BAT_COMP=140mOhm [111],
-                                         // VCLAMP=+224mV [111], 80C TREG [01]
+                                  0x95); // BAT_COMP=80mOhm [100],
+                                         // VCLAMP=+160mV [101], 80C TREG [01]
           if (lastAppliedChgMa != BMS_MAX_CHARGE_MA) {
             setSy6970FastChargeMa(BMS_MAX_CHARGE_MA);
             amoled.SY.enableCharge();
@@ -5993,8 +6886,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           enforceSy6970InputLimit3250Locked();
           amoled.SY.writeRegister(0x0D, 0x91);
           amoled.SY.writeRegister(0x08,
-                                  0xFD); // BAT_COMP=140mOhm [111],
-                                         // VCLAMP=+224mV [111], 80C TREG [01]
+                                  0x95); // BAT_COMP=80mOhm [100],
+                                         // VCLAMP=+160mV [101], 80C TREG [01]
           pmicBattPresCache = hudProbeSy6970BatteryLocked();
           if (!pmicBattPresCache) {
             amoled.SY.disableCharge();
@@ -6062,7 +6955,7 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             enforceSy6970InputLimit3250Locked();
             amoled.SY.writeRegister(0x0D, 0x91);
             amoled.SY.writeRegister(
-                0x08, 0xFD); // BAT_COMP=140mOhm, VCLAMP=+224mV, TREG=80C
+                0x08, 0x95); // BAT_COMP=80mOhm, VCLAMP=+160mV, TREG=80C
             setSy6970FastChargeMa(BMS_MAX_CHARGE_MA);
             amoled.SY.enableCharge();
             lastAppliedChgMa = BMS_MAX_CHARGE_MA;
@@ -6075,15 +6968,15 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
               amoled.SY.enableMeasure();
             }
             if (pmicVbus) {
-              // Keep IINLIM locked at 3250mA (REG00=0x3F) and full
-              // 140mOhm/+224mV IR compensation + 80C TREG (REG08=0xFD)
+              // Keep IINLIM locked at 3250mA (REG00=0x3F) and
+              // 80mOhm/+160mV IR compensation + 80C TREG (REG08=0x95)
               int r00 = amoled.SY.readRegister(0x00);
               if (r00 >= 0 && (r00 & 0x7F) != 0x3F) {
                 enforceSy6970InputLimit3250Locked();
               }
               int r08 = amoled.SY.readRegister(0x08);
-              if (r08 >= 0 && (uint8_t)r08 != 0xFDU) {
-                amoled.SY.writeRegister(0x08, 0xFD);
+              if (r08 >= 0 && (uint8_t)r08 != 0x95U) {
+                amoled.SY.writeRegister(0x08, 0x95);
               }
             }
             ThermalChargePlan plan = calcThermalChargeTargetMa(
@@ -6140,12 +7033,15 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
       for (int u = 0; u < 4 && GPSSerial.available() > 0; u++) {
         ublox.checkUblox();
       }
+      const bool timingActiveMonRf =
+          (S.runState == STATE_RUNNING ||
+           S.runState == STATE_STAGING_COUNTDOWN);
       const bool wantAutoMonRf =
           (S.runState == STATE_IDLE && !S.gpsFixOk && S.speedKph < 2.0f &&
            !localRaw.monRfValid && monRfBootAttempts < 2 &&
            ubloxOnlineSinceMs > 0 && (nowMs - ubloxOnlineSinceMs) >= 1500UL &&
            (nowMs - lastMonRfPollMs) >= 5000UL);
-      if (s_pollMonRfReq || wantAutoMonRf) {
+      if (!timingActiveMonRf && (s_pollMonRfReq || wantAutoMonRf)) {
         const bool logRf = s_pollMonRfReq;
         s_pollMonRfReq = false;
         if (!logRf && monRfBootAttempts < 2)
@@ -6447,7 +7343,7 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           const bool wantDrag25 =
               (reqRateMode != GNSS_RATE_10HZ && cachedStageType == TYPE_DRAG &&
                (S.runState == STATE_STAGING_COUNTDOWN ||
-                S.runState == STATE_RUNNING));
+                S.runState == STATE_RUNNING || S.drag.autoArmed));
           const bool realGnssMove =
               (S.gpsFixOk && localRaw.hAccM <= 5.0f &&
                localRaw.sAccKph <= 3.6f && S.speedKph > 4.5f);
@@ -6591,10 +7487,13 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           }
           localRaw.acq1HzMode = curGnssAcq1Mode;
           localRaw.drag25Mode = curGnssDrag25Mode;
-          const bool manualDbdReq = s_gnssDbdDumpReq;
+          const bool timingActiveDbd =
+              (S.runState == STATE_RUNNING ||
+               S.runState == STATE_STAGING_COUNTDOWN);
+          const bool manualDbdReq = !timingActiveDbd && s_gnssDbdDumpReq;
           const bool autoDbdDue =
-              (S.littleFsOk && S.gpsFixOk && S.satsUsed >= 8 &&
-               S.runState == STATE_IDLE && !S.recce.active &&
+              (!timingActiveDbd && S.littleFsOk && S.gpsFixOk &&
+               S.satsUsed >= 8 && S.runState == STATE_IDLE && !S.recce.active &&
                S.speedKph < 2.0f &&
                (lastDbdSaveMs == 0 ||
                 (S.satsUsed >= (uint8_t)(lastDbdSaveSats + 4U) &&
@@ -6720,6 +7619,56 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
       }
       float bestBefore = S.bestTimeSec[S.stageIdx];
 
+      if (imuFaultTriggered) {
+        S.imuOnline = false;
+        S.hwWarnDismissedMask &= (uint8_t)(~0x01U);
+        s_imuGravFilter = hud_pure::ImuGravityFilter();
+        s_shortDr.reset();
+        s_evImuFilter.reset();
+        setEvDisplayLongGAtomic(0.0f);
+        S.longG = 0.0f;
+        S.latG = 0.0f;
+        S.yawRateDps = 0.0f;
+        S.drActive = false;
+        S.drAgeSec = 0.0f;
+        drAccumDt = 0.0f;
+        hasDrEpochPrev = false;
+        imuBadStreak = 0;
+        imuStuckStreak = 0;
+        imuHasPrevRaw = false;
+        lastImuRetryMs = nowMs;
+        Serial.printf("[IMU] runtime fault (%s) -> offline\n",
+                      imuFaultReason ? imuFaultReason : "ERR");
+      } else if (imuRecoveredThisTick) {
+        if (s_imuCalSaved) {
+          s_imuGravFilter.gyroBiasX = S.imuGyroBiasX;
+          s_imuGravFilter.gyroBiasY = S.imuGyroBiasY;
+          s_imuGravFilter.gyroBiasZ = S.imuGyroBiasZ;
+          s_imuGravFilter.gMag = S.imuGravityMag;
+          s_imuGravFilter.zSign = (S.imuZSign < 0.0f) ? -1.0f : 1.0f;
+        }
+        float recRot[9];
+        portENTER_CRITICAL(&hudFastMux());
+        memcpy(recRot, s_imuRotMatFast, sizeof(recRot));
+        portEXIT_CRITICAL(&hudFastMux());
+        float rAx = 0.0f, rAy = 0.0f, rAz = 1.0f;
+        float rWx = 0.0f, rWy = 0.0f, rWz = 0.0f;
+        hud_pure::applyImuRotMat(recRot, imuRecAx, imuRecAy, imuRecAz, rAx, rAy,
+                                 rAz);
+        hud_pure::applyImuRotMat(recRot, imuRecWx, imuRecWy, imuRecWz, rWx, rWy,
+                                 rWz);
+        s_imuGravFilter.resetFromRestingSample(rAx, rAy, rAz, rWx, rWy, rWz,
+                                               !s_imuCalSaved);
+        S.imuGravX = s_imuGravFilter.gx;
+        S.imuGravY = s_imuGravFilter.gy;
+        S.imuGravZ = s_imuGravFilter.gz;
+        S.imuTiltDeg = s_imuGravFilter.tiltDeg;
+        S.imuOnline = true;
+        S.hwWarnDismissedMask &= (uint8_t)(~0x01U);
+        Serial.printf("[IMU] runtime recovery OK (acc=0x%02X gyro=0x%02X)\n",
+                      (unsigned)s_bmiAccelAddr, (unsigned)s_bmiGyroAddr);
+      }
+
       if (pendingZeroImu) {
         if (S.imuOnline && bmi) {
           s_imuGravFilter.resetFromRestingSample(
@@ -6749,12 +7698,18 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         portEXIT_CRITICAL(&hudFastMux());
         s_velFusion.reset(0.0f);
         s_shortDr.reset();
+        s_poseFusion.resetYawSignCal(-1.0f);
         s_lastSavedYawDeg = 0.0f;
+        s_lastSavedPoseYawSign = 0;
         hasPrevGnssSpd = false;
         S.imuMountYawDeg = 0.0f;
         S.imuYawLocked = false;
         S.drActive = false;
         S.drAgeSec = 0.0f;
+        drAccumDt = 0.0f;
+        hasDrEpochPrev = false;
+        fusedStepAccumDt = 0.0f;
+        hasFusedEpochPrev = false;
         S.fusedSpeedKph = 0.0f;
         s_imuRemountTiltWarn = false;
         s_imuRemountTiltDeg = 0.0f;
@@ -6777,16 +7732,13 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         // Dedicated bump-rejecting EV IMU power filter (vertical shock +
         // pitch/roll)
         const float gMagSafe = max(0.5f, s_imuGravFilter.gMag);
-        const float aProjVert =
-            (rawAbsAx * s_imuGravFilter.gx + rawAbsAy * s_imuGravFilter.gy +
-             rawAbsAz * s_imuGravFilter.gz) /
-            gMagSafe;
-        const float vertDynG = fabsf(aProjVert - gMagSafe);
+        const float vertDynG = fabsf(s_imuGravFilter.vertG);
         const float pitchRollRads = hypotf(rawWx - s_imuGravFilter.gyroBiasX,
                                            rawWy - s_imuGravFilter.gyroBiasY);
         s_evImuFilter.stepImu200Hz(tgtLong, vertDynG, pitchRollRads, S.speedKph,
                                    dt);
-        setEvDisplayLongGAtomic(s_evImuFilter.outLongG);
+        setEvDisplayLongGAtomic(s_evImuFilter.outLongG,
+                                s_evImuFilter.outLedLongG);
         if (S.speedKph < 2.0f) {
           if (fabsf(tgtLong) < 0.012f)
             tgtLong = 0.0f;
@@ -6851,11 +7803,42 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         if (s_velFusion.initialized) {
           s_velFusion.predict(S.longG, dt, !S.drActive);
           if (!S.drActive) {
+            const float instImuDynG = hypotf(S.longG, S.latG);
             s_velFusion.updateStationaryZupt(S.gpsFixOk ? prevGnssSpdKph : 0.0f,
-                                             filtImuDynG, S.yawRateDps, dt);
+                                             instImuDynG, S.yawRateDps, dt,
+                                             S.longG);
           }
           S.fusedSpeedKph = s_velFusion.speedKph();
         }
+        if (s_poseFusion.isCoastValid()) {
+          const float predSpdMps = (S.obdOk && S.dataSource == SRC_OBD_GPS)
+                                       ? (S.speedKph / 3.6f)
+                                       : (s_velFusion.initialized
+                                              ? s_velFusion.vMps
+                                              : (S.speedKph / 3.6f));
+          s_poseFusion.predict(predSpdMps, S.yawRateDps, dt, true, S.latG);
+          S.fusedLat = s_poseFusion.fusedLat;
+          S.fusedLon = s_poseFusion.fusedLon;
+          S.fusedHeadingDeg = s_poseFusion.headingDeg;
+          S.poseFusedOk = s_poseFusion.isCoastValid();
+          if (s_poseFusion.yawSignLocked) {
+            const int8_t curSgn =
+                (s_poseFusion.yawSign >= 0.0f) ? (int8_t)1 : (int8_t)-1;
+            if (curSgn != s_lastSavedPoseYawSign) {
+              s_lastSavedPoseYawSign = curSgn;
+              s_saveSettingsReq = true;
+            }
+          }
+        }
+      } else if (!S.demoSimOn && s_poseFusion.isCoastValid()) {
+        const float predSpdMps = s_velFusion.initialized
+                                     ? s_velFusion.vMps
+                                     : (S.speedKph / 3.6f);
+        s_poseFusion.predict(predSpdMps, 0.0f, dt, false, 0.0f);
+        S.fusedLat = s_poseFusion.fusedLat;
+        S.fusedLon = s_poseFusion.fusedLon;
+        S.fusedHeadingDeg = s_poseFusion.headingDeg;
+        S.poseFusedOk = s_poseFusion.isCoastValid();
       }
 
       double trackStepPrevLat = S.gpsLat;
@@ -6898,7 +7881,10 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           const double rawGnssLat = pendingLat;
           const double rawGnssLon = pendingLon;
           if (pendingSpdKph >= 4.0f && isfinite(pendingHead)) {
-            mountLastHeadDeg = pendingHead;
+            mountLastHeadDeg =
+                (s_poseFusion.isCoastValid() && pendingHdop > 2.2f)
+                    ? s_poseFusion.headingDeg
+                    : pendingHead;
             mountHasHead = true;
           }
           double carCenterLat = rawGnssLat;
@@ -6906,7 +7892,10 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           if (mountHasHead) {
             float mntRightM = 0.0f, mntFwdM = 0.0f;
             getCarMountOffsetsAtomic(mntRightM, mntFwdM);
-            applyCarMountGnssOffset(rawGnssLat, rawGnssLon, mountLastHeadDeg,
+            const float leverHeadDeg =
+                s_poseFusion.isCoastValid() ? s_poseFusion.headingDeg
+                                            : mountLastHeadDeg;
+            applyCarMountGnssOffset(rawGnssLat, rawGnssLon, leverHeadDeg,
                                     mntRightM, mntFwdM, carCenterLat,
                                     carCenterLon);
           }
@@ -6918,6 +7907,12 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             if (pendingGnssDtSec >= 0.01f && pendingGnssDtSec <= 0.50f) {
               trackStepGnssDt = pendingGnssDtSec;
             }
+          } else if (hasDrEpochPrev) {
+            trackStepPrevLat = drEpochPrevLat;
+            trackStepPrevLon = drEpochPrevLon;
+            trackStepHasPrev = true;
+            trackStepNewEpoch = true;
+            trackStepGnssDt = constrain(drAccumDt + dt, 0.01f, 0.50f);
           } else if (S.gpsLat != 0.0 || S.gpsLon != 0.0) {
             trackStepPrevLat = S.gpsLat;
             trackStepPrevLon = S.gpsLon;
@@ -6956,10 +7951,12 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
               }
             }
             const float sAccMps = max(0.15f, localRaw.sAccKph / 3.6f);
-            s_velFusion.updateGnss(pendingSpdKph / 3.6f, sAccMps);
+            if (pendingHdop <= 4.5f && sAccMps <= 3.5f) {
+              s_velFusion.updateGnss(pendingSpdKph / 3.6f, sAccMps);
+            }
             S.fusedSpeedKph = s_velFusion.speedKph();
-            if (hasPrevGnssSpd && imuReadOk && pendingGnssDtSec >= 0.02f &&
-                pendingGnssDtSec <= 0.50f) {
+            if (hasPrevGnssSpd && imuReadOk && pendingHdop <= 2.4f &&
+                pendingGnssDtSec >= 0.02f && pendingGnssDtSec <= 0.50f) {
               const float gnssAccelG =
                   ((pendingSpdKph - prevGnssSpdKph) / 3.6f) /
                   (9.80665f * pendingGnssDtSec);
@@ -6988,9 +7985,24 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             }
             prevGnssSpdKph = pendingSpdKph;
             hasPrevGnssSpd = true;
-            s_shortDr.syncFromGnss(carCenterLat, carCenterLon, pendingHead);
+            const float gnssLagSec =
+                curGnssDrag25Mode ? 0.055f
+                                  : (curGnss18HzMode ? 0.068f : 0.092f);
+            s_poseFusion.updateGnss(carCenterLat, carCenterLon, pendingHead,
+                                    S.fusedSpeedKph / 3.6f, localRaw.hAccM,
+                                    gnssLagSec, pendingHdop);
+            S.fusedLat = s_poseFusion.fusedLat;
+            S.fusedLon = s_poseFusion.fusedLon;
+            S.fusedHeadingDeg = s_poseFusion.headingDeg;
+            S.poseFusedOk = s_poseFusion.isCoastValid();
+            s_shortDr.syncFromGnss(
+                s_poseFusion.initialized ? s_poseFusion.fusedLat : carCenterLat,
+                s_poseFusion.initialized ? s_poseFusion.fusedLon : carCenterLon,
+                s_poseFusion.initialized ? s_poseFusion.headingDeg : pendingHead);
             S.drActive = false;
             S.drAgeSec = 0.0f;
+            drAccumDt = 0.0f;
+            hasDrEpochPrev = false;
             if (!S.obdOk || S.dataSource == SRC_GPS_ONLY) {
               S.speedKph = S.fusedSpeedKph;
               if (S.speedKph > S.topSpeedKph)
@@ -7022,6 +8034,10 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
               }
             }
           } else {
+            // Transient high-HDOP spike (>5.0): arm post-spike track-limit
+            // cooldown while keeping s_poseFusion & s_velFusion coasting
+            // uninterrupted at 200 Hz!
+            s_poseFusion.noteDegradedGnss(pendingHdop, localRaw.hAccM);
             hasPrevGnssSpd = false;
           }
         } else {
@@ -7029,8 +8045,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         }
         pendingGnss = false;
       } else if (!S.demoSimOn && S.gpsFixOk && (nowMs - lastGnssRxMs) > 1500) {
-        // Stale GNSS guard: drop live fix, allow Rally/Track ShortDeadReckoner
-        // to bridge <= 4.5s
+        // Stale GNSS guard: drop live fix, allow unified 200 Hz pose fusion /
+        // ShortDeadReckoner to bridge <= 5.0s
         S.gpsFixOk = false;
         S.satsUsed = 0;
         S.sats = S.satsTracked;
@@ -7040,7 +8056,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         S.hdop = 9.99f;
         if (S.powerPhase == PHASE_RUN &&
             (S.runState == STATE_RUNNING || S.recce.active) &&
-            !(hudResolveStage(S).type != TYPE_DRAG && s_shortDr.anchorValid &&
+            !(hudResolveStage(S).type != TYPE_DRAG &&
+              s_poseFusion.isCoastValid() &&
               (S.obdOk || (S.imuOnline && s_velFusion.initialized)))) {
           AudioEngine::instance().enqueueTone(460, 100, 0.42f, 2, 45, true);
           showHudSevereAlert(S.uiLang == LANG_ES ? "SEÑAL GPS PERDIDA"
@@ -7056,6 +8073,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
       }
 
       if (!S.demoSimOn && S.gpsFixOk) {
+        drAccumDt = 0.0f;
+        hasDrEpochPrev = false;
         if (s_velFusion.initialized &&
             (!S.obdOk || S.dataSource == SRC_GPS_ONLY)) {
           S.speedKph = S.fusedSpeedKph;
@@ -7064,56 +8083,99 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         }
       } else if (!S.demoSimOn && !S.gpsFixOk) {
         const StageDef drSt = hudResolveStage(S);
-        const bool drEligible =
-            (drSt.type != TYPE_DRAG) &&
-            (S.runState == STATE_RUNNING || S.recce.active) &&
-            s_shortDr.anchorValid &&
+        const bool canCoastPose =
+            (drSt.type != TYPE_DRAG) && s_poseFusion.isCoastValid() &&
             (S.obdOk || (S.imuOnline && s_velFusion.initialized));
-        if (drEligible) {
-          const float drSpdMps = (S.obdOk && S.dataSource == SRC_OBD_GPS)
-                                     ? (S.speedKph / 3.6f)
-                                     : s_velFusion.vMps;
-          const double prevDrLat = S.gpsLat;
-          const double prevDrLon = S.gpsLon;
-          if (s_shortDr.stepOutage(drSpdMps, S.yawRateDps, dt, S.gpsLat,
-                                   S.gpsLon, S.gpsHeadingDeg)) {
-            S.drActive = true;
-            S.drAgeSec = s_shortDr.outageSec;
-            if (!S.obdOk || S.dataSource == SRC_GPS_ONLY) {
-              S.speedKph = drSpdMps * 3.6f;
-            }
-            trackStepPrevLat = prevDrLat;
-            trackStepPrevLon = prevDrLon;
-            trackStepHasPrev = true;
-          } else {
-            if (S.drActive && S.powerPhase == PHASE_RUN) {
-              AudioEngine::instance().enqueueTone(460, 100, 0.42f, 2, 45, true);
-              showHudSevereAlert(S.uiLang == LANG_ES ? "SEÑAL GPS PERDIDA"
-                                                     : "GPS SIGNAL LOST",
-                                 S.uiLang == LANG_ES ? "DEAD RECKONING AGOTADO"
-                                                     : "DEAD RECKONING EXPIRED",
-                                 COLOR_RED, 2000UL, SEVERE_ICON_GNSS);
-            }
-            S.drActive = false;
-            S.drAgeSec = 0.0f;
-            s_shortDr.reset();
-            s_velFusion.reset(0.0f);
-            S.fusedSpeedKph = 0.0f;
-            hasPrevGnssSpd = false;
-            if (!S.obdOk || S.dataSource == SRC_GPS_ONLY) {
-              S.speedKph = 0.0f;
-            }
+        if (canCoastPose) {
+          // Unified 200 Hz s_poseFusion already propagated S.fusedLat/Lon on
+          // this tick in BOTH STATE_RUNNING and STATE_IDLE (never wiping pose
+          // or speed on transient HDOP>5 spikes right before S/F!).
+          const float coastSpdMps = (S.obdOk && S.dataSource == SRC_OBD_GPS)
+                                        ? (S.speedKph / 3.6f)
+                                        : s_velFusion.vMps;
+          S.gpsLat = s_poseFusion.fusedLat;
+          S.gpsLon = s_poseFusion.fusedLon;
+          S.gpsHeadingDeg = s_poseFusion.headingDeg;
+          S.poseFusedOk = true;
+          const bool runDrMode =
+              (S.runState == STATE_RUNNING || S.recce.active);
+          S.drActive = runDrMode;
+          S.drAgeSec = runDrMode ? s_poseFusion.coastingSec : 0.0f;
+          s_shortDr.drLat = S.fusedLat;
+          s_shortDr.drLon = S.fusedLon;
+          s_shortDr.drHeadingDeg = S.fusedHeadingDeg;
+          s_shortDr.outageSec = s_poseFusion.coastingSec;
+          s_shortDr.active = runDrMode;
+          if (!S.obdOk || S.dataSource == SRC_GPS_ONLY) {
+            S.speedKph = coastSpdMps * 3.6f;
           }
         } else {
+          if (S.drActive && S.powerPhase == PHASE_RUN) {
+            AudioEngine::instance().enqueueTone(460, 100, 0.42f, 2, 45, true);
+            showHudSevereAlert(S.uiLang == LANG_ES ? "SEÑAL GPS PERDIDA"
+                                                   : "GPS SIGNAL LOST",
+                               S.uiLang == LANG_ES ? "DEAD RECKONING AGOTADO"
+                                                   : "DEAD RECKONING EXPIRED",
+                               COLOR_RED, 2000UL, SEVERE_ICON_GNSS);
+          }
           S.drActive = false;
           S.drAgeSec = 0.0f;
-          s_shortDr.active = false;
+          drAccumDt = 0.0f;
+          hasDrEpochPrev = false;
+          fusedStepAccumDt = 0.0f;
+          hasFusedEpochPrev = false;
+          s_shortDr.reset();
+          s_poseFusion.reset();
+          S.poseFusedOk = false;
+          s_velFusion.reset(0.0f);
+          S.fusedSpeedKph = 0.0f;
+          hasPrevGnssSpd = false;
           if (!S.obdOk || S.dataSource == SRC_GPS_ONLY) {
             S.speedKph = 0.0f;
-            s_velFusion.reset(0.0f);
-            S.fusedSpeedKph = 0.0f;
           }
         }
+      }
+
+      // Emit continuous 20 Hz (50 ms) 200 Hz-fused trajectory chords to
+      // TrackProEngine whenever pose fusion is valid so S/F, Pit-Out, Sector
+      // gates, and spatial delta track the curved IMU+GNSS arc smoothly even
+      // across HDOP=6 multipath bursts.
+      double trackStepCurLat = S.gpsLat;
+      double trackStepCurLon = S.gpsLon;
+      if (!S.demoSimOn && S.poseFusedOk &&
+          !hud_pure::isNullIslandCoord(S.fusedLat, S.fusedLon)) {
+        trackStepCurLat = S.fusedLat;
+        trackStepCurLon = S.fusedLon;
+        if (!hasFusedEpochPrev) {
+          fusedEpochPrevLat = S.fusedLat;
+          fusedEpochPrevLon = S.fusedLon;
+          hasFusedEpochPrev = true;
+          fusedStepAccumDt = 0.0f;
+          trackStepPrevLat = S.fusedLat;
+          trackStepPrevLon = S.fusedLon;
+          trackStepHasPrev = false;
+          trackStepNewEpoch = false;
+        } else {
+          fusedStepAccumDt += dt;
+          if (fusedStepAccumDt >= 0.050f || trackStepNewEpoch) {
+            trackStepPrevLat = fusedEpochPrevLat;
+            trackStepPrevLon = fusedEpochPrevLon;
+            trackStepHasPrev = true;
+            trackStepNewEpoch = true;
+            trackStepGnssDt = constrain(fusedStepAccumDt, 0.01f, 0.50f);
+            fusedEpochPrevLat = S.fusedLat;
+            fusedEpochPrevLon = S.fusedLon;
+            fusedStepAccumDt = 0.0f;
+          } else {
+            trackStepPrevLat = fusedEpochPrevLat;
+            trackStepPrevLon = fusedEpochPrevLon;
+            trackStepHasPrev = true;
+            trackStepNewEpoch = false;
+          }
+        }
+      } else {
+        hasFusedEpochPrev = false;
+        fusedStepAccumDt = 0.0f;
       }
 
       // 1 Hz Far-From-Track proximity & HDOP/hAcc trend tracking
@@ -7225,9 +8287,13 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           double rLon =
               trk.sf.valid ? 0.5 * (trk.sf.lonA + trk.sf.lonB)
                            : (S.customGateValid[0] ? S.customLon[0] : S.gpsLon);
+          const double trailLat =
+              (!S.demoSimOn && S.poseFusedOk) ? S.fusedLat : S.gpsLat;
+          const double trailLon =
+              (!S.demoSimOn && S.poseFusedOk) ? S.fusedLon : S.gpsLon;
           if (hud_pure::isNullIslandCoord(rLat, rLon) ||
-              hudGpsDistMeters(S.gpsLat, S.gpsLon, rLat, rLon) <= 15000.0f) {
-            appendTrackTrailSample(trk.id, S.gpsLat, S.gpsLon, S.speedKph, rLat,
+              hudGpsDistMeters(trailLat, trailLon, rLat, rLon) <= 15000.0f) {
+            appendTrackTrailSample(trk.id, trailLat, trailLon, S.speedKph, rLat,
                                    rLon);
           }
         }
@@ -7236,6 +8302,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
       // Test & Hazard timers + EV power/chassis aid updates
       if (S.ledTestTimerSec > 0.0f)
         S.ledTestTimerSec = max(0.0f, S.ledTestTimerSec - dt);
+      if (S.thermalStressSec > 0.0f)
+        S.thermalStressSec = max(0.0f, S.thermalStressSec - dt);
       if (S.ledPreviewTimerSec > 0.0f)
         S.ledPreviewTimerSec = max(0.0f, S.ledPreviewTimerSec - dt);
       if (S.shiftTestTimerSec > 0.0f) {
@@ -7249,6 +8317,7 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         S.clapFlashActive = false;
       if (S.greenGoFlash && nowMs >= S.greenGoExpireMs)
         S.greenGoFlash = false;
+      DragTimer::instance().tickRedFoulFlash(nowMs);
 
       static uint32_t s_seenHazardSeq = 0;
       uint32_t curHazSeq = __atomic_load_n(&s_hazardPulseSeq, __ATOMIC_ACQUIRE);
@@ -7638,8 +8707,14 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           S.drag.stillSec = 0.0f;
         }
       } else if (S.drag.autoArmed || S.drag.stillSec > 0.0f) {
+        const bool wasAutoArmed = S.drag.autoArmed;
         S.drag.autoArmed = false;
         S.drag.stillSec = 0.0f;
+        if (wasAutoArmed) {
+          portENTER_CRITICAL(&hudFastMux());
+          S.imuLaunchUs = 0;
+          portEXIT_CRITICAL(&hudFastMux());
+        }
       }
       if (S.runState == STATE_STAGING_COUNTDOWN) {
         if (st.type == TYPE_DRAG) {
@@ -7685,9 +8760,11 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         }
       } else {
         static bool s_rallyFlyArmed = false;
-        if (st.type == TYPE_RALLY && S.runState == STATE_IDLE &&
-            !S.recce.active && S.rallyFlyingStart &&
-            S.customGateValid[S.stageIdx] && liveGnss &&
+        const bool rallyFlyStateOk =
+            (S.runState == STATE_IDLE ||
+             (S.runState == STATE_FINISHED && S.resultsTimerSec <= 0.0f));
+        if (st.type == TYPE_RALLY && rallyFlyStateOk && !S.recce.active &&
+            S.rallyFlyingStart && S.customGateValid[S.stageIdx] && liveGnss &&
             S.gnssRaw.hAccM <= 8.0f) {
           float dFlyGate =
               gpsDistApproxM(S.gpsLat, S.gpsLon, S.customLat[S.stageIdx],
@@ -7697,12 +8774,15 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           } else if (s_rallyFlyArmed && dFlyGate <= 18.0f &&
                      S.speedKph >= 12.0f) {
             s_rallyFlyArmed = false;
+            S.resultsTimerSec = 0.0f;
+            S.rallyJumpStart = false;
+            resetStageRunState(true);
             releaseStageLaunchNow();
             showHudToast(S.uiLang == LANG_ES ? "¡SALIDA LANZADA!"
                                              : "FLYING START!",
                          hudCol(COLOR_EMERALD), 1200);
           }
-        } else if (S.runState != STATE_IDLE || !S.rallyFlyingStart ||
+        } else if (!rallyFlyStateOk || !S.rallyFlyingStart ||
                    st.type != TYPE_RALLY) {
           s_rallyFlyArmed = false;
         }
@@ -7774,11 +8854,15 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
       }
       if (S.runState == STATE_RUNNING || S.recce.active) {
         const float preStepDistM = S.distMeters;
+        const bool dragWaitingLaunch =
+            (st.type == TYPE_DRAG && S.runState == STATE_RUNNING &&
+             !DragTimer::instance().isLaunchCaptured());
         if (S.demoSimOn) {
           stepDemoPhysics(dt, nowMs);
           updateHillClimbTelemetry(S.gpsAltM, 0.0f, S.speedKph, S.distMeters,
                                    S.runState == STATE_RUNNING, true, true);
-        } else if (!S.recce.active || S.recce.recState == 1) {
+        } else if ((!S.recce.active || S.recce.recState == 1) &&
+                   !dragWaitingLaunch) {
           const float distSpdKph = (S.gpsFixOk && s_velFusion.initialized)
                                        ? S.fusedSpeedKph
                                        : S.speedKph;
@@ -7789,10 +8873,22 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           S.friendsStintDistM += (S.distMeters - preStepDistM);
         }
 
-        if (S.runState == STATE_RUNNING) {
-          S.elapsedSec += dt;
+        if (S.runState == STATE_RUNNING && !dragWaitingLaunch) {
+          const int64_t nowUs = esp_timer_get_time();
+          if (S.runStartUs <= 0) {
+            const float seedSec = (isfinite(S.elapsedSec) && S.elapsedSec > 0.0f)
+                                      ? S.elapsedSec
+                                      : 0.0f;
+            S.runStartUs =
+                nowUs - (int64_t)llround((double)seedSec * 1000000.0);
+          }
+          const int64_t deltaUs = nowUs - S.runStartUs;
+          S.elapsedSec = (deltaUs > 0) ? ((float)deltaUs * 1e-6f) : 0.0f;
           if (S.elapsedSec > 0.25f)
             S.avgSpeedKph = (S.distMeters / S.elapsedSec) * 3.6f;
+        } else if (dragWaitingLaunch) {
+          S.elapsedSec = 0.0f;
+          S.runStartUs = 0;
         }
 
         // Real GNSS Custom S/F Loop or Separated Start/Finish Crossing
@@ -7801,7 +8897,10 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         bool gpsTrackSepFinishHit = false;
         if (S.runState == STATE_RUNNING && !S.recce.active && liveGnss &&
             S.gnssRaw.hAccM <= 8.0f && st.type != TYPE_DRAG) {
-          if (unifiedSf && S.customGateValid[S.stageIdx]) {
+          const bool trackHas2DSf =
+              (st.type == TYPE_TRACK &&
+               TrackSessionManager::instance().getActiveTrack().sf.valid);
+          if (unifiedSf && S.customGateValid[S.stageIdx] && !trackHas2DSf) {
             float dGate =
                 gpsDistApproxM(S.gpsLat, S.gpsLon, S.customLat[S.stageIdx],
                                S.customLon[S.stageIdx]);
@@ -7841,7 +8940,10 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         }
 
         if (st.type == TYPE_DRAG && S.runState == STATE_RUNNING) {
-          DragTimer::instance().stepRunning(dt);
+          DragTimer::instance().stepRunning(dt, s_velFusion.initialized);
+          if (S.runState == STATE_FINISHED) {
+            HudUsbDrive::instance().requestRefresh(false);
+          }
         } else if (st.type == TYPE_TRACK) {
           if (gpsTrackSepFinishHit && S.runState == STATE_RUNNING) {
             S.runState = STATE_FINISHED;
@@ -7851,12 +8953,20 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             hudNotifyCamEvent(CAM_EVT_FINISH);
             hudStopTelemetryLog();
           } else {
+            const bool poseValidNow =
+                (S.gpsFixOk || S.drActive || S.poseFusedOk) && trackStepHasPrev;
+            const float effStepHAccM =
+                S.poseFusedOk
+                    ? min(S.gpsFixOk ? S.gnssRaw.hAccM : 4.5f,
+                          max(0.8f, s_poseFusion.posStdM() * 1.35f))
+                    : (S.drActive ? 4.0f : S.gnssRaw.hAccM);
             TrackProEngine::instance().stepWithGnss(
-                dt, trackStepPrevLat, trackStepPrevLon, S.gpsLat, S.gpsLon,
-                (S.gpsFixOk || S.drActive) && trackStepHasPrev,
+                dt, trackStepPrevLat, trackStepPrevLon, trackStepCurLat,
+                trackStepCurLon, poseValidNow,
                 S.drActive ? 2.5f : S.hdop, customTrackGateHit,
-                trackStepNewEpoch, trackStepGnssDt,
-                S.drActive ? 4.0f : S.gnssRaw.hAccM);
+                trackStepNewEpoch, trackStepGnssDt, effStepHAccM,
+                s_poseFusion.isTrackLimitSettled(),
+                S.poseFusedOk ? s_poseFusion.posStdM() : 0.0f);
           }
         } else if (st.type == TYPE_RALLY && S.runState == STATE_RUNNING &&
                    !S.recce.active) {
@@ -8028,12 +9138,34 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           }
 
           const bool deferFreeGpsFinish =
-              (isFree && liveGnss &&
+              (isFree && !S.demoSimOn &&
                ((unifiedSf && S.customGateValid[0]) ||
                 (!unifiedSf && S.customFinValid[0])));
 
-          if (!deferFreeGpsFinish && !S.finishApproachSpoken &&
-              S.distMeters >= stageLenM - 200.0f) {
+          const bool hasSepFinGate =
+              (!S.demoSimOn && !unifiedSf && S.customFinValid[S.stageIdx]);
+          const bool hasLoopFinGate =
+              (!S.demoSimOn && unifiedSf && S.customGateValid[S.stageIdx]);
+          bool finishApproachDue = false;
+          if (hasSepFinGate) {
+            if (liveGnss && S.gnssRaw.hAccM <= 8.0f && S.distMeters >= 60.0f) {
+              const float dFinM =
+                  gpsDistApproxM(S.gpsLat, S.gpsLon, S.customFinLat[S.stageIdx],
+                                 S.customFinLon[S.stageIdx]);
+              finishApproachDue = (dFinM <= 200.0f && dFinM > 22.0f);
+            }
+          } else if (hasLoopFinGate) {
+            if (liveGnss && S.gnssRaw.hAccM <= 8.0f && S.gpsGatePassed) {
+              const float dFinM =
+                  gpsDistApproxM(S.gpsLat, S.gpsLon, S.customLat[S.stageIdx],
+                                 S.customLon[S.stageIdx]);
+              finishApproachDue = (dFinM <= 200.0f && dFinM > 20.0f);
+            }
+          } else if (!deferFreeGpsFinish && S.distMeters >= stageLenM - 200.0f) {
+            finishApproachDue = true;
+          }
+
+          if (!S.finishApproachSpoken && finishApproachDue) {
             S.finishApproachSpoken = true;
             if (hcRun) {
               AudioEngine::instance().enqueueTone(1560, 55, 0.34f, 2, 45,
@@ -8138,27 +9270,56 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           S.track.overallBadgeTimerSec =
               max(0.0f, S.track.overallBadgeTimerSec - dt);
         }
+        // Keep live pit-lane & on-track approach state accurate while IDLE too,
+        // and auto-start Hot Lap on a clean forward on-track S/F crossing.
+        const bool idlePoseOk =
+            (S.gpsFixOk || S.drActive ||
+             (S.poseFusedOk && s_poseFusion.coastingSec <= 3.5f));
+        const float idleEffHAccM =
+            S.poseFusedOk
+                ? min(S.gpsFixOk ? S.gnssRaw.hAccM : 4.5f,
+                      max(0.8f, s_poseFusion.posStdM() * 1.35f))
+                : (S.drActive ? 4.0f : S.gnssRaw.hAccM);
+        if (S.runState == STATE_IDLE && !S.demoSimOn && st.type == TYPE_TRACK &&
+            idlePoseOk) {
+          const float idleSpdKph =
+              ((S.gpsFixOk || S.poseFusedOk) && s_velFusion.initialized)
+                  ? S.fusedSpeedKph
+                  : S.speedKph;
+          TrackProEngine::instance().updateIdleTrackContext(
+              dt, trackStepPrevLat, trackStepPrevLon, trackStepCurLat,
+              trackStepCurLon,
+              idlePoseOk && max(S.satsUsed, S.satsTracked) >= 6 &&
+                  trackStepHasPrev,
+              trackStepNewEpoch, trackStepGnssDt, idleEffHAccM, idleSpdKph);
+        }
         // Hot Lap Mode: start Lap 1 automatically on flying S/F line crossing
         if (S.runState == STATE_IDLE && !S.timeslipOpen &&
             !S.friendsModeLocked && !S.demoSimOn && st.type == TYPE_TRACK &&
             S.track.stint == STINT_HOT && hudHasTimingGpsLock(S)) {
           float hotOverS = 0.0f, hotOverM = 0.0f;
-          const float hotSpdKph = (S.gpsFixOk && s_velFusion.initialized)
-                                      ? S.fusedSpeedKph
-                                      : S.speedKph;
+          const float hotSpdKph =
+              ((S.gpsFixOk || S.poseFusedOk) && s_velFusion.initialized)
+                  ? S.fusedSpeedKph
+                  : S.speedKph;
           if (TrackProEngine::instance().checkHotLapAutoStart(
-                  dt, trackStepPrevLat, trackStepPrevLon, S.gpsLat, S.gpsLon,
-                  S.gpsFixOk && S.satsUsed >= 6 && trackStepHasPrev,
-                  trackStepNewEpoch, trackStepGnssDt,
-                  S.drActive ? 4.0f : S.gnssRaw.hAccM, hotSpdKph, hotOverS,
-                  hotOverM)) {
+                  dt, trackStepPrevLat, trackStepPrevLon, trackStepCurLat,
+                  trackStepCurLon,
+                  idlePoseOk && max(S.satsUsed, S.satsTracked) >= 6 &&
+                      trackStepHasPrev,
+                  trackStepNewEpoch, trackStepGnssDt, idleEffHAccM, hotSpdKph,
+                  hotOverS, hotOverM)) {
             resetStageRunState(true);
             releaseStageLaunchNow();
             S.elapsedSec = hotOverS;
+            S.runStartUs =
+                esp_timer_get_time() -
+                (int64_t)llround((double)max(0.0f, hotOverS) * 1000000.0);
             S.distMeters = hotOverM;
             S.track.curLapFlag = LAP_VALID;
             TrackProEngine::instance().armPostCrossingStart(
-                hotOverM, hotOverS, S.gpsLat, S.gpsLon, hotSpdKph);
+                hotOverM, hotOverS, trackStepCurLat, trackStepCurLon,
+                hotSpdKph);
             showHudToast(S.uiLang == LANG_ES ? "VUELTA RÁPIDA · ¡YA!"
                                              : "HOT LAP · GO!",
                          hudCol(COLOR_EMERALD), 1200);
@@ -8189,8 +9350,13 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         if (S.isLogging) {
           S.sdLogRows = TelemetryLogger::instance().loggedRows();
         }
+        const bool logUseFused =
+            !S.demoSimOn && S.poseFusedOk &&
+            !hud_pure::isNullIslandCoord(S.fusedLat, S.fusedLon);
+        const double outLat25 = logUseFused ? S.fusedLat : S.gpsLat;
+        const double outLon25 = logUseFused ? S.fusedLon : S.gpsLon;
         if (S.recce.active) {
-          RecceEngine::instance().step25Hz(S.gpsLat, S.gpsLon, S.distMeters,
+          RecceEngine::instance().step25Hz(outLat25, outLon25, S.distMeters,
                                            S.speedKph, S.latG, S.longG, S.gear);
         }
         if (S.littleFsOk && S.isLogging &&
@@ -8198,8 +9364,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
              (S.recce.active && S.recce.recState == 1))) {
           logSample.ms = nowMs;
           logSample.elapsedSec = (float)(nowMs - s_logRunStartMs) * 0.001f;
-          logSample.gpsLat = S.gpsLat;
-          logSample.gpsLon = S.gpsLon;
+          logSample.gpsLat = outLat25;
+          logSample.gpsLon = outLon25;
           logSample.speedKph = S.speedKph;
           logSample.sats = S.sats;
           logSample.hdop = S.hdop;
@@ -8249,55 +9415,75 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         if (S.littleFsOk && xSdMutex &&
             xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
           auto wipeDirFiles = [](const char *dirPath) {
-            if (!LittleFS.exists(dirPath) || S.powerPhase == PHASE_SLEEP)
+            if (!LittleFS.exists(dirPath) || S.powerPhase == PHASE_SLEEP ||
+                s_sleepPhaseFlag.load(std::memory_order_acquire))
               return;
-            File d = LittleFS.open(dirPath);
-            if (!d || !d.isDirectory()) {
-              if (d)
-                d.close();
-              return;
-            }
             char (*paths)[64] = (char (*)[64])ps_calloc(64, 64);
             if (!paths)
               paths = (char (*)[64])calloc(64, 64);
-            if (!paths) {
-              d.close();
+            if (!paths)
               return;
-            }
-            size_t cnt = 0;
-            File f = d.openNextFile();
-            while (f && cnt < 64 && S.powerPhase != PHASE_SLEEP) {
-              esp_task_wdt_reset();
-              if (!f.isDirectory()) {
-                const char *fn = f.name();
-                if (fn && fn[0]) {
-                  if (fn[0] == '/')
-                    snprintf(paths[cnt], sizeof(paths[cnt]), "%s", fn);
-                  else
-                    snprintf(paths[cnt], sizeof(paths[cnt]), "%s/%s", dirPath,
-                             fn);
-                  cnt++;
-                }
+            for (int pass = 0;
+                 pass < 64 && S.powerPhase != PHASE_SLEEP &&
+                 !s_sleepPhaseFlag.load(std::memory_order_acquire);
+                 pass++) {
+              File d = LittleFS.open(dirPath);
+              if (!d || !d.isDirectory()) {
+                if (d)
+                  d.close();
+                break;
               }
-              f.close();
-              if ((cnt & 7U) == 0U)
+              size_t cnt = 0;
+              File f = d.openNextFile();
+              while (f && cnt < 64 && S.powerPhase != PHASE_SLEEP &&
+                     !s_sleepPhaseFlag.load(std::memory_order_acquire)) {
+                esp_task_wdt_reset();
+                if (!f.isDirectory()) {
+                  const char *fn = f.name();
+                  if (fn && fn[0]) {
+                    if (fn[0] == '/')
+                      snprintf(paths[cnt], sizeof(paths[cnt]), "%s", fn);
+                    else
+                      snprintf(paths[cnt], sizeof(paths[cnt]), "%s/%s", dirPath,
+                               fn);
+                    cnt++;
+                  }
+                }
+                f.close();
+                if ((cnt & 7U) == 0U)
+                  vTaskDelay(1);
+                f = d.openNextFile();
+              }
+              if (f)
+                f.close();
+              d.close();
+              if (cnt == 0)
+                break;
+              size_t removedCnt = 0;
+              for (size_t i = 0;
+                   i < cnt && S.powerPhase != PHASE_SLEEP &&
+                   !s_sleepPhaseFlag.load(std::memory_order_acquire);
+                   i++) {
+                esp_task_wdt_reset();
+                if (LittleFS.remove(paths[i])) {
+                  removedCnt++;
+                }
                 vTaskDelay(1);
-              f = d.openNextFile();
-            }
-            if (f)
-              f.close();
-            d.close();
-            for (size_t i = 0; i < cnt && S.powerPhase != PHASE_SLEEP; i++) {
-              esp_task_wdt_reset();
-              LittleFS.remove(paths[i]);
+              }
+              if (removedCnt == 0)
+                break;
               vTaskDelay(1);
             }
             free(paths);
           };
           wipeDirFiles("/logs");
           wipeDirFiles("/recce");
+          wipeDirFiles("/queue");
+          wipeDirFiles("/refs");
+          TrackSessionManager::instance().clearPersistedTrackRefInRam();
           LittleFS.remove("/queue/pending_laps.jsonl");
           LittleFS.remove("/queue/pending_laps.tmp");
+          LittleFS.remove("/queue/stage_runs.jsonl");
           LittleFS.remove("/recce_notes.json");
           xSemaphoreGive(xSdMutex);
         }
@@ -8311,6 +9497,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           wLang = S.uiLang;
           xSemaphoreGive(xDataMutex);
         }
+        TrackSessionManager::instance().resetFsWriteBackoff();
+        RecceEngine::instance().requestRefreshSavedList();
         TrackSessionManager::instance().saveNvs();
         TrackSessionManager::instance().refreshFsStatsNow();
         HudUsbDrive::instance().requestRefresh(true);
@@ -8322,6 +9510,16 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
       s_sensorStage = 8;
       HudUsbDrive::instance().processPending();
       s_sensorStage = 9;
+      if (TrackSessionManager::instance().consumeTrackRefReloadedNotify()) {
+        if (xDataMutex &&
+            xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(30)) == pdTRUE) {
+          const TrackGateSpec rTrk =
+              TrackSessionManager::instance().getActiveTrack();
+          TrackProEngine::instance().tryLoadPersistedReference(
+              rTrk.id, S.trackReverseDir);
+          xSemaphoreGive(xDataMutex);
+        }
+      }
       bool skipRecceReload = false;
       if (TrackSessionManager::instance().consumeTrackSelectedNotify(
               &skipRecceReload)) {
@@ -8353,6 +9551,19 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         }
         if (xDataMutex &&
             xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          if (S.runState == STATE_RUNNING ||
+              S.runState == STATE_STAGING_COUNTDOWN) {
+            stopActiveStageRunLocked(nullptr);
+          }
+          if (S.recce.active && !actTrk.isStage) {
+            RecceEngine::instance().exitRecce();
+          }
+          if (!skipRecceReload) {
+            RecceEngine::instance().ghostClearRef(false);
+            if (actTrk.isStage && actTrk.name[0]) {
+              RecceEngine::instance().requestLoadGhostForStage(actTrk.name);
+            }
+          }
           TrackProEngine::instance().resetSessionForStage(0);
           clearTrackTrail(S.activeTrackId);
           if (actTrk.isStage) {
@@ -8370,6 +9581,9 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           }
           UiLang tLang = S.uiLang;
           xSemaphoreGive(xDataMutex);
+          if (actTrk.isStage && !skipRecceReload && hCore1FsBgTask) {
+            xTaskNotifyGive(hCore1FsBgTask);
+          }
           if (autoNotes > 0) {
             char rMsg[44];
             snprintf(rMsg, sizeof(rMsg),
@@ -9150,20 +10364,29 @@ static void renderSensorAlarmPopup(const HUDState &hs,
   }
 
   // Footer Buttons: Sensors V4 (x=42..282, y=322..370) & Dismiss (x=318..558,
-  // y=322..370)
-  const char *sensBtn = hudTr(STR_SENS_BTN, lang);
+  // y=322..370); in Friends Mode suppress View 4 jump and show full-width Dismiss
   const char *dismBtn = hudTr(STR_DISMISS_BTN, lang);
-  canvas.fillRoundRect(42, 322, 240, 48, 8, hudCol(COLOR_PANEL, ng));
-  canvas.drawRoundRect(42, 322, 240, 48, 8, hudCol(COLOR_CYAN, ng));
-  const HudAaFont &sbF = hudPickFitFont(FONT_UI_MD, sensBtn, 224);
-  hudDrawAaText(canvas, sbF, sensBtn, 162, 322 + (48 - (int)sbF.capHeight) / 2,
-                hudCol(COLOR_CYAN, ng), hudCol(COLOR_PANEL, ng), 1);
+  if (hs.friendsModeLocked) {
+    canvas.fillRoundRect(42, 322, 516, 48, 8, hudCol(sevCol, ng));
+    const HudAaFont &dbF = hudPickFitFont(FONT_UI_MD, dismBtn, 496);
+    hudDrawAaText(canvas, dbF, dismBtn, SCREEN_WIDTH / 2,
+                  322 + (48 - (int)dbF.capHeight) / 2,
+                  top.level == ALERT_CRIT ? hudCol(COLOR_WHITE, ng) : COLOR_BG,
+                  hudCol(sevCol, ng), 1);
+  } else {
+    const char *sensBtn = hudTr(STR_SENS_BTN, lang);
+    canvas.fillRoundRect(42, 322, 240, 48, 8, hudCol(COLOR_PANEL, ng));
+    canvas.drawRoundRect(42, 322, 240, 48, 8, hudCol(COLOR_CYAN, ng));
+    const HudAaFont &sbF = hudPickFitFont(FONT_UI_MD, sensBtn, 224);
+    hudDrawAaText(canvas, sbF, sensBtn, 162, 322 + (48 - (int)sbF.capHeight) / 2,
+                  hudCol(COLOR_CYAN, ng), hudCol(COLOR_PANEL, ng), 1);
 
-  canvas.fillRoundRect(318, 322, 240, 48, 8, hudCol(sevCol, ng));
-  const HudAaFont &dbF = hudPickFitFont(FONT_UI_MD, dismBtn, 224);
-  hudDrawAaText(canvas, dbF, dismBtn, 438, 322 + (48 - (int)dbF.capHeight) / 2,
-                top.level == ALERT_CRIT ? hudCol(COLOR_WHITE, ng) : COLOR_BG,
-                hudCol(sevCol, ng), 1);
+    canvas.fillRoundRect(318, 322, 240, 48, 8, hudCol(sevCol, ng));
+    const HudAaFont &dbF = hudPickFitFont(FONT_UI_MD, dismBtn, 224);
+    hudDrawAaText(canvas, dbF, dismBtn, 438, 322 + (48 - (int)dbF.capHeight) / 2,
+                  top.level == ALERT_CRIT ? hudCol(COLOR_WHITE, ng) : COLOR_BG,
+                  hudCol(sevCol, ng), 1);
+  }
 }
 
 enum HwDeviceIconId : uint8_t {
@@ -9909,7 +11132,8 @@ void drawFrictionCircle(const HUDState &st) {
   }
 
   for (int i = 6; i >= 0; i--) {
-    int tx = cx + (int)(constrain(st.trailLat[i], -gMax, gMax) * pxPerG);
+    const float dispTrailLat = hud_pure::inertialLatG(st.trailLat[i]);
+    int tx = cx + (int)(constrain(dispTrailLat, -gMax, gMax) * pxPerG);
     int ty = cy - (int)(constrain(st.trailLong[i], -gMax, gMax) * pxPerG);
     uint8_t tr, tg, tb;
     getCombinedGToneRgbEx(st.trailLong[i], st.trailLat[i], st.evMode,
@@ -9920,7 +11144,8 @@ void drawFrictionCircle(const HUDState &st) {
   }
 
   if (st.peakG > 0.08f) {
-    int px = cx + (int)(constrain(st.peakLatG, -gMax, gMax) * pxPerG);
+    const float dispPeakLat = hud_pure::inertialLatG(st.peakLatG);
+    int px = cx + (int)(constrain(dispPeakLat, -gMax, gMax) * pxPerG);
     int py = cy - (int)(constrain(st.peakLongG, -gMax, gMax) * pxPerG);
     canvas.drawCircle(px, py, 7, hudCol(COLOR_AMBER, ng));
     canvas.fillSmoothCircle(px, py, 2, hudCol(COLOR_AMBER, ng));
@@ -9930,7 +11155,8 @@ void drawFrictionCircle(const HUDState &st) {
   getCombinedGToneRgbEx(st.longG, st.latG, st.evMode, st.evRegenKw,
                         (float)st.evMaxRegenKw, st.evFricG, lr, lg, lb);
   uint16_t liveCol = hudCol(rgb888To565(lr, lg, lb), ng);
-  int lx = cx + (int)(constrain(st.latG, -gMax, gMax) * pxPerG);
+  const float dispLiveLat = hud_pure::inertialLatG(st.latG);
+  int lx = cx + (int)(constrain(dispLiveLat, -gMax, gMax) * pxPerG);
   int ly = cy - (int)(constrain(st.longG, -gMax, gMax) * pxPerG);
   canvas.fillSmoothCircle(lx, ly, 10, liveCol);
   canvas.drawCircle(lx, ly, 11, hudCol(COLOR_WHITE, ng));
@@ -12042,14 +13268,12 @@ struct HudDisplayNote {
 static HudDisplayNote resolveActiveHudNote(const StageDef &st,
                                            const HUDState &hs) {
   HudDisplayNote out = {};
-  uint16_t recceCnt =
-      (st.type == TYPE_RALLY) ? RecceEngine::instance().getNoteCount() : 0;
-  const RecceNote *rnotes =
-      (recceCnt > 0) ? RecceEngine::instance().getNotes() : nullptr;
-  if (recceCnt > 0 && rnotes) {
-    uint16_t idx =
-        (uint16_t)constrain((int)hs.activePacenoteIdx, 0, (int)recceCnt - 1);
-    const RecceNote &rn = rnotes[idx];
+  RecceNote rn = {};
+  RecceNote nxt = {};
+  bool hasNext = false;
+  if (st.type == TYPE_RALLY &&
+      RecceEngine::instance().copyNotePair(hs.activePacenoteIdx, rn, hasNext,
+                                           nxt)) {
     auto fmtRecceGrade = [](const RecceNote &note, char *dst, size_t dstSz) {
       const bool isSqr = (strstr(note.mods, "SQUARE") != nullptr);
       if (strcmp(note.dir, "HP_L") == 0)
@@ -12085,8 +13309,7 @@ static HudDisplayNote resolveActiveHudNote(const StageDef &st,
         out.mod[k] = ' ';
     }
     out.hasRecceNotes = true;
-    if (idx + 1 < recceCnt) {
-      const RecceNote &nxt = rnotes[idx + 1];
+    if (hasNext) {
       char nxtGrade[12] = "";
       fmtRecceGrade(nxt, nxtGrade, sizeof(nxtGrade));
       const char *lnk = hudRecceLinkToken(rn.mods);
@@ -12115,8 +13338,7 @@ static HudDisplayNote resolveActiveHudNote(const StageDef &st,
                     hudRecceHasModToken(rn.mods, "DANGER") ||
                     hudRecceHasModToken(rn.mods, "SQUARE") ||
                     hudRecceHasModToken(rn.mods, "BRAKE"));
-    uint32_t nextD = (idx + 1 < recceCnt) ? rnotes[idx + 1].distM
-                                          : (uint32_t)(st.lengthKm * 1000.0f);
+    uint32_t nextD = hasNext ? nxt.distM : (uint32_t)(st.lengthKm * 1000.0f);
     if (hs.runState == STATE_RUNNING) {
       out.distToNext = max(0.0f, (float)rn.distM - hs.distMeters);
     } else {
@@ -12341,6 +13563,48 @@ static void drawHoldPreviewOverlay(const HUDState &hs) {
   const int fillW = (int)roundf((float)barW * pct);
   if (fillW >= 3) {
     canvas.fillRoundRect(barX, barY, fillW, barH, 2, brdCol);
+  }
+}
+
+static void drawLedTestOverlay(const HUDState &hs) {
+  if (hs.ledTestTimerSec <= 0.0f)
+    return;
+  const bool isEs = (hs.uiLang == LANG_ES);
+  const HudLedTestInfo info = hudGetLedTestInfo(hs.ledTestTimerSec, isEs);
+  const bool ng = hs.nightStageOn;
+  const uint16_t bgCol = hudCol(COLOR_PANEL, ng);
+  const uint16_t brdCol = hudCol(info.color, ng);
+
+  const int boxX = 32;
+  const int boxW = SCREEN_WIDTH - 64;
+  const int boxH = 148;
+  const int boxY = (SCREEN_HEIGHT - boxH) / 2;
+
+  canvas.fillRoundRect(boxX, boxY, boxW, boxH, 12, bgCol);
+  canvas.drawRoundRect(boxX, boxY, boxW, boxH, 12, brdCol);
+  canvas.drawRoundRect(boxX + 1, boxY + 1, boxW - 2, boxH - 2, 11, brdCol);
+
+  char hdr[32];
+  snprintf(hdr, sizeof(hdr),
+           isEs ? "TEST LEDS  %d / 12" : "LED DEBUG TEST  %d / 12",
+           info.stage + 1);
+  hudDrawAaText(canvas, FONT_UI_SM, hdr, SCREEN_WIDTH / 2, boxY + 18,
+                hudCol(COLOR_CYAN, ng), bgCol, 1);
+
+  hudDrawAaText(canvas, FONT_UI_MD, info.title, SCREEN_WIDTH / 2, boxY + 52,
+                brdCol, bgCol, 1);
+
+  hudDrawAaText(canvas, FONT_UI_SM, info.desc, SCREEN_WIDTH / 2, boxY + 90,
+                hudCol(COLOR_WHITE, ng), bgCol, 1);
+
+  const int barX = boxX + 20;
+  const int barY = boxY + boxH - 20;
+  const int barW = boxW - 40;
+  const int barH = 6;
+  canvas.fillRoundRect(barX, barY, barW, barH, 3, hudCol(COLOR_DARK_GRAY, ng));
+  const int fillW = (int)roundf((float)barW * constrain(info.totalPct, 0.0f, 1.0f));
+  if (fillW >= 3) {
+    canvas.fillRoundRect(barX, barY, fillW, barH, 3, brdCol);
   }
 }
 
@@ -14019,12 +15283,18 @@ static void renderPitStintLapsTable(const HUDState &st) {
     hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, bkTxt, 118), bkTxt, 524,
                   384 + (54 - (int)FONT_UI_MD.capHeight) / 2, amb, bBg, 1);
   } else {
-    const uint16_t clBg = hudCol(COLOR_RED_BG, ng);
+    const bool clearArmed =
+        (s_pitLapsClearConfirmUntilMs != 0 &&
+         (int32_t)(millis() - s_pitLapsClearConfirmUntilMs) < 0);
+    const uint16_t clBg = hudCol(clearArmed ? COLOR_RED : COLOR_RED_BG, ng);
+    const uint16_t clBrd = clearArmed ? hudCol(COLOR_WHITE, ng) : red;
+    const uint16_t clFg = clearArmed ? hudCol(COLOR_WHITE, ng) : red;
     canvas.fillRoundRect(458, 384, 132, 54, 8, clBg);
-    canvas.drawRoundRect(458, 384, 132, 54, 8, red);
-    const char *clTxt = isEs ? "BORRAR" : "CLEAR";
+    canvas.drawRoundRect(458, 384, 132, 54, 8, clBrd);
+    const char *clTxt = clearArmed ? (isEs ? "CONFIRMAR" : "CONFIRM")
+                                   : (isEs ? "BORRAR" : "CLEAR");
     hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, clTxt, 118), clTxt, 524,
-                  384 + (54 - (int)FONT_UI_MD.capHeight) / 2, red, clBg, 1);
+                  384 + (54 - (int)FONT_UI_MD.capHeight) / 2, clFg, clBg, 1);
   }
 }
 
@@ -14886,14 +16156,19 @@ static void renderPitOverlay(const HUDState &st) {
       hudDrawAaText(canvas, opf, opLbl, 105,
                     382 + (56 - (int)opf.capHeight) / 2, COLOR_WHITE, opBg, 1);
 
-      uint16_t dlBg = hudCol(COLOR_RED_BG, ng);
+      const bool recceDelArmed =
+          (s_delRecceConfirmUntilMs != 0 &&
+           (int32_t)(millis() - s_delRecceConfirmUntilMs) < 0);
+      uint16_t dlBg = hudCol(recceDelArmed ? COLOR_RED : COLOR_RED_BG, ng);
+      uint16_t dlBrd = hudCol(recceDelArmed ? COLOR_WHITE : COLOR_RED, ng);
+      uint16_t dlFg = recceDelArmed ? COLOR_WHITE : hudCol(COLOR_RED, ng);
       canvas.fillRoundRect(206, 382, 186, 56, 8, dlBg);
-      canvas.drawRoundRect(206, 382, 186, 56, 8, hudCol(COLOR_RED, ng));
-      const char *dlLbl = isEs ? "BORRAR" : "DELETE";
+      canvas.drawRoundRect(206, 382, 186, 56, 8, dlBrd);
+      const char *dlLbl = recceDelArmed ? (isEs ? "CONFIRMAR" : "CONFIRM DEL")
+                                        : (isEs ? "BORRAR" : "DELETE");
       const HudAaFont &dlf = hudPickFitFont(FONT_UI_MD, dlLbl, 174);
       hudDrawAaText(canvas, dlf, dlLbl, 299,
-                    382 + (56 - (int)dlf.capHeight) / 2, hudCol(COLOR_RED, ng),
-                    dlBg, 1);
+                    382 + (56 - (int)dlf.capHeight) / 2, dlFg, dlBg, 1);
 
       uint16_t nwBg = hudCol(COLOR_PURPLE_BG, ng);
       canvas.fillRoundRect(400, 382, 188, 56, 8, nwBg);
@@ -14918,15 +16193,26 @@ static void renderPitOverlay(const HUDState &st) {
           actDelSpec.isCustom ||
           ((actDelSpec.seriesMask & TRACK_CAT_CUSTOM) != 0) ||
           (strncmp(st.activeTrackId, "CUST", 4) == 0);
-      uint16_t rbBg = hudCol(isCustActive ? COLOR_RED_BG : COLOR_PANEL, ng);
+      const bool trkActArmed =
+          (s_trackActionConfirmUntilMs != 0 &&
+           (int32_t)(millis() - s_trackActionConfirmUntilMs) < 0);
+      uint16_t rbBg =
+          hudCol(trkActArmed ? COLOR_RED
+                             : (isCustActive ? COLOR_RED_BG : COLOR_PANEL),
+                 ng);
+      uint16_t rbBrd = hudCol(trkActArmed ? COLOR_WHITE : COLOR_RED, ng);
+      uint16_t rbFg = trkActArmed ? COLOR_WHITE : hudCol(COLOR_RED, ng);
       canvas.fillRoundRect(306, 382, 282, 56, 8, rbBg);
-      canvas.drawRoundRect(306, 382, 282, 56, 8, hudCol(COLOR_RED, ng));
-      const char *rbLbl = isCustActive ? (isEs ? "BORRAR CUST" : "DEL CUSTOM")
-                                       : hudTr(STR_RESET_BESTS, lang);
+      canvas.drawRoundRect(306, 382, 282, 56, 8, rbBrd);
+      const char *rbLbl =
+          trkActArmed
+              ? (isCustActive ? (isEs ? "CONFIRMAR BORRAR" : "CONFIRM DEL")
+                              : (isEs ? "CONFIRMAR RESET" : "CONFIRM RESET"))
+              : (isCustActive ? (isEs ? "BORRAR CUST" : "DEL CUSTOM")
+                              : hudTr(STR_RESET_BESTS, lang));
       const HudAaFont &rbf = hudPickFitFont(FONT_UI_MD, rbLbl, 266);
       hudDrawAaText(canvas, rbf, rbLbl, 447,
-                    382 + (56 - (int)rbf.capHeight) / 2, hudCol(COLOR_RED, ng),
-                    rbBg, 1);
+                    382 + (56 - (int)rbf.capHeight) / 2, rbFg, rbBg, 1);
     }
   } else {
     // PIT_TAB_SYNC: Saved Laps, Internal Flash stats, Log Rate & USB Drive
@@ -15022,8 +16308,9 @@ static void renderPitOverlay(const HUDState &st) {
 
     // EMPTY DATA button next to storage indicator (2-tap confirm, x=416..576,
     // y=84..136)
-    const bool emptyArmed = (s_emptyDataConfirmUntilMs != 0 &&
-                             millis() < s_emptyDataConfirmUntilMs);
+    const bool emptyArmed =
+        (s_emptyDataConfirmUntilMs != 0 &&
+         (int32_t)(millis() - s_emptyDataConfirmUntilMs) < 0);
     uint16_t emBg = hudCol(emptyArmed ? COLOR_RED : COLOR_RED_BG, ng);
     uint16_t emBrd = hudCol(emptyArmed ? COLOR_WHITE : COLOR_RED, ng);
     uint16_t emFg = emptyArmed ? COLOR_WHITE : hudCol(COLOR_RED, ng);
@@ -15274,9 +16561,13 @@ static void stepBootPowerPhaseLocked(float dt) {
         S.bootPhaseSec >= postMaxSec) {
       s_bootPostDoneSec = 0.0f;
       S.powerPhase = PHASE_RUN;
+      S.faultBannerDismissed = true;
     }
   } else {
     s_bootPostDoneSec = 0.0f;
+    if (!S.faultBannerDismissed) {
+      S.faultBannerDismissed = true;
+    }
     if (S.powerPhase == PHASE_GNSS_ACQ) {
       S.powerPhase = PHASE_RUN;
     } else if (S.powerPhase == PHASE_LOCK_FLASH) {
@@ -15313,6 +16604,7 @@ static void stepScreenTimeoutLocked(float dt, bool fingerDragging = false) {
       S.isLogging || S.recce.active || S.gpsDebugOpen || (s_imuCalStep > 0) ||
       S.ignSleepActive || S.alarmPopupVisible || (S.resultsTimerSec > 0.0f) ||
       (S.shiftTestTimerSec > 0.0f) || (S.ledTestTimerSec > 0.0f) ||
+      (S.thermalStressSec > 0.0f) ||
       (S.ledPreviewTimerSec > 0.0f) || (s_touchCalStep > 0) || fingerDragging;
 
   if (keepAwake) {
@@ -15464,14 +16756,22 @@ static void renderView2TrackMap(const HUDState &hs, const StageDef &st, bool ng,
   }
   const uint32_t curRev = TrackSessionManager::instance().activeShapeRevision();
   if (s_shapeSnap && curRev != s_lastShapeRev) {
-    s_cachedShapeCnt = TrackSessionManager::instance().copyActiveTrackShape(
-        s_shapeSnap, TrackSessionManager::MAX_TRACK_SHAPE_PTS, s_cachedShapeId,
-        sizeof(s_cachedShapeId));
-    s_cachedPitCnt =
-        s_pitSnap ? TrackSessionManager::instance().copyActivePitPath(
-                        s_pitSnap, TrackSessionManager::MAX_PIT_SHAPE_PTS)
-                  : 0;
-    s_lastShapeRev = curRev;
+    bool lockOk = false;
+    const uint16_t nextShapeCnt =
+        TrackSessionManager::instance().copyActiveTrackShape(
+            s_shapeSnap, TrackSessionManager::MAX_TRACK_SHAPE_PTS,
+            s_cachedShapeId, sizeof(s_cachedShapeId), &lockOk);
+    bool pitLockOk = true;
+    const uint16_t nextPitCnt =
+        (lockOk && s_pitSnap)
+            ? TrackSessionManager::instance().copyActivePitPath(
+                  s_pitSnap, TrackSessionManager::MAX_PIT_SHAPE_PTS, &pitLockOk)
+            : 0;
+    if (lockOk && pitLockOk) {
+      s_cachedShapeCnt = nextShapeCnt;
+      s_cachedPitCnt = nextPitCnt;
+      s_lastShapeRev = curRev;
+    }
   }
   uint16_t shapeCnt = s_shapeSnap ? s_cachedShapeCnt : 0;
   uint16_t pitCnt = s_pitSnap ? s_cachedPitCnt : 0;
@@ -15647,10 +16947,20 @@ static void renderView2TrackMap(const HUDState &hs, const StageDef &st, bool ng,
     curV2MapPanelKey = vpFnvMix(curV2MapPanelKey,
                                 (uint32_t)altDm ^ ((uint32_t)gainDm << 16));
   }
+  const double mapCarLat =
+      (hs.poseFusedOk && !hs.demoSimOn &&
+       !hud_pure::isNullIslandCoord(hs.fusedLat, hs.fusedLon))
+          ? hs.fusedLat
+          : hs.gpsLat;
+  const double mapCarLon =
+      (hs.poseFusedOk && !hs.demoSimOn &&
+       !hud_pure::isNullIslandCoord(hs.fusedLat, hs.fusedLon))
+          ? hs.fusedLon
+          : hs.gpsLon;
   if (hasLiveGps) {
     curV2MapPanelKey = vpFnvMix(
-        curV2MapPanelKey, ((uint32_t)llround(hs.gpsLat * 200000.0)) ^
-                              ((uint32_t)llround(hs.gpsLon * 200000.0) << 1));
+        curV2MapPanelKey, ((uint32_t)llround(mapCarLat * 500000.0)) ^
+                              ((uint32_t)llround(mapCarLon * 500000.0) << 1));
   }
   const bool v2MapDirty =
       (!v2Partial || curV2MapPanelKey != s_vpCache.v2MapKey);
@@ -16060,10 +17370,10 @@ static void renderView2TrackMap(const HUDState &hs, const StageDef &st, bool ng,
                       0);
       }
 
-      // Live vehicle marker
+      // Live vehicle marker (200Hz fused position for zero cornering lag)
       if (carOnMap) {
-        int cx = toScrX(projX(hs.gpsLon));
-        int cy = toScrY(projY(hs.gpsLat));
+        int cx = toScrX(projX(mapCarLon));
+        int cy = toScrY(projY(mapCarLat));
         uint16_t ylw = hudCol(COLOR_YELLOW, ng);
         canvas.fillCircle(cx, cy, 6, ylw);
         canvas.drawCircle(cx, cy, 8, whiteCol);
@@ -17462,7 +18772,7 @@ static void computeLapTrackEdgeMetrics(const HUDState &hs,
   static double s_dbgRefLat = 0.0;
   static double s_dbgRefLon = 0.0;
   static float s_dbgKLonM = 111320.0f;
-  static constexpr float s_dbgKLatM = 111320.0f;
+  static constexpr float s_dbgKLatM = 111132.0f;
   static char s_dbgTrackId[20] = "";
   static uint32_t s_dbgLastRev = 0xFFFFFFFFUL;
   static uint16_t s_dbgLastShapeCnt = 0xFFFFU;
@@ -17518,64 +18828,78 @@ static void computeLapTrackEdgeMetrics(const HUDState &hs,
 
   if (strcmp(s_dbgTrackId, trk.id) != 0 || liveRev != s_dbgLastRev ||
       liveShapeN != s_dbgLastShapeCnt || livePitN != s_dbgLastPitCnt) {
-    strlcpy(s_dbgTrackId, trk.id, sizeof(s_dbgTrackId));
-    s_dbgLastRev = liveRev;
-    s_dbgLastShapeCnt = liveShapeN;
-    s_dbgLastPitCnt = livePitN;
-    s_dbgLastBestSeg = -1;
-    s_dbgCacheValid = false;
-    s_dbgShapeN =
+    bool lockOk = true;
+    bool pitLockOk = true;
+    const uint16_t nextShapeN =
         (s_dbgShape && liveShapeN > 0)
-            ? tsm.copyActiveTrackShape(s_dbgShape,
-                                       TrackSessionManager::MAX_TRACK_SHAPE_PTS)
+            ? tsm.copyActiveTrackShape(
+                  s_dbgShape, TrackSessionManager::MAX_TRACK_SHAPE_PTS, nullptr,
+                  0, &lockOk)
             : 0;
-    s_dbgPitN = (s_dbgPit && livePitN > 0)
-                    ? tsm.copyActivePitPath(
-                          s_dbgPit, TrackSessionManager::MAX_PIT_SHAPE_PTS)
-                    : 0;
-    if (s_dbgShapeN >= 1 && s_dbgShape && s_dbgLocal) {
-      s_dbgRefLat = (double)s_dbgShape[0].lat;
-      s_dbgRefLon = (double)s_dbgShape[0].lon;
-      s_dbgKLonM =
-          111320.0f * max(0.15f, cosf((float)(s_dbgRefLat * DEG_TO_RAD)));
-      const float defHW = max(2.0f, trk.defaultHalfWidthM);
-      for (uint16_t i = 0; i < s_dbgShapeN; i++) {
-        const TrackShapePt &p = s_dbgShape[i];
-        s_dbgLocal[i].xM = (float)(((double)p.lon - s_dbgRefLon) * s_dbgKLonM);
-        s_dbgLocal[i].yM = (float)(((double)p.lat - s_dbgRefLat) * s_dbgKLatM);
-        s_dbgLocal[i].hlM =
-            (p.halfLeftDm > 0) ? ((float)p.halfLeftDm * 0.1f) : defHW;
-        s_dbgLocal[i].hrM =
-            (p.halfRightDm > 0) ? ((float)p.halfRightDm * 0.1f) : defHW;
-      }
-      if (s_dbgPit && s_dbgPitLocal && s_dbgPitN > 0) {
-        for (uint16_t i = 0; i < s_dbgPitN; i++) {
-          s_dbgPitLocal[i].xM =
-              (float)(((double)s_dbgPit[i].lon - s_dbgRefLon) * s_dbgKLonM);
-          s_dbgPitLocal[i].yM =
-              (float)(((double)s_dbgPit[i].lat - s_dbgRefLat) * s_dbgKLatM);
+    const uint16_t nextPitN =
+        (lockOk && s_dbgPit && livePitN > 0)
+            ? tsm.copyActivePitPath(
+                  s_dbgPit, TrackSessionManager::MAX_PIT_SHAPE_PTS, &pitLockOk)
+            : 0;
+    if (lockOk && pitLockOk) {
+      strlcpy(s_dbgTrackId, trk.id, sizeof(s_dbgTrackId));
+      s_dbgLastRev = liveRev;
+      s_dbgLastShapeCnt = liveShapeN;
+      s_dbgLastPitCnt = livePitN;
+      s_dbgLastBestSeg = -1;
+      s_dbgCacheValid = false;
+      s_dbgShapeN = nextShapeN;
+      s_dbgPitN = nextPitN;
+      if (s_dbgShapeN >= 1 && s_dbgShape && s_dbgLocal) {
+        s_dbgRefLat = (double)s_dbgShape[0].lat;
+        s_dbgRefLon = (double)s_dbgShape[0].lon;
+        s_dbgKLonM =
+            111320.0f * max(0.15f, cosf((float)(s_dbgRefLat * DEG_TO_RAD)));
+        const float defHW = max(2.0f, trk.defaultHalfWidthM);
+        for (uint16_t i = 0; i < s_dbgShapeN; i++) {
+          const TrackShapePt &p = s_dbgShape[i];
+          s_dbgLocal[i].xM = (float)(((double)p.lon - s_dbgRefLon) * s_dbgKLonM);
+          s_dbgLocal[i].yM = (float)(((double)p.lat - s_dbgRefLat) * s_dbgKLatM);
+          s_dbgLocal[i].hlM =
+              (p.halfLeftDm > 0) ? ((float)p.halfLeftDm * 0.1f) : defHW;
+          s_dbgLocal[i].hrM =
+              (p.halfRightDm > 0) ? ((float)p.halfRightDm * 0.1f) : defHW;
+        }
+        if (s_dbgPit && s_dbgPitLocal && s_dbgPitN > 0) {
+          for (uint16_t i = 0; i < s_dbgPitN; i++) {
+            s_dbgPitLocal[i].xM =
+                (float)(((double)s_dbgPit[i].lon - s_dbgRefLon) * s_dbgKLonM);
+            s_dbgPitLocal[i].yM =
+                (float)(((double)s_dbgPit[i].lat - s_dbgRefLat) * s_dbgKLatM);
+          }
         }
       }
     }
   }
 
+  const bool useFusedPos =
+      hs.poseFusedOk && !hs.demoSimOn &&
+      !hud_pure::isNullIslandCoord(hs.fusedLat, hs.fusedLon);
+  const double evalLat = useFusedPos ? hs.fusedLat : hs.gpsLat;
+  const double evalLon = useFusedPos ? hs.fusedLon : hs.gpsLon;
   const bool validPos = (hs.gpsFixOk || hs.drActive || hs.demoSimOn) &&
-                        !hud_pure::isNullIslandCoord(hs.gpsLat, hs.gpsLon);
+                        !hud_pure::isNullIslandCoord(evalLat, evalLon);
   const float carX =
-      validPos ? (float)((hs.gpsLon - s_dbgRefLon) * (double)s_dbgKLonM) : 0.0f;
+      validPos ? (float)((evalLon - s_dbgRefLon) * (double)s_dbgKLonM) : 0.0f;
   const float carY =
-      validPos ? (float)((hs.gpsLat - s_dbgRefLat) * (double)s_dbgKLatM) : 0.0f;
+      validPos ? (float)((evalLat - s_dbgRefLat) * (double)s_dbgKLatM) : 0.0f;
   const uint8_t curFlags = ((uint8_t)hs.trackLimitStrictness & 0x0FU) |
                            (hs.trackReverseDir ? 0x10U : 0U) |
-                           (wantPitDist ? 0x20U : 0U) | (validPos ? 0x40U : 0U);
+                           (wantPitDist ? 0x20U : 0U) | (validPos ? 0x40U : 0U) |
+                           (hs.track.inPitLane ? 0x80U : 0U);
   const uint32_t nowMs = millis();
   if (s_dbgCacheValid && s_dbgCacheRev == liveRev &&
       s_dbgCacheFlags == curFlags &&
       (!validPos ||
-       (fabsf(carX - s_dbgCacheCarX) < 0.12f &&
-        fabsf(carY - s_dbgCacheCarY) < 0.12f) ||
-       ((nowMs - s_dbgCacheMs) < 35UL && fabsf(carX - s_dbgCacheCarX) < 0.35f &&
-        fabsf(carY - s_dbgCacheCarY) < 0.35f))) {
+       (fabsf(carX - s_dbgCacheCarX) < 0.04f &&
+        fabsf(carY - s_dbgCacheCarY) < 0.04f) ||
+       ((nowMs - s_dbgCacheMs) < 12UL && fabsf(carX - s_dbgCacheCarX) < 0.15f &&
+        fabsf(carY - s_dbgCacheCarY) < 0.15f))) {
     out = s_dbgCacheOut;
     return;
   }
@@ -17706,8 +19030,11 @@ static void computeLapTrackEdgeMetrics(const HUDState &hs,
       out.distToEdgeM = out.distToRightEdgeM;
       out.nearSide = 'R';
     }
-    out.marginToPenaltyM = out.distToEdgeM + out.strictMarginM;
-    out.isOffTrack = out.limitsEnabled && (out.marginToPenaltyM < 0.0f);
+    const float hAccAllowM =
+        hs.demoSimOn ? 0.0f : hud_pure::trackLimitHAccMarginM(hs.gnssRaw.hAccM);
+    out.marginToPenaltyM = out.distToEdgeM + out.strictMarginM + hAccAllowM;
+    out.isOffTrack =
+        out.limitsEnabled && !hs.track.inPitLane && (out.marginToPenaltyM < 0.0f);
   }
 
   if (wantPitDist && s_dbgPitLocal && s_dbgPitN >= 2) {
@@ -18452,10 +19779,17 @@ static void enterFirmwareUpdateBootloader() {
   // Park Core 0 Sensor200Hz cleanly before flushing LittleFS & restarting into
   // ROM bootloader so flash writes can never be interrupted mid-erase.
   s_sleepPhaseFlag.store(true, std::memory_order_release);
+  if (hCore1FsBgTask) {
+    xTaskNotifyGive(hCore1FsBgTask);
+  }
   AudioEngine::instance().stopAll();
   const uint32_t parkT0 = millis();
   while ((millis() - parkT0) < 400UL) {
-    if (!hSensorTask || s_sensorParked.load(std::memory_order_acquire))
+    const bool sensorDone =
+        !hSensorTask || s_sensorParked.load(std::memory_order_acquire);
+    const bool fsBgDone =
+        !hCore1FsBgTask || s_fsBgParked.load(std::memory_order_acquire);
+    if (sensorDone && fsBgDone)
       break;
     esp_task_wdt_reset();
     vTaskDelay(pdMS_TO_TICKS(10));
@@ -18463,16 +19797,18 @@ static void enterFirmwareUpdateBootloader() {
 
   TelemetryLogger::instance().closeFile();
   TrackSessionManager::instance().flushSyncBeforeSleep();
-  if (s_backupCfgFsReq) {
-    s_backupCfgFsReq = false;
-    (void)saveCalibrationBackupToLittleFs();
+  if (s_saveSettingsReq.exchange(false, std::memory_order_acq_rel)) {
+    saveSettingsNvs();
+  }
+  if (s_backupCfgFsReq.exchange(false, std::memory_order_release)) {
+    (void)saveCalibrationBackupToLittleFs(false);
   }
 
   // Wake panel if dimmed/asleep and latch the Updating screen into RM690B0 GRAM
   if (wasTimedOut) {
     DisplayFastEngine::instance().waitIdle();
     amoled.disp_wakeup();
-    delay(15);
+    delay(120);
   }
   s_pendingAmoledBrt = 220;
   DisplayFastEngine::instance().waitIdle();
@@ -18596,7 +19932,11 @@ static void renderDisplayScene(const HUDState &hs,
   const bool ng = hs.nightStageOn;
 
   // Staging / Countdown Overlays
-  if (hs.runState == STATE_STAGING_COUNTDOWN) {
+  const bool dragRedFoulTreeHold =
+      (st.type == TYPE_DRAG && hs.runState == STATE_RUNNING &&
+       hs.drag.falseStart && hs.drag.redLit &&
+       DragTimer::instance().isRedFoulFlashActive(millis()));
+  if (hs.runState == STATE_STAGING_COUNTDOWN || dragRedFoulTreeHold) {
     clearSatBadgeHitRect();
     s_vpCache.valid = false;
     canvas.fillScreen(COLOR_BG);
@@ -20452,8 +21792,9 @@ static void renderDisplayScene(const HUDState &hs,
     hudDrawAaText(canvas, FONT_UI_SUB, "+1.5G ACC", rx0 + rw - 10, 113,
                   hudCol(COLOR_MUTED, ng), cardBg, 2);
 
-    // 2. Lateral G Card (y=138..218)
-    float latMag = fabsf(hs.latG);
+    // 2. Lateral G Card (y=138..218) — inertial/weight-transfer polarity
+    const float dispLatG = hud_pure::inertialLatG(hs.latG);
+    float latMag = fabsf(dispLatG);
     uint8_t ar, ag, ab;
     if (hs.evMode)
       getEvLatToneRgb(latMag, ar, ag, ab);
@@ -20465,8 +21806,8 @@ static void renderDisplayScene(const HUDState &hs,
     canvas.fillRoundRect(rx0, 138, rw, 80, 8, cardBg);
     canvas.drawRoundRect(rx0, 138, rw, 80, 8, hudCol(COLOR_BORDER, ng));
     const char *latLbl = hudTr(
-        (hs.latG < -0.04f) ? STR_LEFT_G
-                           : ((hs.latG > 0.04f) ? STR_RIGHT_G : STR_LAT_G),
+        (dispLatG < -0.04f) ? STR_LEFT_G
+                            : ((dispLatG > 0.04f) ? STR_RIGHT_G : STR_LAT_G),
         lang);
     hudDrawAaText(canvas, hudPickFitFont(FONT_UI_LG, latLbl, 140), latLbl,
                   rx0 + 10, 148, latCol, cardBg, 0);
@@ -20479,8 +21820,8 @@ static void renderDisplayScene(const HUDState &hs,
     int lLat = (int)roundf(constrain(latMag / 1.5f, 0.0f, 1.0f) *
                            (float)(rw / 2 - 12));
     if (lLat > 0) {
-      canvas.fillRect(hs.latG >= 0.0f ? midLongX : (midLongX - lLat), 185, lLat,
-                      10, latCol);
+      canvas.fillRect(dispLatG >= 0.0f ? midLongX : (midLongX - lLat), 185,
+                      lLat, 10, latCol);
     }
     canvas.fillRect(midLongX - 1, 183, 2, 14, hudCol(COLOR_WHITE, ng));
     hudDrawAaText(canvas, FONT_UI_SUB, hudTr(STR_LEFT_15G, lang), rx0 + 10, 199,
@@ -21042,6 +22383,8 @@ static void commitImuOrientationLocked(const float newR[9], bool isCustom,
   S.imuMountYawDeg = 0.0f;
   S.imuYawLocked = false;
   s_lastSavedYawDeg = 0.0f;
+  s_poseFusion.resetYawSignCal(-1.0f);
+  s_lastSavedPoseYawSign = 0;
   if (optGyroBias) {
     S.imuGyroBiasX = constrain(optGyroBias[0], -0.25f, 0.25f);
     S.imuGyroBiasY = constrain(optGyroBias[1], -0.25f, 0.25f);
@@ -21534,6 +22877,7 @@ void renderDisplayFrame(const HUDState &hs, const HudDisplayNote &preNote) {
   renderDisplayScene(hs, preNote);
   renderHudToast(hs);
   drawHoldPreviewOverlay(hs);
+  drawLedTestOverlay(hs);
   s_canvasHasLiveFrame = true;
   pushCanvasToAmoled();
 }
@@ -21549,6 +22893,13 @@ static bool cancelSleepOrFaultBannerLocked() {
     showHudToast(S.uiLang == LANG_ES ? "AUTO-REPOSO CANCELADO"
                                      : "AUTO-SLEEP CANCELED",
                  COLOR_CYAN, 1100);
+    return true;
+  }
+  if (!S.faultBannerDismissed) {
+    S.faultBannerDismissed = true;
+    showHudToast(S.uiLang == LANG_ES ? "AVISO REINICIO CERRADO"
+                                     : "RESET NOTICE DISMISSED",
+                 COLOR_CYAN, 900);
     return true;
   }
   if (S.farFromTrackWarn && !S.farFromTrackDismissed && !S.menuOpen &&
@@ -21873,6 +23224,7 @@ void executeShortTap(uint8_t btnIdx) {
   }
   if (S.powerPhase == PHASE_BOOT) {
     S.powerPhase = PHASE_RUN;
+    S.faultBannerDismissed = true;
     AudioEngine::instance().enqueueTone(1650, 18, 0.18f, 1, 0, false);
     return;
   }
@@ -21915,6 +23267,22 @@ void executeShortTap(uint8_t btnIdx) {
     AudioEngine::instance().enqueueTone(1450, 18, 0.20f, 1, 0, false);
     return;
   }
+  if (S.alarmPopupVisible &&
+      (S.powerPhase == PHASE_RUN || S.powerPhase == PHASE_LOCK_FLASH) &&
+      !S.menuOpen && !S.bleOverlayOpen && !S.gpsDebugOpen && !S.recce.active &&
+      !S.timeslipOpen) {
+    S.alarmAckHash = S.alarmPopupHash;
+    S.alarmForceOpen = false;
+    S.alarmPopupVisible = false;
+    if (btnIdx == 0 && !S.friendsModeLocked) {
+      S.pitOverlayOpen = false;
+      S.driverTagEditOpen = false;
+      S.trackNameEditOpen = false;
+      S.activeView = 4;
+    }
+    AudioEngine::instance().enqueueTone(1450, 18, 0.20f, 1, 0, false);
+    return;
+  }
   if (S.friendsModeLocked) {
     if (btnIdx == 0) {
       if (!S.pitOverlayOpen) {
@@ -21949,7 +23317,7 @@ void executeShortTap(uint8_t btnIdx) {
             }
           }
           if (!isCreated) {
-            TrackSessionManager::instance().selectDriverLocked(S, created[0]);
+            hudSelectDriverUnifiedLocked(created[0]);
           }
           S.pitOverlayOpen = true;
           S.pitTab = PIT_TAB_DRIVERS;
@@ -22096,13 +23464,12 @@ void executeShortTap(uint8_t btnIdx) {
       } else if (S.pitTab == PIT_TAB_DRIVERS) {
         uint8_t idx =
             (uint8_t)constrain((int)S.pitFocusIdx, 0, MAX_DRIVER_PROFILES - 1);
-        TrackSessionManager::instance().selectDriverLocked(S, idx);
+        hudSelectDriverUnifiedLocked(idx);
         s_handoverPromptActive = false;
         s_handoverDismissed = true;
         s_pitRecapOpen = false;
         s_pitRecapLaps = 0;
         s_pitRecapBestSec = 0.0f;
-        TrackProEngine::instance().resetLapRun();
         char tMsg[36];
         snprintf(tMsg, sizeof(tMsg), "%s: %s",
                  hudTr(STR_DRIVER_SWITCHED, S.uiLang), S.drivers[idx].name);
@@ -22656,7 +24023,13 @@ void executeShortTap(uint8_t btnIdx) {
           }
           break;
         case SYS_IDX_LED_TEST:
-          S.ledTestTimerSec = 4.0f;
+#if HUD_LED_DRIVER_HD107S && HUD_LED_BENCH_DIAG_ON_BOOT
+          s_ledBenchDiagReq = true;
+          S.menuOpen = false;
+#else
+          S.ledTestTimerSec = 20.0f;
+          S.menuOpen = false;
+#endif
           break;
         }
       }
@@ -22883,7 +24256,8 @@ void executeLongHold(uint8_t btnIdx) {
     if (hudResolveStage(S).type != TYPE_RALLY || isHillClimbActive(S)) {
       showHudToast(hudTr(STR_HOLD_RECCE_NA, S.uiLang), COLOR_AMBER, 1000);
     } else {
-      if (S.runState == STATE_RUNNING) {
+      if (S.runState == STATE_RUNNING ||
+          S.runState == STATE_STAGING_COUNTDOWN) {
         stopActiveStageRunLocked(nullptr);
       }
       S.bleOverlayOpen = false;
@@ -22934,7 +24308,7 @@ static void setFriendsModeLocked(bool enable) {
       }
     }
     if (!curCreated) {
-      TrackSessionManager::instance().selectDriverLocked(S, created[0]);
+      hudSelectDriverUnifiedLocked(created[0]);
     }
     S.friendsOverlayTab = 0;
     S.friendsAutoTarePending = true;
@@ -22966,14 +24340,11 @@ static void setFriendsModeLocked(bool enable) {
 
 static void switchFriendsDriverLocked(uint8_t idx, bool closeOverlay) {
   idx = idx % MAX_DRIVER_PROFILES;
-  if (S.runState == STATE_RUNNING || S.runState == STATE_STAGING_COUNTDOWN) {
-    const bool discardJunk = hud_pure::shouldDiscardFriendsRun(
-        S.friendsStintLaps, S.friendsStintDistM, S.elapsedSec);
-    stopActiveStageRunLocked(nullptr, discardJunk);
-  }
-  TrackSessionManager::instance().selectDriverLocked(S, idx);
-  TrackProEngine::instance().clearDriverReference();
-  TrackProEngine::instance().resetLapRun();
+  const bool discardJunk =
+      (S.runState == STATE_RUNNING || S.runState == STATE_STAGING_COUNTDOWN) &&
+      hud_pure::shouldDiscardFriendsRun(S.friendsStintLaps, S.friendsStintDistM,
+                                        S.elapsedSec);
+  hudSelectDriverUnifiedLocked(idx, discardJunk);
   S.pitFocusIdx = (int8_t)idx;
   S.friendsStintLaps = 0;
   S.friendsStintBestSec = 0.0f;
@@ -23136,9 +24507,9 @@ void hudDispatchPhoneRemoteCmd(uint8_t opcode, uint8_t arg) {
     S.bleOverlayOpen = false;
     S.pitOverlayOpen = false;
     S.gpsDebugOpen = false;
-    if (S.stageIdx != 0)
-      selectStage(0);
-    S.freeStageType = TYPE_TRACK;
+    if (S.stageIdx != 0 || S.freeStageType != TYPE_TRACK || S.recce.active) {
+      hudSetFreeStageTypeLocked(TYPE_TRACK);
+    }
     S.activeView = 2;
     if (TrackSessionManager::instance().trackCount() == 0)
       TrackSessionManager::instance().requestRefreshTracks();
@@ -23150,23 +24521,14 @@ void hudDispatchPhoneRemoteCmd(uint8_t opcode, uint8_t arg) {
     if (S.friendsModeLocked) {
       switchFriendsDriverLocked(idx);
     } else {
-      TrackSessionManager::instance().selectDriverLocked(S, idx);
-      TrackProEngine::instance().clearDriverReference();
-      TrackProEngine::instance().resetLapRun();
+      hudSelectDriverUnifiedLocked(idx);
       showHudToast(S.drivers[idx].name, COLOR_AMBER, 1000);
     }
     TrackSessionManager::instance().requestSaveDriversAndNvs();
     break;
   }
   case PHN_CMD_TOGGLE_REVERSE:
-    S.trackReverseDir = !S.trackReverseDir;
-    TrackProEngine::instance().resetLapRun();
-    showHudToast(
-        S.trackReverseDir
-            ? (S.uiLang == LANG_ES ? "SENTIDO: INVERSO (180°)"
-                                   : "TRACK DIR: REVERSE (180°)")
-            : (S.uiLang == LANG_ES ? "SENTIDO: NORMAL" : "TRACK DIR: FORWARD"),
-        S.trackReverseDir ? COLOR_PURPLE : COLOR_EMERALD, 1100);
+    hudToggleTrackReverseDirLocked(false);
     break;
   case PHN_CMD_CYCLE_GNSS_RATE: {
     const GnssRateMode nextRm =
@@ -23380,6 +24742,7 @@ void checkHardwareButtons() {
 static void handleTouchPointLocked(int16_t tx, int16_t ty) {
   if (S.powerPhase == PHASE_BOOT) {
     S.powerPhase = PHASE_RUN;
+    S.faultBannerDismissed = true;
     AudioEngine::instance().enqueueTone(1650, 18, 0.18f, 1, 0, false);
     return;
   }
@@ -23409,6 +24772,23 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
   if (s_pitRecapOpen) {
     s_pitRecapOpen = false;
     s_pitRecapDismissed = true;
+    AudioEngine::instance().enqueueTone(1450, 18, 0.20f, 1, 0, false);
+    return;
+  }
+  if (S.alarmPopupVisible &&
+      (S.powerPhase == PHASE_RUN || S.powerPhase == PHASE_LOCK_FLASH) &&
+      !S.menuOpen && !S.bleOverlayOpen && !S.gpsDebugOpen && !S.recce.active &&
+      !S.timeslipOpen) {
+    S.alarmAckHash = S.alarmPopupHash;
+    S.alarmForceOpen = false;
+    S.alarmPopupVisible = false;
+    if (!S.friendsModeLocked && ty >= 314 && ty <= 386 && tx >= 36 &&
+        tx <= 290) {
+      S.pitOverlayOpen = false;
+      S.driverTagEditOpen = false;
+      S.trackNameEditOpen = false;
+      S.activeView = 4;
+    }
     AudioEngine::instance().enqueueTone(1450, 18, 0.20f, 1, 0, false);
     return;
   }
@@ -23488,7 +24868,7 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
       }
     }
     if (!curCreated) {
-      TrackSessionManager::instance().selectDriverLocked(S, created[0]);
+      hudSelectDriverUnifiedLocked(created[0]);
     }
     S.pitOverlayOpen = true;
     S.pitTab = PIT_TAB_DRIVERS;
@@ -23664,28 +25044,12 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
     }
     return;
   }
-  if (S.alarmPopupVisible &&
-      (S.powerPhase == PHASE_RUN || S.powerPhase == PHASE_LOCK_FLASH) &&
-      !S.menuOpen && !S.bleOverlayOpen && !S.recce.active && !S.timeslipOpen) {
-    if (ty >= 314 && ty <= 386) {
-      S.alarmAckHash = S.alarmPopupHash;
-      S.alarmForceOpen = false;
-      S.alarmPopupVisible = false;
-      if (tx >= 36 && tx <= 290) {
-        S.pitOverlayOpen = false;
-        S.driverTagEditOpen = false;
-        S.trackNameEditOpen = false;
-        S.activeView = 4;
-      }
-    } else {
-      S.alarmAckHash = S.alarmPopupHash;
-      S.alarmForceOpen = false;
-      S.alarmPopupVisible = false;
-    }
-    return;
-  }
   if (S.pitOverlayOpen) {
     if (ty <= 42) {
+      s_delRecceConfirmUntilMs = 0;
+      s_delRecceConfirmIdx = -1;
+      s_trackActionConfirmUntilMs = 0;
+      s_pitLapsClearConfirmUntilMs = 0;
       if (tx >= 500) {
         S.driverTagEditOpen = false;
         S.trackNameEditOpen = false;
@@ -23716,18 +25080,35 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
         const uint8_t maxScr =
             (s_stintLapCount > 6U) ? (s_stintLapCount - 6U) : 0U;
         if (tx < 156) {
+          s_pitLapsClearConfirmUntilMs = 0;
           s_stintLapScroll =
               (s_stintLapScroll >= 4U) ? (s_stintLapScroll - 4U) : 0U;
           AudioEngine::instance().enqueueTone(1550, 16, 0.18f, 1, 0, false);
         } else if (tx >= 304 && tx < 454) {
+          s_pitLapsClearConfirmUntilMs = 0;
           s_stintLapScroll = min<uint8_t>(maxScr, s_stintLapScroll + 4U);
           AudioEngine::instance().enqueueTone(1550, 16, 0.18f, 1, 0, false);
         } else if (tx >= 454) {
-          clearStintLapHistory();
-          AudioEngine::instance().enqueueTone(1150, 22, 0.22f, 1, 0, false);
-          showHudToast(S.uiLang == LANG_ES ? "HISTORIAL VUELTAS BORRADO"
-                                           : "STINT LAP TABLE CLEARED",
-                       hudCol(COLOR_AMBER), 1000);
+          if (s_stintLapCount == 0U) {
+            s_pitLapsClearConfirmUntilMs = 0;
+          } else {
+            const uint32_t nowMs = millis();
+            if (s_pitLapsClearConfirmUntilMs == 0 ||
+                (int32_t)(nowMs - s_pitLapsClearConfirmUntilMs) >= 0) {
+              s_pitLapsClearConfirmUntilMs = nowMs + 3800UL;
+              AudioEngine::instance().enqueueTone(920, 36, 0.30f, 2, 24, false);
+              showHudToast(S.uiLang == LANG_ES ? "TOCA OTRA VEZ PARA BORRAR"
+                                               : "TAP AGAIN TO CLEAR LAPS",
+                           COLOR_RED, 2000);
+            } else {
+              s_pitLapsClearConfirmUntilMs = 0;
+              clearStintLapHistory();
+              AudioEngine::instance().enqueueTone(1150, 22, 0.22f, 1, 0, false);
+              showHudToast(S.uiLang == LANG_ES ? "HISTORIAL VUELTAS BORRADO"
+                                               : "STINT LAP TABLE CLEARED",
+                           hudCol(COLOR_AMBER), 1000);
+            }
+          }
         }
       }
       return;
@@ -23790,13 +25171,12 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
         uint8_t idx = (uint8_t)min((int)(MAX_DRIVER_PROFILES - 1),
                                    drvPage * 8 + row * 2 + col);
         S.pitFocusIdx = idx;
-        TrackSessionManager::instance().selectDriverLocked(S, idx);
+        hudSelectDriverUnifiedLocked(idx);
         s_handoverPromptActive = false;
         s_handoverDismissed = true;
         s_pitRecapOpen = false;
         s_pitRecapLaps = 0;
         s_pitRecapBestSec = 0.0f;
-        TrackProEngine::instance().resetLapRun();
         char tMsg[36];
         snprintf(tMsg, sizeof(tMsg), "%s: %s",
                  hudTr(STR_DRIVER_SWITCHED, S.uiLang), S.drivers[idx].name);
@@ -23846,8 +25226,6 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
       const int totalPages = max(1, (int)((nFlt + 5) / 6));
       const int curPage =
           (nFlt > 0) ? constrain((int)S.pitFocusIdx / 6, 0, totalPages - 1) : 0;
-      static uint32_t s_delRecceConfirmUntilMs = 0;
-      static int16_t s_delRecceConfirmIdx = -1;
 
       // 2-Row Large Category Filter Buttons (y=41..132)
       if (ty >= 41 && ty <= 132) {
@@ -23860,6 +25238,8 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
         S.pitTrackFilter = (uint8_t)newFlt;
         S.pitFocusIdx = 0;
         s_delRecceConfirmUntilMs = 0;
+        s_delRecceConfirmIdx = -1;
+        s_trackActionConfirmUntilMs = 0;
         AudioEngine::instance().enqueueTone(1550, 14, 0.16f, 1, 0, false);
         if (newFlt == 6) {
           re.requestRefreshSavedList();
@@ -23874,6 +25254,8 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
         if (pos < (int)nFlt) {
           S.pitFocusIdx = (int8_t)pos;
           s_delRecceConfirmUntilMs = 0;
+          s_delRecceConfirmIdx = -1;
+          s_trackActionConfirmUntilMs = 0;
           if (isRecceSub) {
             bool itemIsStage = false;
             int16_t itemIdx = -1;
@@ -23895,6 +25277,7 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
       }
       // Pagination & Reverse-Direction Strip (y=326..377)
       if (ty >= 326 && ty <= 377) {
+        s_trackActionConfirmUntilMs = 0;
         if (tx < 136 && totalPages > 1) {
           int prevPage = (curPage - 1 + totalPages) % totalPages;
           S.pitFocusIdx = (int8_t)(prevPage * 6);
@@ -23902,17 +25285,7 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
           if (isRecceSub) {
             re.reverseStageNotes();
           } else {
-            S.trackReverseDir = !S.trackReverseDir;
-            TrackProEngine::instance().resetLapRun();
-            AudioEngine::instance().enqueueTone(S.trackReverseDir ? 1350 : 1750,
-                                                24, 0.22f, 1, 0, false);
-            showHudToast(
-                S.trackReverseDir
-                    ? (S.uiLang == LANG_ES ? "SENTIDO: INVERSO (180°)"
-                                           : "TRACK DIR: REVERSE (180°)")
-                    : (S.uiLang == LANG_ES ? "SENTIDO: NORMAL"
-                                           : "TRACK DIR: FORWARD"),
-                S.trackReverseDir ? COLOR_PURPLE : COLOR_EMERALD, 1200);
+            hudToggleTrackReverseDirLocked(true);
           }
         } else if (tx > 468 && totalPages > 1) {
           int nextPage = (curPage + 1) % totalPages;
@@ -23923,6 +25296,10 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
       if (ty >= 378) {
         if (isRecceSub) {
           if (tx < 202) {
+            if (S.runState == STATE_RUNNING ||
+                S.runState == STATE_STAGING_COUNTDOWN) {
+              stopActiveStageRunLocked(nullptr);
+            }
             S.pitOverlayOpen = false;
             S.stageIdx = 0;
             S.freeStageType = TYPE_RALLY;
@@ -23932,7 +25309,8 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
               int pos = constrain((int)S.pitFocusIdx, 0, (int)nFlt - 1);
               uint32_t nowMs = millis();
               if (s_delRecceConfirmIdx == pos &&
-                  nowMs < s_delRecceConfirmUntilMs) {
+                  s_delRecceConfirmUntilMs != 0 &&
+                  (int32_t)(nowMs - s_delRecceConfirmUntilMs) < 0) {
                 s_delRecceConfirmUntilMs = 0;
                 s_delRecceConfirmIdx = -1;
                 bool itemIsStage = false;
@@ -23955,12 +25333,18 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
               } else {
                 s_delRecceConfirmIdx = pos;
                 s_delRecceConfirmUntilMs = nowMs + 3500UL;
+                AudioEngine::instance().enqueueTone(920, 36, 0.30f, 2, 24,
+                                                    false);
                 showHudToast(S.uiLang == LANG_ES ? "TOCA OTRA VEZ PARA BORRAR"
                                                  : "TAP AGAIN TO DELETE",
                              COLOR_RED, 2000);
               }
             }
           } else {
+            if (S.runState == STATE_RUNNING ||
+                S.runState == STATE_STAGING_COUNTDOWN) {
+              stopActiveStageRunLocked(nullptr);
+            }
             S.pitOverlayOpen = false;
             S.stageIdx = 0;
             S.freeStageType = TYPE_RALLY;
@@ -23968,6 +25352,7 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
             re.enterRecce();
           }
         } else if (tx < 300) {
+          s_trackActionConfirmUntilMs = 0;
           if (S.gpsFixOk || S.demoSimOn) {
             tm.beginTrackNameKeyboardLocked(S, S.freeStageType == TYPE_RALLY);
           } else {
@@ -23976,19 +25361,36 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
           }
         } else {
           const TrackGateSpec actDelSpec = tm.getActiveTrack();
-          if (actDelSpec.isCustom ||
-              (actDelSpec.seriesMask & TRACK_CAT_CUSTOM) != 0 ||
-              strncmp(S.activeTrackId, "CUST", 4) == 0) {
-            tm.requestDeleteCustomTrack(S.activeTrackId);
-            showHudToast(S.uiLang == LANG_ES ? "BORRANDO PERS..."
-                                             : "DELETING CUSTOM...",
-                         COLOR_RED, 1100);
+          const bool isCustActive =
+              actDelSpec.isCustom ||
+              ((actDelSpec.seriesMask & TRACK_CAT_CUSTOM) != 0) ||
+              (strncmp(S.activeTrackId, "CUST", 4) == 0);
+          const uint32_t nowMs = millis();
+          if (s_trackActionConfirmUntilMs == 0 ||
+              (int32_t)(nowMs - s_trackActionConfirmUntilMs) >= 0) {
+            s_trackActionConfirmUntilMs = nowMs + 3800UL;
+            AudioEngine::instance().enqueueTone(920, 36, 0.30f, 2, 24, false);
+            showHudToast(
+                isCustActive
+                    ? (S.uiLang == LANG_ES ? "TOCA OTRA VEZ PARA BORRAR"
+                                           : "TAP AGAIN TO DELETE TRACK")
+                    : (S.uiLang == LANG_ES ? "TOCA OTRA VEZ PARA RESETEAR"
+                                           : "TAP AGAIN TO RESET BESTS"),
+                COLOR_RED, 2000);
           } else {
-            tm.resetSessionOverallBestsLocked(S);
-            clearStintLapHistory();
-            TrackProEngine::instance().resetLapRun();
-            showHudToast(hudTr(STR_TOAST_BESTS_CLR, S.uiLang), COLOR_AMBER,
-                         1100);
+            s_trackActionConfirmUntilMs = 0;
+            if (isCustActive) {
+              tm.requestDeleteCustomTrack(S.activeTrackId);
+              showHudToast(S.uiLang == LANG_ES ? "BORRANDO PERS..."
+                                               : "DELETING CUSTOM...",
+                           COLOR_RED, 1100);
+            } else {
+              tm.resetSessionOverallBestsLocked(S);
+              clearStintLapHistory();
+              TrackProEngine::instance().resetLapRun();
+              showHudToast(hudTr(STR_TOAST_BESTS_CLR, S.uiLang), COLOR_AMBER,
+                           1100);
+            }
           }
         }
         return;
@@ -23999,7 +25401,7 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
           return;
         const uint32_t nowMs = millis();
         if (s_emptyDataConfirmUntilMs == 0 ||
-            nowMs >= s_emptyDataConfirmUntilMs) {
+            (int32_t)(nowMs - s_emptyDataConfirmUntilMs) >= 0) {
           s_emptyDataConfirmUntilMs = nowMs + 4000UL;
           AudioEngine::instance().enqueueTone(920, 36, 0.30f, 2, 24, false);
           showHudToast(S.uiLang == LANG_ES ? "TOCA OTRA VEZ PARA VACIAR DATOS"
@@ -24335,17 +25737,7 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
           } else if (tx < 438) {
             openPitFromMap(PIT_TAB_DRIVERS);
           } else {
-            S.trackReverseDir = !S.trackReverseDir;
-            TrackProEngine::instance().resetLapRun();
-            AudioEngine::instance().enqueueTone(S.trackReverseDir ? 1350 : 1750,
-                                                24, 0.22f, 1, 0, false);
-            showHudToast(
-                S.trackReverseDir
-                    ? (S.uiLang == LANG_ES ? "SENTIDO: INVERSO (180°)"
-                                           : "TRACK DIR: REVERSE (180°)")
-                    : (S.uiLang == LANG_ES ? "SENTIDO: NORMAL"
-                                           : "TRACK DIR: FORWARD"),
-                S.trackReverseDir ? COLOR_PURPLE : COLOR_EMERALD, 1200);
+            hudToggleTrackReverseDirLocked(true);
           }
           return;
         }
@@ -24560,22 +25952,6 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
     return;
   }
 
-  if (S.alarmPopupVisible && S.powerPhase == PHASE_RUN) {
-    if (ty >= 314 && ty <= 386) {
-      S.alarmAckHash = S.alarmPopupHash;
-      S.alarmForceOpen = false;
-      S.alarmPopupVisible = false;
-      if (tx < 300) {
-        S.activeView = 4;
-      }
-    } else {
-      S.alarmAckHash = S.alarmPopupHash;
-      S.alarmForceOpen = false;
-      S.alarmPopupVisible = false;
-    }
-    return;
-  }
-
   if (S.activeView <= 3 && S.alarmPopupHash != 0) {
     int cx = 0, cy = 0, cw = 0, ch = 0;
     getSensorCueRect(S.activeView, cx, cy, cw, ch);
@@ -24745,16 +26121,7 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
       } else if (tx < 326) {
         openPitTab(PIT_TAB_DRIVERS);
       } else if (tx < 424) {
-        S.trackReverseDir = !S.trackReverseDir;
-        TrackProEngine::instance().resetLapRun();
-        AudioEngine::instance().enqueueTone(S.trackReverseDir ? 1350 : 1750, 24,
-                                            0.22f, 1, 0, false);
-        showHudToast(S.trackReverseDir
-                         ? (S.uiLang == LANG_ES ? "SENTIDO: INVERSO (180°)"
-                                                : "TRACK DIR: REVERSE (180°)")
-                         : (S.uiLang == LANG_ES ? "SENTIDO: NORMAL"
-                                                : "TRACK DIR: FORWARD"),
-                     S.trackReverseDir ? COLOR_PURPLE : COLOR_EMERALD, 1200);
+        hudToggleTrackReverseDirLocked(true);
       } else {
         S.menuOpen = true;
         S.menuTab = TAB_VEHICLE;
@@ -24839,6 +26206,17 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
     return;
   }
 
+  // Rally Repeat Last Pacenote Tap Zone (View 0 center-header or View 2
+  // left severity tile) — placed above header speed-lock so driver can replay
+  // notes while moving
+  if (curSt.type == TYPE_RALLY && !isHillClimbActive(S, curSt) &&
+      ((S.activeView == 0 && ty >= 14 && ty <= 76 && tx >= 185 && tx < 400) ||
+       (S.activeView == 2 && !hudUseView2TrackMap(S, curSt) && ty >= 12 &&
+        ty <= 318 && tx < 300))) {
+    hudRepeatLastPacenoteLocked();
+    return;
+  }
+
   // Top Header interactive zones (Views 0, 1, 2) — Speed-Locked > 10 km/h
   if (ty < 76) {
     if (hudBlockUnsafeWhileDrivingLocked()) {
@@ -24881,7 +26259,7 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
   // Climb)
   if (ty >= 418 && tx >= 200 && tx <= 400 && curSt.type == TYPE_RALLY &&
       !isHillClimbActive(S, curSt)) {
-    if (S.runState == STATE_RUNNING) {
+    if (S.runState == STATE_RUNNING || S.runState == STATE_STAGING_COUNTDOWN) {
       stopActiveStageRunLocked(nullptr);
     }
     RecceEngine::instance().enterRecce();
@@ -24895,16 +26273,6 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
     showHudToast(S.track.pitLimiterOn ? "PIT LIMITER ON (60)"
                                       : "PIT LIMITER OFF",
                  hudCol(COLOR_CYAN), 1000);
-    return;
-  }
-
-  // Rally Repeat Last Pacenote Tap Zone (View 0 center-header or View 2
-  // left severity tile)
-  if (curSt.type == TYPE_RALLY && !isHillClimbActive(S, curSt) &&
-      ((S.activeView == 0 && ty >= 14 && ty <= 76 && tx >= 185 && tx < 400) ||
-       (S.activeView == 2 && !hudUseView2TrackMap(S, curSt) && ty >= 12 &&
-        ty <= 318 && tx < 300))) {
-    hudRepeatLastPacenoteLocked();
     return;
   }
 
@@ -25046,7 +26414,8 @@ static void handleTouchSwipeLocked(int16_t dx, int16_t dy, int16_t startX,
       } else if (!S.recce.active && S.runState != STATE_STAGING_COUNTDOWN &&
                  startY >= 310) {
         if (hudResolveStage(S).type == TYPE_RALLY && !isHillClimbActive(S)) {
-          if (S.runState == STATE_RUNNING) {
+          if (S.runState == STATE_RUNNING ||
+              S.runState == STATE_STAGING_COUNTDOWN) {
             stopActiveStageRunLocked(nullptr);
           }
           S.bleOverlayOpen = false;
@@ -25566,7 +26935,8 @@ static void stepFingerDragAnimLocked(float dtSec) {
       AudioEngine::instance().enqueueTone(1250, 20, 0.20f, 1, 0, false);
       break;
     case FDRAG_RECCE_PULL_UP:
-      if (S.runState == STATE_RUNNING) {
+      if (S.runState == STATE_RUNNING ||
+          S.runState == STATE_STAGING_COUNTDOWN) {
         stopActiveStageRunLocked(nullptr);
       }
       S.bleOverlayOpen = false;
@@ -25953,6 +27323,8 @@ void pollTouchInput() {
     gotI2cSample = true;
     if (amoled.hasTouch()) {
       uint8_t pts = amoled.getPoint(&rawX, &rawY, 1);
+      const bool timedOutNow =
+          (s_renderSnapPtr && s_renderSnapPtr->screenTimedOut);
       if (pts > 0 && rawX >= -60 && rawX <= SCREEN_WIDTH + 60 && rawY >= -60 &&
           rawY <= SCREEN_HEIGHT + 60) {
         touched = true;
@@ -25961,6 +27333,10 @@ void pollTouchInput() {
         applyTouchCalibration(rawX, rawY, tx, ty);
         s_lastCalTouchX = tx;
         s_lastCalTouchY = ty;
+      } else if (pts > 0 && timedOutNow) {
+        touched = true;
+        tx = SCREEN_WIDTH / 2;
+        ty = SCREEN_HEIGHT / 2;
       }
     }
     xSemaphoreGive(xWireMutex);
@@ -26499,6 +27875,54 @@ void pollTouchInput() {
   }
 }
 
+// Core 1 idle-gated background task for LittleFS exports/backups.
+// Modest 6144 B stack avoids starving internal DRAM shared with NimBLE/DMA/USB.
+static void core1FsBgTask(void * /*arg*/) {
+  for (;;) {
+    if (s_sleepPhaseFlag.load(std::memory_order_acquire) ||
+        S.powerPhase == PHASE_SLEEP) {
+      s_fsBgParked.store(true, std::memory_order_release);
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+    s_fsBgParked.store(false, std::memory_order_release);
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+
+    if (s_sleepPhaseFlag.load(std::memory_order_acquire) ||
+        S.powerPhase == PHASE_SLEEP) {
+      s_fsBgParked.store(true, std::memory_order_release);
+      continue;
+    }
+    if (!S.littleFsOk)
+      continue;
+
+    RunState rs = STATE_IDLE;
+    float spd = 0.0f;
+    if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+      rs = S.runState;
+      spd = S.speedKph;
+      xSemaphoreGive(xDataMutex);
+    } else {
+      continue;
+    }
+    if (rs == STATE_RUNNING || rs == STATE_STAGING_COUNTDOWN || spd > 10.0f) {
+      continue;
+    }
+
+    if (RecceEngine::instance().consumePendingExport()) {
+      RecceEngine::instance().exportAllFormatsToSd(&s_sleepPhaseFlag);
+    }
+    if (!s_sleepPhaseFlag.load(std::memory_order_acquire)) {
+      RecceEngine::instance().processPendingFsOps(&s_sleepPhaseFlag);
+    }
+    if (!s_sleepPhaseFlag.load(std::memory_order_acquire) &&
+        s_backupCfgFsReq.exchange(false, std::memory_order_acq_rel)) {
+      (void)saveCalibrationBackupToLittleFs(true);
+    }
+    vTaskDelay(1);
+  }
+}
+
 // ============================================================================
 // SYSTEM SETUP
 // ============================================================================
@@ -26658,8 +28082,17 @@ void setup() {
       showHudToast(S.uiLang == LANG_ES ? "CAL RESTAURADA DE FLASH"
                                        : "CAL RESTORED FROM FLASH",
                    COLOR_EMERALD, 2000);
-    } else if (!LittleFS.exists(kConfigBackupPath)) {
-      s_backupCfgFsReq = true;
+    } else {
+      if (xSdMutex && xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+        hudLittleFsRecoverTmpIfDestMissingLocked(kConfigBackupPath);
+        const bool bkExists = LittleFS.exists(kConfigBackupPath);
+        xSemaphoreGive(xSdMutex);
+        if (!bkExists) {
+          s_backupCfgFsReq.store(true, std::memory_order_release);
+        }
+      } else if (!LittleFS.exists(kConfigBackupPath)) {
+        s_backupCfgFsReq.store(true, std::memory_order_release);
+      }
     }
   }
   S.sdOk = false;
@@ -26678,14 +28111,20 @@ void setup() {
 #if HUD_LED_DRIVER_HD107S
   const bool ledOk = ledBus.begin(PIN_LED_DATA, leds, TOTAL_LEDS, PIN_LED_CLK);
   ledBus.setBrightness(255);
-  ledBus.clear(true);
+  if (!s_wakeHoldCompleted) {
+    ledBus.clear(true);
+    delay(2);
+    ledBus.clear(true);
+  }
   Serial.printf("[LED] HD107S SPI2 init=%d err=%d data=%d clk=%d tx=%lu\n",
                 ledOk ? 1 : 0, ledBus.lastInitErr(), PIN_LED_DATA, PIN_LED_CLK,
                 (unsigned long)ledBus.txCount());
 #else
   ledBus.begin(PIN_LED_DATA, leds, TOTAL_LEDS);
   ledBus.setBrightness(255);
-  ledBus.clear(true);
+  if (!s_wakeHoldCompleted) {
+    ledBus.clear(true);
+  }
   gpio_set_drive_capability((gpio_num_t)PIN_LED_DATA, GPIO_DRIVE_CAP_0);
 #endif
 
@@ -26711,8 +28150,10 @@ void setup() {
   // peripherals.
   static const uint8_t kUnusedHarnessPins[] = {2, 3, 4, 45, 46};
   for (uint8_t p : kUnusedHarnessPins) {
+    if (p == PIN_LED_DATA)
+      continue;
 #if HUD_LED_DRIVER_HD107S
-    if (p == PIN_LED_CLK || p == PIN_LED_DATA)
+    if (p == PIN_LED_CLK)
       continue;
 #endif
     pinMode(p, INPUT_PULLDOWN);
@@ -26722,10 +28163,14 @@ void setup() {
 
   // 9. Bosch BMI088 IMU @ 200Hz polling (400Hz internal ODR, +-12G /
   // 1000dps)
+  s_bmiAccelAddr = 0x18;
+  s_bmiGyroAddr = 0x68;
   bmi = new Bmi088(Wire, 0x18, 0x68);
   int bmiStatus = bmi ? bmi->begin() : -1;
   if (bmiStatus < 0) {
     delete bmi;
+    s_bmiAccelAddr = 0x19;
+    s_bmiGyroAddr = 0x69;
     bmi = new Bmi088(Wire, 0x19, 0x69);
     bmiStatus = bmi ? bmi->begin() : -1;
   }
@@ -26801,6 +28246,8 @@ void setup() {
   esp_task_wdt_add(nullptr);
   xTaskCreatePinnedToCore(sensorTelemetryTask, "Sensor200Hz", 12288, nullptr, 2,
                           &hSensorTask, 0);
+  xTaskCreatePinnedToCore(core1FsBgTask, "FsBgCore1", 6144, nullptr,
+                          tskIDLE_PRIORITY, &hCore1FsBgTask, 1);
   esp_task_wdt_reset();
   esp_ota_mark_app_valid_cancel_rollback();
 
@@ -26815,7 +28262,14 @@ void setup() {
       (int)S.vbusPresent, (int)S.battPresent, S.battV, S.battRawPinV,
       (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
       (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-}
+
+Serial.printf("[LED] DATA=GPIO%d CLK=GPIO%d ready=%d initErr=%d txErr=%d tx=%lu\n",
+              PIN_LED_DATA, PIN_LED_CLK,
+              ledBus.isReady(), ledBus.lastInitErr(),
+              ledBus.lastTxErr(), (unsigned long)ledBus.txCount());
+Serial.println("[LED] Diag cmds: 'X STAT', 'X LED_PIN_TEST', 'X LED_BITBANG', 'X LED_WALK', 'X LED_WALK 0', 'X LED_OFF'");
+
+    }
 
 // ============================================================================
 // CORE 1 MAIN UI, TOUCH & LED LOOP (~60Hz)
@@ -26922,7 +28376,8 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
       ((s.greenGoFlash && nowMs < s.greenGoExpireMs) ? (1U << 17) : 0U) |
       (s.clapFlashActive ? (1U << 18) : 0U) | (s.isLogging ? (1U << 19) : 0U) |
       (s.sdOk ? (1U << 20) : 0U) | (s.littleFsOk ? (1U << 21) : 0U) |
-      (s.imuOnline ? (1U << 22) : 0U) | (s.ubloxOnline ? (1U << 23) : 0U));
+      (s.imuOnline ? (1U << 22) : 0U) | (s.ubloxOnline ? (1U << 23) : 0U) |
+      (DragTimer::instance().isRedFoulFlashActive(nowMs) ? (1U << 24) : 0U));
   mix(s.alarmPopupHash ^ ((uint32_t)s.sensorValidMask << 16));
   mix(((uint32_t)s.evPresetIdx) | ((uint32_t)s.evTelemetrySource << 4) |
       ((uint32_t)s.evSideLedStyle << 8) | ((uint32_t)s.obdEvProfile << 12) |
@@ -26966,10 +28421,12 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
   if (!s.menuOpen && s.activeView <= 1 && curVisStType == TYPE_TRACK &&
       (s.gpsFixOk || s.drActive || s.demoSimOn) &&
       TrackSessionManager::instance().activeShapeCount() >= 2) {
+    const double hLat = (s.poseFusedOk && !s.demoSimOn) ? s.fusedLat : s.gpsLat;
+    const double hLon = (s.poseFusedOk && !s.demoSimOn) ? s.fusedLon : s.gpsLon;
     mix(TrackSessionManager::instance().activeShapeRevision() ^
         (s.track.inPitLane ? 0x40000000U : 0U));
-    mix((uint32_t)llround(s.gpsLat * 200000.0));
-    mix((uint32_t)llround(s.gpsLon * 200000.0));
+    mix((uint32_t)llround(hLat * 1000000.0));
+    mix((uint32_t)llround(hLon * 1000000.0));
   }
   if ((s.activeView == 2 && hudUseView2TrackMap(s, hudResolveStage(s))) ||
       (s.menuOpen && s.menuTab == TAB_STAGES &&
@@ -27178,6 +28635,41 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
   if (getHudSevereAlertSnapshot(nowMs, sevKey)) {
     mix(0x5E5E0001UL ^ sevKey.seq ^ ((uint32_t)(nowMs / 50UL) << 8));
   }
+  const uint32_t holdKey =
+      (s.activeHoldBtn >= 0)
+          ? (0x484F0000UL |
+             ((uint32_t)(uint8_t)(s.activeHoldBtn + 1) << 24) |
+             ((uint32_t)(s.activeHoldElapsedMs / 35UL) & 0xFFFFUL))
+          : 0x484F0000UL;
+  mix(holdKey);
+  const uint32_t uiTimerMask =
+      ((s_emptyDataConfirmUntilMs != 0 &&
+        (int32_t)(nowMs - s_emptyDataConfirmUntilMs) < 0)
+           ? (1U << 0)
+           : 0U) |
+      ((s_delRecceConfirmUntilMs != 0 &&
+        (int32_t)(nowMs - s_delRecceConfirmUntilMs) < 0)
+           ? (1U << 1)
+           : 0U) |
+      ((s_trackActionConfirmUntilMs != 0 &&
+        (int32_t)(nowMs - s_trackActionConfirmUntilMs) < 0)
+           ? (1U << 2)
+           : 0U) |
+      ((s_pitLapsClearConfirmUntilMs != 0 &&
+        (int32_t)(nowMs - s_pitLapsClearConfirmUntilMs) < 0)
+           ? (1U << 3)
+           : 0U) |
+      (RecceEngine::instance().isNoteDelArmed(nowMs) ? (1U << 4) : 0U) |
+      ((s.track.lapHoldSec > 0.0f) ? (1U << 5) : 0U) |
+      ((s.track.overallBadgeTimerSec > 0.0f) ? (1U << 6) : 0U) |
+      (s.storageFullWarn ? (1U << 7) : 0U) |
+      (((uint32_t)s.track.lapHoldKind & 0x07U) << 8) |
+      (((uint32_t)s.track.lapHoldNo & 0xFFU) << 11) |
+      ((s.ignSleepActive
+            ? (uint32_t)constrain((int)ceilf(s.ignSleepRemSec), 0, 63)
+            : 0U)
+       << 19);
+  mix(0xC04F0000UL ^ uiTimerMask);
   return h;
 }
 
@@ -27207,6 +28699,124 @@ __attribute__((noinline)) static bool testRoadEdgeLimitsSelfTest() {
          evRight.signedLatM > 4.5f && fabsf(evLeft.excessM - 1.0f) <= 0.35f &&
          evRight.excessM <= -1.5f && enStrict && enStd && !enOff &&
          (evLeft.excessM > mStrict) && !(evLeft.excessM > mStd);
+}
+
+__attribute__((noinline)) static bool testTrackFusionAndTimingSelfTest() {
+  // 1. Inertial lateral G helper polarity & NaN guard
+  if (fabsf(hud_pure::inertialLatG(0.85f) + 0.85f) > 1e-4f ||
+      fabsf(hud_pure::inertialLatG(-0.85f) - 0.85f) > 1e-4f ||
+      hud_pure::inertialLatG(0.0f) != 0.0f ||
+      hud_pure::inertialLatG(NAN) != 0.0f) {
+    return false;
+  }
+
+  // 2. Heap-allocated 200 Hz TrackPoseFusion2D hairpin + 2.5s HDOP=6 tangent
+  //    overshoot test (keeps loopTask stack lean)
+  hud_pure::TrackPoseFusion2D *pf = (hud_pure::TrackPoseFusion2D *)ps_calloc(
+      1, sizeof(hud_pure::TrackPoseFusion2D));
+  if (!pf)
+    pf = (hud_pure::TrackPoseFusion2D *)calloc(
+        1, sizeof(hud_pure::TrackPoseFusion2D));
+  if (!pf)
+    return false;
+
+  const double lat0 = 43.479500, lon0 = -3.795500;
+  const double kD2R = 0.01745329251994329577;
+  const double lonSc = 111320.0 * cos(lat0 * kD2R);
+  const double latSc = 111132.0;
+  double tLat = lat0, tLon = lon0;
+  float tHead = 0.0f;
+  const float spd = 16.0f; // 57.6 km/h
+  const float dt = 0.005f;
+  pf->resetYawSignCal(-1.0f);
+  pf->updateGnss(tLat, tLon, tHead, spd, 1.1f, 0.0f, 1.1f);
+
+  float maxHairpinErrM = 0.0f;
+  for (int i = 1; i <= 500; ++i) {
+    // 0.5s straight North, then 2.0s tight 45 deg/s right-hand hairpin
+    const float turnDps = (i > 100) ? 45.0f : 0.0f;
+    const float kinLatG =
+        (spd * (turnDps * (float)kD2R)) / 9.80665f; // +Y right turn
+    const float dH = turnDps * dt;
+    const float midR = (float)((tHead + 0.5f * dH) * kD2R);
+    tLat += (double)(spd * dt * cosf(midR)) / latSc;
+    tLon += (double)(spd * dt * sinf(midR)) / lonSc;
+    tHead = hud_pure::TrackPoseFusion2D::wrap360(tHead + dH);
+
+    pf->predict(spd, -turnDps, dt, true, kinLatG);
+
+    if ((i % 20) == 0) {
+      if (i <= 100) {
+        pf->updateGnss(tLat, tLon, tHead, spd, 1.1f, 0.0f, 1.1f);
+      } else {
+        // Inject 2.0s sustained HDOP=6.2 cornering tangent overshoot (going
+        // straight North off the outside of the right hairpin!)
+        const double straightLat =
+            lat0 + (double)(spd * ((float)i * dt)) / latSc;
+        pf->updateGnss(straightLat, lon0, 0.0f, spd, 4.8f, 0.0f, 6.2f);
+      }
+    }
+    if (i > 100) {
+      const float eE = (float)((pf->fusedLon - tLon) * lonSc);
+      const float eN = (float)((pf->fusedLat - tLat) * latSc);
+      const float errM = hypotf(eE, eN);
+      if (errM > maxHairpinErrM)
+        maxHairpinErrM = errM;
+    }
+  }
+  const bool poseOk = pf->yawSignLocked && (pf->yawSign < 0.0f) &&
+                      (maxHairpinErrM < 0.85f) && !pf->isTrackLimitSettled();
+  free(pf);
+  if (!poseOk)
+    return false;
+
+  // 3. Pit-exit upstream of S/F + adaptive lateral gate margin
+  const hud_pure::TrackSurfaceClass onMain =
+      hud_pure::classifyTrackSurface(true, 1.8f, -3.5f, true, 9.0f, 7.0f, true);
+  if (hud_pure::evaluateStartFinishCrossing(
+          false, onMain, 48.0f, true, 2.0f, 0.0f, false, true, false, 8.0f,
+          0.35f, 12.0f, 0.50f, 2400.0f, true, -1,
+          true) != hud_pure::SF_START_OR_FINISH) {
+    return false;
+  }
+  const hud_pure::GateLine2D narrowSf =
+      hud_pure::makePerpGateFromPoint(43.4795, -3.7955, 0.0f, 5.0f);
+  float cT = 0.0f, cF = 0.0f;
+  const double east7m = -3.7955 + 7.0 / lonSc;
+  if (hud_pure::checkGateCrossing2D(43.47945, east7m, 1.0f, 43.47955, east7m,
+                                    1.05f, narrowSf, cT, cF, 0.0f) ||
+      !hud_pure::checkGateCrossing2D(43.47945, east7m, 1.0f, 43.47955, east7m,
+                                     1.05f, narrowSf, cT, cF, 3.5f)) {
+    return false;
+  }
+
+  // 4. Persisted TRF1 reference lap binary codec + CRC32 verification
+  uint8_t *trfBuf = (uint8_t *)ps_calloc(1, 256);
+  if (!trfBuf)
+    trfBuf = (uint8_t *)calloc(1, 256);
+  if (!trfBuf)
+    return false;
+  const RefTracePt srcPts[4] = {
+      {0.0f, 0.0f, 95.0f, 43.4795, -3.7955},
+      {400.0f, 14.5f, 128.0f, 43.4810, -3.7960},
+      {900.0f, 33.2f, 84.0f, 43.4800, -3.7990},
+      {1450.0f, 54.8f, 112.0f, 43.4795, -3.7955}};
+  const size_t encN = hud_pure::encodePersistedTrackRef(
+      srcPts, 4, 1450.0f, 54.8f, false, trfBuf, 256);
+  RefTracePt decPts[6] = {};
+  size_t decCnt = 0U;
+  float decLen = 0.0f, decSec = 0.0f;
+  bool trfOk = (encN == (24U + 4U * 20U)) &&
+               hud_pure::decodePersistedTrackRef(trfBuf, encN, false, decPts, 6,
+                                                 decCnt, decLen, decSec) &&
+               (decCnt == 4U) && (fabsf(decSec - 54.8f) < 0.01f);
+  if (trfOk) {
+    trfBuf[encN - 1U] ^= 0x5AU; // Corrupt payload -> must reject
+    trfOk = !hud_pure::decodePersistedTrackRef(trfBuf, encN, false, decPts, 6,
+                                               decCnt, decLen, decSec);
+  }
+  free(trfBuf);
+  return trfOk;
 }
 
 __attribute__((noinline)) static bool runPureMathSelfTest() {
@@ -27484,6 +29094,8 @@ __attribute__((noinline)) static bool runPureMathSelfTest() {
   // Road-edge track-limit & strictness math tests
   if (!testRoadEdgeLimitsSelfTest())
     return failMsg("road edge strictness");
+  if (!testTrackFusionAndTimingSelfTest())
+    return failMsg("pose ekf / pit-sf / trf1");
 
   size_t gzRaw = 0, gzComp = 0;
   if (!TelemetryLogger::runGzipSelfTest(gzRaw, gzComp))
@@ -27871,6 +29483,84 @@ __attribute__((noinline)) static void handleSerialStressCmd() {
         HUD_LED_DRIVER_HD107S ? "HD107S" : "WS2812B",
         ledBus.isReady() ? 1 : 0, ledBus.lastInitErr(), ledBus.lastTxErr(),
         (unsigned long)ledBus.txCount());
+  } else if (strcasecmp(cmd, "LED_WALK") == 0 ||
+             strcasecmp(cmd, "LED_WALK 1") == 0) {
+    s_ledWalkDiag = true;
+    Serial.printf("[LED_WALK] ON data=GPIO%d clk=GPIO%d ready=%d tx=%lu\n",
+                  PIN_LED_DATA, PIN_LED_CLK, ledBus.isReady() ? 1 : 0,
+                  (unsigned long)ledBus.txCount());
+  } else if (strcasecmp(cmd, "LED_WALK 0") == 0 ||
+             strcasecmp(cmd, "LED_WALK_STOP") == 0) {
+    s_ledWalkDiag = false;
+    ledBus.clear(true);
+    Serial.println("[LED_WALK] OFF");
+#if HUD_LED_DRIVER_HD107S
+  } else if (strcasecmp(cmd, "LED_PIN_TEST") == 0) {
+    // 5-second unmistakable scope signature:
+    //   PIN_LED_DATA (GPIO2) = 500 Hz square wave (1ms H / 1ms L)
+    //   PIN_LED_CLK (GPIO48) = 250 Hz square wave (2ms H / 2ms L), phase-locked
+    Serial.printf("[LED_PIN_TEST] START 5s: DATA=GPIO%d (500Hz) CLK=GPIO%d (250Hz)\n",
+                  PIN_LED_DATA, PIN_LED_CLK);
+    ledBus.releaseBusForDiag();
+    const uint32_t t0 = millis();
+    uint32_t step = 0;
+    while ((uint32_t)(millis() - t0) < 5000UL) {
+      digitalWrite(PIN_LED_DATA, (step & 1U) ? HIGH : LOW);
+      digitalWrite(PIN_LED_CLK, (step & 2U) ? HIGH : LOW);
+      step++;
+      delay(1);
+      if ((step & 0x7FU) == 0) {
+        esp_task_wdt_reset();
+      }
+    }
+    const bool ok = ledBus.reinitAfterDiag();
+    ledBus.clear(true);
+    Serial.printf("[LED_PIN_TEST] DONE reinit=%d err=%d\n", ok ? 1 : 0,
+                  ledBus.lastInitErr());
+  } else if (strcasecmp(cmd, "LED_BITBANG") == 0) {
+    // Ultra-slow 50 kHz software SPI walk across all 23 LEDs (isolates SPI2 vs PCB)
+    Serial.printf("[LED_BITBANG] START 50kHz walk 0..%u on DATA=GPIO%d CLK=GPIO%d\n",
+                  (unsigned)(TOTAL_LEDS - 1), PIN_LED_DATA, PIN_LED_CLK);
+    ledBus.releaseBusForDiag();
+    ledBus.bitbangSingleRed(-1);
+    delay(150);
+    for (int idx = 0; idx < TOTAL_LEDS; idx++) {
+      ledBus.bitbangSingleRed(idx, 24, 4);
+      Serial.printf("[LED_BITBANG] led=%d/%d\n", idx + 1, TOTAL_LEDS);
+      esp_task_wdt_reset();
+      delay(220);
+    }
+    ledBus.bitbangSingleRed(-1);
+    const bool ok = ledBus.reinitAfterDiag();
+    ledBus.clear(true);
+    Serial.printf("[LED_BITBANG] DONE reinit=%d err=%d\n", ok ? 1 : 0,
+                  ledBus.lastInitErr());
+  } else if (strcasecmp(cmd, "LED_OFF") == 0) {
+    s_ledWalkDiag = false;
+    ledBus.clear(true);
+    Serial.println("[LED_OFF] OK");
+#endif
+  } else if (strcasecmp(cmd, "THERMAL_STRESS") == 0) {
+    if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      thermalStressEnsureBurnTasks();
+      S.thermalStressSec = 300.0f; // hard auto-stop after 5 min
+      S.menuOpen = false;
+      xSemaphoreGive(xDataMutex);
+      Serial.println("[THERMAL] STRESS started: 300s max, LEDs+OLED 100%, CPU burn. THERMAL_STOP to abort");
+    }
+  } else if (strcasecmp(cmd, "THERMAL_STOP") == 0) {
+    if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      S.thermalStressSec = 0.0f;
+      xSemaphoreGive(xDataMutex);
+      Serial.println("[THERMAL] STRESS stopped");
+    }
+  } else if (strcasecmp(cmd, "LED_DEMO") == 0) {
+    if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      S.ledTestTimerSec = 20.0f;
+      S.menuOpen = false;
+      xSemaphoreGive(xDataMutex);
+      Serial.println("[LED_DEMO] 20s 12-stage showcase started");
+    }
   } else if (strcasecmp(cmd, "DEMO_TRACK") == 0) {
     if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
       if (S.runState == STATE_RUNNING || S.runState == STATE_STAGING_COUNTDOWN) {
@@ -28371,10 +30061,12 @@ void loop() {
   }
 
   s_loopStage = 4;
-  if (RecceEngine::instance().consumePendingExport()) {
-    RecceEngine::instance().exportAllFormatsToSd();
+  if (!hCore1FsBgTask) {
+    if (RecceEngine::instance().consumePendingExport()) {
+      RecceEngine::instance().exportAllFormatsToSd(&s_sleepPhaseFlag);
+    }
+    RecceEngine::instance().processPendingFsOps(&s_sleepPhaseFlag);
   }
-  RecceEngine::instance().processPendingFsOps();
   {
     char linkedStageId[20] = "";
     if (RecceEngine::instance().consumePendingLinkedStageId(
@@ -28389,10 +30081,6 @@ void loop() {
     showHudToast(S.uiLang == LANG_ES ? "CONTADORES FALLO BORRADOS"
                                      : "FAULT COUNTERS CLEARED",
                  COLOR_CYAN, 1100);
-  }
-  if (s_saveSettingsReq) {
-    s_saveSettingsReq = false;
-    saveSettingsNvs();
   }
   if (s_saveBattNvsReq) {
     s_saveBattNvsReq = false;
@@ -28548,10 +30236,31 @@ void loop() {
     return;
   }
   drainDeferredBleOps();
-  if (s_backupCfgFsReq && S.littleFsOk && S.powerPhase != PHASE_SLEEP &&
+#if HUD_LED_DRIVER_HD107S
+#if HUD_LED_BENCH_DIAG_ON_BOOT
+  static bool s_bootLedBenchDone = false;
+  if (!s_bootLedBenchDone && millis() >= 3000UL) {
+    s_bootLedBenchDone = true;
+    s_ledBenchDiagReq = true;
+  }
+#endif
+  if (s_ledBenchDiagReq) {
+    s_ledBenchDiagReq = false;
+    runStandaloneLedBenchDiag();
+  }
+#endif
+  if (haveSnap &&
+      s_renderSnap.runState != STATE_RUNNING &&
+      s_renderSnap.runState != STATE_STAGING_COUNTDOWN &&
+      s_saveSettingsReq.exchange(false, std::memory_order_acq_rel)) {
+    saveSettingsNvs();
+  }
+  if (!hCore1FsBgTask &&
+      s_backupCfgFsReq.load(std::memory_order_acquire) && S.littleFsOk &&
+      S.powerPhase != PHASE_SLEEP &&
       (!haveSnap || s_renderSnap.runState == STATE_IDLE)) {
-    s_backupCfgFsReq = false;
-    (void)saveCalibrationBackupToLittleFs();
+    s_backupCfgFsReq.store(false, std::memory_order_release);
+    (void)saveCalibrationBackupToLittleFs(true);
   }
 
   if (haveSnap) {
@@ -28564,6 +30273,8 @@ void loop() {
         s_renderSnap.screenIdleSec >= SCREEN_PREDIM_SEC) {
       brtVal = (uint8_t)max(13, (int)brtVal / 3);
     }
+    if (s_renderSnap.thermalStressSec > 0.0f)
+      brtVal = 255; // thermal stress: OLED at full brightness
     s_pendingAmoledBrt = brtVal;
 
 #if HUD_TESTING_DISABLE_ERRORS
@@ -28579,11 +30290,22 @@ void loop() {
         s_dispAsleep = true;
         hasVisualKey = false;
       }
+      // Standby heartbeat while screen is off: blink top-center LED (logical 4)
+      // for 250 ms every 5000 ms (soft low-power cyan, zero SPI traffic between edges).
+      const bool sleepPulseOn = ((frameStartMs % 5000UL) < 250UL);
+      for (int i = 0; i < TOTAL_LEDS; i++) {
+        leds[i] = HudRgb(0, 0, 0);
+      }
+      if (sleepPulseOn) {
+        leds[4] = HudRgb(0, 180, 255);
+      }
+      ledBus.setBrightness(48);
+      ledBus.show();
     } else {
       if (s_dispAsleep) {
         DisplayFastEngine::instance().waitIdle();
         amoled.disp_wakeup();
-        vTaskDelay(pdMS_TO_TICKS(12));
+        vTaskDelay(pdMS_TO_TICKS(120));
         amoled.setBrightness(brtVal);
         DisplayFastEngine::instance().invalidateBrightness();
         DisplayFastEngine::instance().requestFullRefresh();

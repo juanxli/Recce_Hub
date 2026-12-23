@@ -6,8 +6,10 @@
 #include <NimBLEDevice.h>
 #if !defined(CONFIG_NIMBLE_CPP_IDF)
 #include "nimble/nimble/host/include/host/ble_gap.h"
+#include "nimble/nimble/host/include/host/ble_hs.h"
 #else
 #include "host/ble_gap.h"
+#include "host/ble_hs.h"
 #endif
 #include <vector>
 
@@ -237,6 +239,14 @@ public:
   void giveDialLock() {
     if (dialMutex_)
       xSemaphoreGive(dialMutex_);
+  }
+
+  bool isDialBusy() const {
+    if (ble_gap_conn_active())
+      return true;
+    if (dialMutex_ && xSemaphoreGetMutexHolder(dialMutex_) != nullptr)
+      return true;
+    return false;
   }
 
   void setManualDialPending(BleDialOwner owner, bool pending) {
@@ -473,7 +483,59 @@ SemaphoreHandle_t advMutex_ = nullptr;
 SemaphoreHandle_t dialMutex_ = nullptr;
 mutable portMUX_TYPE scanStateMux_ = portMUX_INITIALIZER_UNLOCKED;
 mutable portMUX_TYPE cmdQueueMux_ = portMUX_INITIALIZER_UNLOCKED;
+mutable portMUX_TYPE subMux_ = portMUX_INITIALIZER_UNLOCKED;
 TaskHandle_t scanTaskHandle_ = nullptr;
+
+static constexpr size_t MAX_CHAR_SUBS = 16;
+struct CharSubEntry {
+  NimBLECharacteristic *chr;
+  uint16_t connHandle;
+  uint16_t subVal;
+};
+CharSubEntry charSubs_[MAX_CHAR_SUBS] = {};
+
+void updateCharSub(NimBLECharacteristic *c, uint16_t connHandle,
+                   uint16_t subVal) {
+  if (!c || connHandle == 0xFFFF)
+    return;
+  portENTER_CRITICAL(&subMux_);
+  int matchIdx = -1;
+  int freeIdx = -1;
+  for (size_t i = 0; i < MAX_CHAR_SUBS; i++) {
+    if (charSubs_[i].chr == c && charSubs_[i].connHandle == connHandle) {
+      matchIdx = (int)i;
+      break;
+    }
+    if (freeIdx < 0 && charSubs_[i].chr == nullptr) {
+      freeIdx = (int)i;
+    }
+  }
+  if (subVal > 0) {
+    int slot = (matchIdx >= 0) ? matchIdx : freeIdx;
+    if (slot >= 0) {
+      charSubs_[slot].chr = c;
+      charSubs_[slot].connHandle = connHandle;
+      charSubs_[slot].subVal = subVal;
+    }
+  } else if (matchIdx >= 0) {
+    charSubs_[matchIdx].chr = nullptr;
+    charSubs_[matchIdx].connHandle = 0xFFFF;
+    charSubs_[matchIdx].subVal = 0;
+  }
+  portEXIT_CRITICAL(&subMux_);
+}
+
+void clearConnSubs(uint16_t connHandle) {
+  portENTER_CRITICAL(&subMux_);
+  for (size_t i = 0; i < MAX_CHAR_SUBS; i++) {
+    if (charSubs_[i].chr != nullptr && charSubs_[i].connHandle == connHandle) {
+      charSubs_[i].chr = nullptr;
+      charSubs_[i].connHandle = 0xFFFF;
+      charSubs_[i].subVal = 0;
+    }
+  }
+  portEXIT_CRITICAL(&subMux_);
+}
 
 NimBLEServer *pServer_ = nullptr;
 NimBLECharacteristic *pPhoneCueChar_ = nullptr;
@@ -536,6 +598,7 @@ class SharedServerCb : public NimBLEServerCallbacks {
       return;
     std::string mac = NimBLEAddress(desc->peer_ota_addr).toString();
     auto &self = BleRadioCoordinator::instance();
+    self.clearConnSubs(desc->conn_handle);
     if (self.onSrvConn_)
       self.onSrvConn_(desc->conn_handle, mac.c_str(), false);
   }
@@ -558,6 +621,8 @@ class SharedCharCb : public NimBLECharacteristicCallbacks {
     std::string mac = desc ? NimBLEAddress(desc->peer_ota_addr).toString() : "";
     uint16_t u16 = uuid16Of(c);
     auto &self = BleRadioCoordinator::instance();
+    if (desc)
+      self.updateCharSub(c, ch, subValue);
     if (self.onSrvSub_)
       self.onSrvSub_(u16, ch, mac.c_str(), subValue);
   }
@@ -575,13 +640,66 @@ bool notifyCharChecked(NimBLECharacteristic *c, const uint8_t *data, size_t len,
     return false;
   if (xSemaphoreTake(notifyMutex_, pdMS_TO_TICKS(15)) != pdTRUE)
     return false;
-  bool ok = (pServer_->getConnectedCount() > 0 && c->getSubscribedCount() > 0);
-  if (ok) {
-    c->setValue(data, len);
-    c->notify();
+  bool anySent = false;
+  bool allOk = true;
+  if (pServer_->getConnectedCount() > 0 && c->getSubscribedCount() > 0) {
+    CharSubEntry targets[MAX_CHAR_SUBS] = {};
+    size_t targetCount = 0;
+    portENTER_CRITICAL(&subMux_);
+    for (size_t i = 0; i < MAX_CHAR_SUBS; i++) {
+      if (charSubs_[i].chr == c && charSubs_[i].subVal > 0) {
+        targets[targetCount++] = charSubs_[i];
+      }
+    }
+    portEXIT_CRITICAL(&subMux_);
+
+    const uint16_t valHandle = c->getHandle();
+    if (valHandle == 0 || targetCount == 0) {
+      allOk = false;
+    } else {
+      c->setValue(data, len);
+      for (size_t i = 0; i < targetCount; i++) {
+        const uint16_t connH = targets[i].connHandle;
+        const uint16_t subV = targets[i].subVal;
+        const uint16_t peerMtu = pServer_->getPeerMTU(connH);
+        if (peerMtu <= 3U) {
+          allOk = false;
+          continue;
+        }
+        const size_t sendLen = min(len, (size_t)(peerMtu - 3U));
+        // Standard GATT CCCD bits: 0x0001 = Notify, 0x0002 = Indicate.
+        if ((subV & 0x0002U) && !(subV & 0x0001U) &&
+            (c->getProperties() & NIMBLE_PROPERTY::INDICATE)) {
+          c->indicate(data, sendLen);
+          anySent = true;
+        } else {
+          struct os_mbuf *om = ble_hs_mbuf_att_pkt();
+          if (!om) {
+            allOk = false;
+            continue;
+          }
+          if (os_mbuf_append(om, data, (uint16_t)sendLen) != 0) {
+            os_mbuf_free_chain(om);
+            allOk = false;
+            continue;
+          }
+          // Verified in NimBLE ble_gatt.h:462, ble_gattc.c:4193,
+          // ble_att_clt.c:887: ble_gatts_notify_custom() ALWAYS consumes/frees
+          // `om` on both success and error.
+          const int rc = ble_gatts_notify_custom(connH, valHandle, om);
+          if (rc == 0) {
+            anySent = true;
+          } else {
+            allOk = false;
+          }
+        }
+      }
+    }
+  } else {
+    allOk = false;
   }
   xSemaphoreGive(notifyMutex_);
-  return ok;
+  return anySent && allOk;
 }
 
 void dispatchScanResult(NimBLEAdvertisedDevice *dev) {
@@ -635,10 +753,38 @@ void scanLoop() {
       portEXIT_CRITICAL(&scanStateMux_);
 
       if (!cancelledBeforeStart) {
-        NimBLEScan *pScan = NimBLEDevice::getScan();
-        pScan->clearResults();
-        pScan->start(dur, false);
-        pScan->clearResults();
+        bool dialLocked = false;
+        const uint32_t waitStartMs = millis();
+        while ((millis() - waitStartMs) < 6000UL) {
+          portENTER_CRITICAL(&scanStateMux_);
+          cancelledBeforeStart =
+              (scanCancelGen_ >= gen) || (S.powerPhase == PHASE_SLEEP);
+          portEXIT_CRITICAL(&scanStateMux_);
+          if (cancelledBeforeStart)
+            break;
+          if (takeDialLock(50)) {
+            dialLocked = true;
+            break;
+          }
+        }
+
+        if (dialLocked) {
+          waitGapConnIdle(600);
+          portENTER_CRITICAL(&scanStateMux_);
+          cancelledBeforeStart =
+              (scanCancelGen_ >= gen) || (S.powerPhase == PHASE_SLEEP);
+          portEXIT_CRITICAL(&scanStateMux_);
+
+          if (!cancelledBeforeStart && !ble_gap_conn_active()) {
+            NimBLEScan *pScan = NimBLEDevice::getScan();
+            pScan->clearResults();
+            pScan->start(dur, false);
+            pScan->clearResults();
+          }
+          // Release dialMutex_ BEFORE clearing activeScanOwner_ or invoking
+          // onScanDone_ so callbacks never execute under dialMutex_.
+          giveDialLock();
+        }
 
         portENTER_CRITICAL(&scanStateMux_);
         activeScanOwner_ = SCAN_NONE;

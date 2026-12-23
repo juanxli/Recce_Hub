@@ -18,6 +18,272 @@
 extern HUDState S;
 extern SemaphoreHandle_t xDataMutex;
 extern SemaphoreHandle_t xSdMutex;
+void stopActiveStageRunLocked(const char *toastMsg, bool discardLog);
+
+#ifndef HUD_FS_ATOMIC_HELPERS_DEFINED
+#define HUD_FS_ATOMIC_HELPERS_DEFINED
+
+static inline void hudLittleFsFeedWdtSafe() {
+  if (esp_task_wdt_status(nullptr) == ESP_OK) {
+    esp_task_wdt_reset();
+  }
+}
+
+static inline void hudLittleFsRaiseStorageFullWarn() {
+  if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+    S.storageFullWarn = true;
+    xSemaphoreGive(xDataMutex);
+  } else {
+    S.storageFullWarn = true;
+  }
+}
+
+// LittleFS superblock built by PlatformIO mklittlefs uses name_max=32 per path
+// component. When baseLen + ".tmp" exceeds 31 chars, emit a deterministic
+// 31-char sibling temp filename in the same directory.
+static inline bool hudLittleFsMakeTmpPath(const char *destPath, char *outTmp,
+                                          size_t outCap) {
+  if (!destPath || !destPath[0] || !outTmp || outCap < 16U)
+    return false;
+  const char *slash = strrchr(destPath, '/');
+  const char *baseName = slash ? (slash + 1) : destPath;
+  const size_t baseLen = strlen(baseName);
+  if (baseLen == 0U)
+    return false;
+  if (baseLen + 4U <= 31U) {
+    int wn = snprintf(outTmp, outCap, "%s.tmp", destPath);
+    return (wn > 0 && (size_t)wn < outCap);
+  }
+  uint32_t h = 2166136261UL;
+  for (size_t i = 0; i < baseLen; i++) {
+    h ^= (uint8_t)baseName[i];
+    h *= 16777619UL;
+  }
+  const uint32_t h12 = (h ^ (h >> 12) ^ (h >> 24)) & 0x0FFFU;
+  const size_t dirLen = slash ? (size_t)(slash - destPath + 1) : 0U;
+  if (dirLen + 31U + 1U > outCap)
+    return false;
+  if (dirLen > 0U) {
+    memcpy(outTmp, destPath, dirLen);
+  }
+  int wn = snprintf(outTmp + dirLen, outCap - dirLen, "%.23s_%03lx.tmp",
+                    baseName, (unsigned long)h12);
+  return (wn > 0 && (size_t)wn < (outCap - dirLen));
+}
+
+// Caller MUST hold xSdMutex.
+static inline size_t hudLittleFsFreeBytesLocked() {
+  hudLittleFsFeedWdtSafe();
+  const size_t tot = LittleFS.totalBytes();
+  const size_t used = LittleFS.usedBytes();
+  hudLittleFsFeedWdtSafe();
+  return (tot > used) ? (tot - used) : 0U;
+}
+
+// Atomic LittleFS write: <tmp> -> flush -> verify !getWriteError() -> close ->
+// verify tmp size -> rename(tmp, dest) WITHOUT removing dest first.
+// Caller MUST hold xSdMutex.
+template <typename WriteFn>
+static inline bool hudLittleFsWriteAtomicLocked(const char *destPath,
+                                                WriteFn &&writeFn,
+                                                size_t expectedMinSize = 1U,
+                                                size_t expectedExactSize = 0U) {
+  char tmpPath[80];
+  if (!hudLittleFsMakeTmpPath(destPath, tmpPath, sizeof(tmpPath)))
+    return false;
+
+  File f = LittleFS.open(tmpPath, FILE_WRITE);
+  if (!f) {
+    if (hudLittleFsFreeBytesLocked() < 32768U) {
+      hudLittleFsRaiseStorageFullWarn();
+    }
+    return false;
+  }
+
+  const bool bodyOk = writeFn(f);
+  f.flush();
+  const bool writeErr = (f.getWriteError() != 0);
+  f.close();
+
+  if (!bodyOk || writeErr) {
+    LittleFS.remove(tmpPath);
+    if (writeErr || hudLittleFsFreeBytesLocked() < 32768U) {
+      hudLittleFsRaiseStorageFullWarn();
+    }
+    return false;
+  }
+
+  size_t actualSize = 0U;
+  File vf = LittleFS.open(tmpPath, FILE_READ);
+  if (vf && !vf.isDirectory()) {
+    actualSize = (size_t)vf.size();
+  }
+  if (vf)
+    vf.close();
+
+  const bool sizeOk = (expectedExactSize > 0U)
+                          ? (actualSize == expectedExactSize)
+                          : (actualSize >= expectedMinSize);
+  if (!sizeOk) {
+    LittleFS.remove(tmpPath);
+    if (hudLittleFsFreeBytesLocked() < 32768U) {
+      hudLittleFsRaiseStorageFullWarn();
+    }
+    return false;
+  }
+
+  if (!LittleFS.rename(tmpPath, destPath)) {
+    LittleFS.remove(tmpPath);
+    if (hudLittleFsFreeBytesLocked() < 32768U) {
+      hudLittleFsRaiseStorageFullWarn();
+    }
+    return false;
+  }
+  return true;
+}
+
+static inline bool hudLittleFsWriteAtomicBytesLocked(const char *destPath,
+                                                     const void *data,
+                                                     size_t len) {
+  if (!data || len == 0U)
+    return false;
+  return hudLittleFsWriteAtomicLocked(
+      destPath,
+      [&](File &f) -> bool {
+        return f.write(static_cast<const uint8_t *>(data), len) == len;
+      },
+      len, len);
+}
+
+// Recover <tmp> -> <dest> if dest is missing and tmp is non-empty.
+// Caller MUST hold xSdMutex.
+static inline bool hudLittleFsRecoverTmpIfDestMissingLocked(const char *destPath) {
+  if (!destPath || !destPath[0])
+    return false;
+  if (LittleFS.exists(destPath))
+    return true;
+  char tmpPath[80];
+  if (!hudLittleFsMakeTmpPath(destPath, tmpPath, sizeof(tmpPath)))
+    return false;
+  if (!LittleFS.exists(tmpPath))
+    return false;
+  size_t sz = 0U;
+  File f = LittleFS.open(tmpPath, FILE_READ);
+  if (f && !f.isDirectory()) {
+    sz = (size_t)f.size();
+  }
+  if (f)
+    f.close();
+  if (sz == 0U) {
+    LittleFS.remove(tmpPath);
+    return false;
+  }
+  return LittleFS.rename(tmpPath, destPath);
+}
+
+// Open destPath for reading; if missing, attempt recovery/fallback from <tmp>.
+// Caller MUST hold xSdMutex.
+static inline File hudLittleFsOpenReadWithTmpFallbackLocked(const char *destPath) {
+  if (!destPath || !destPath[0])
+    return File();
+  if (LittleFS.exists(destPath)) {
+    return LittleFS.open(destPath, FILE_READ);
+  }
+  hudLittleFsRecoverTmpIfDestMissingLocked(destPath);
+  if (LittleFS.exists(destPath)) {
+    return LittleFS.open(destPath, FILE_READ);
+  }
+  char tmpPath[80];
+  if (hudLittleFsMakeTmpPath(destPath, tmpPath, sizeof(tmpPath)) &&
+      LittleFS.exists(tmpPath)) {
+    return LittleFS.open(tmpPath, FILE_READ);
+  }
+  return File();
+}
+
+// Scan dirPath for "<name><targetSuffix>.tmp" orphans and promote them if the
+// destination file is missing and tmp is non-empty. Caller MUST hold xSdMutex.
+static inline void hudLittleFsRecoverDirTmpSuffixLocked(const char *dirPath,
+                                                        const char *targetSuffix) {
+  if (!dirPath || !targetSuffix || !targetSuffix[0])
+    return;
+  if (!LittleFS.exists(dirPath))
+    return;
+  File dir = LittleFS.open(dirPath);
+  if (!dir || !dir.isDirectory()) {
+    if (dir)
+      dir.close();
+    return;
+  }
+  char fullSuffix[32];
+  int sn = snprintf(fullSuffix, sizeof(fullSuffix), "%s.tmp", targetSuffix);
+  if (sn <= 0 || (size_t)sn >= sizeof(fullSuffix)) {
+    dir.close();
+    return;
+  }
+  const size_t fullSuffixLen = (size_t)sn;
+  static constexpr size_t MAX_RECOVER = 32U;
+  char (*tmpList)[80] = (char (*)[80])ps_calloc(MAX_RECOVER, 80);
+  if (!tmpList)
+    tmpList = (char (*)[80])calloc(MAX_RECOVER, 80);
+  if (!tmpList) {
+    dir.close();
+    return;
+  }
+  size_t count = 0U;
+  File f = dir.openNextFile();
+  while (f && count < MAX_RECOVER) {
+    hudLittleFsFeedWdtSafe();
+    if (!f.isDirectory()) {
+      const char *nm = f.name();
+      if (nm && nm[0]) {
+        const char *slash = strrchr(nm, '/');
+        const char *fn = slash ? (slash + 1) : nm;
+        const size_t fnLen = strlen(fn);
+        if (fnLen > fullSuffixLen &&
+            strcasecmp(fn + fnLen - fullSuffixLen, fullSuffix) == 0) {
+          if (nm[0] == '/') {
+            snprintf(tmpList[count], 80, "%s", nm);
+          } else {
+            snprintf(tmpList[count], 80, "%s/%s", dirPath, fn);
+          }
+          count++;
+        }
+      }
+    }
+    f.close();
+    f = dir.openNextFile();
+  }
+  if (f)
+    f.close();
+  dir.close();
+
+  for (size_t i = 0U; i < count; i++) {
+    hudLittleFsFeedWdtSafe();
+    const size_t tLen = strlen(tmpList[i]);
+    if (tLen <= 4U)
+      continue;
+    char destPath[80];
+    memcpy(destPath, tmpList[i], tLen - 4U);
+    destPath[tLen - 4U] = '\0';
+    if (!LittleFS.exists(destPath)) {
+      size_t sz = 0U;
+      File tf = LittleFS.open(tmpList[i], FILE_READ);
+      if (tf && !tf.isDirectory())
+        sz = (size_t)tf.size();
+      if (tf)
+        tf.close();
+      if (sz > 0U) {
+        LittleFS.rename(tmpList[i], destPath);
+      } else {
+        LittleFS.remove(tmpList[i]);
+      }
+    }
+  }
+  free(tmpList);
+}
+
+#endif // HUD_FS_ATOMIC_HELPERS_DEFINED
 
 static constexpr uint8_t TRACK_CAT_SPAIN = (1U << 0);
 static constexpr uint8_t TRACK_CAT_FIA = (1U << 1);
@@ -341,6 +607,107 @@ public:
 
   void clearActiveTrackShape(const char *trackId = "") {
     setActiveTrackShape(trackId, nullptr, 0, nullptr, 0);
+  }
+
+  static bool buildTrackRefFilePath(const char *trackId, bool reverseDir,
+                                    char *outPath, size_t outCap) {
+    if (!outPath || outCap < 20U) {
+      if (outPath && outCap > 0U)
+        outPath[0] = '\0';
+      return false;
+    }
+    outPath[0] = '\0';
+    if (!trackId || !trackId[0])
+      return false;
+    char slug[20] = "";
+    hud_pure::sanitizeFileSlug(trackId, slug, sizeof(slug), 16U);
+    if (!slug[0])
+      return false;
+    snprintf(outPath, outCap, "/refs/%s_%c.trf", slug, reverseDir ? 'R' : 'F');
+    return true;
+  }
+
+  // Non-blocking (<15 us, zero Flash I/O): downsamples & stages a new best-lap
+  // reference trace into PSRAM for deferred atomic write in processPendingFsOps.
+  void stagePersistedTrackRef(const char *trackId, bool reverseDir,
+                              const RefTracePt *pts, size_t count,
+                              float lapLenM, float lapTimeSec) {
+    if (!trackId || !trackId[0] || !pts || count < 2U)
+      return;
+    ensureCachedTrackPool();
+    if (!persistedRefBlob_ || !shapeMutex_)
+      return;
+    if (xSemaphoreTake(shapeMutex_, pdMS_TO_TICKS(20)) != pdTRUE)
+      return;
+    // Only overwrite staged ref for same track+dir if empty or at least as fast
+    if (persistedRefLen_ > sizeof(hud_pure::PersistedTrackRefHdr) &&
+        strcmp(persistedRefTrackId_, trackId) == 0 &&
+        persistedRefRevDir_ == reverseDir && persistedRefBestSec_ > 0.0f &&
+        lapTimeSec > persistedRefBestSec_ + 0.005f) {
+      xSemaphoreGive(shapeMutex_);
+      return;
+    }
+    const size_t encBytes = hud_pure::encodePersistedTrackRef(
+        pts, count, lapLenM, lapTimeSec, reverseDir, persistedRefBlob_,
+        hud_pure::MAX_PERSISTED_REF_BYTES);
+    if (encBytes > 0U) {
+      snprintf(persistedRefTrackId_, sizeof(persistedRefTrackId_), "%s",
+               trackId);
+      persistedRefRevDir_ = reverseDir;
+      persistedRefLen_ = encBytes;
+      persistedRefBestSec_ = lapTimeSec;
+      saveTrackRefDirty_.store(true, std::memory_order_release);
+    }
+    xSemaphoreGive(shapeMutex_);
+  }
+
+  bool copyPersistedTrackRef(const char *trackId, bool reverseDir,
+                             RefTracePt *outPts, size_t maxPts,
+                             size_t &outCount, float &outLapLenM,
+                             float &outLapTimeSec) const {
+    outCount = 0U;
+    outLapLenM = 0.0f;
+    outLapTimeSec = 0.0f;
+    if (!trackId || !trackId[0] || !outPts || maxPts < 2U ||
+        !persistedRefBlob_ || !shapeMutex_) {
+      return false;
+    }
+    if (xSemaphoreTake(shapeMutex_, pdMS_TO_TICKS(20)) != pdTRUE)
+      return false;
+    bool ok = false;
+    if (persistedRefLen_ > 0U &&
+        strcmp(persistedRefTrackId_, trackId) == 0 &&
+        persistedRefRevDir_ == reverseDir) {
+      ok = hud_pure::decodePersistedTrackRef(
+          persistedRefBlob_, persistedRefLen_, reverseDir, outPts, maxPts,
+          outCount, outLapLenM, outLapTimeSec);
+    }
+    xSemaphoreGive(shapeMutex_);
+    return ok;
+  }
+
+  void clearPersistedTrackRefInRam() {
+    if (!shapeMutex_)
+      return;
+    if (xSemaphoreTake(shapeMutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
+      persistedRefLen_ = 0U;
+      persistedRefBestSec_ = 0.0f;
+      persistedRefTrackId_[0] = '\0';
+      saveTrackRefDirty_.store(false, std::memory_order_release);
+      xSemaphoreGive(shapeMutex_);
+    }
+  }
+
+  void requestLoadTrackRefAsync(const char *trackId, bool reverseDir) {
+    if (!trackId || !trackId[0])
+      return;
+    if (lockTracks(25)) {
+      snprintf(pendingRefLoadTrackId_, sizeof(pendingRefLoadTrackId_), "%s",
+               trackId);
+      pendingRefLoadRevDir_ = reverseDir;
+      loadTrackRefDirty_.store(true, std::memory_order_release);
+      unlockTracks();
+    }
   }
 
   uint8_t trackCount() const {
@@ -773,7 +1140,7 @@ public:
     char lowSlug[24] = "";
     const char *src = (fileName && fileName[0]) ? fileName : trkId;
     size_t j = 0;
-    for (size_t i = 0; src[i] && j + 1 < sizeof(lowSlug); i++) {
+    for (size_t i = 0; src[i] && j < 20 && j + 1 < sizeof(lowSlug); i++) {
       char c = (char)tolower((unsigned char)src[i]);
       if (c == '.')
         break;
@@ -799,15 +1166,7 @@ public:
     if (!gotSdLock)
       return false;
     ensureDirsLocked();
-    File f = LittleFS.open(path, "w");
-    if (!f) {
-      xSemaphoreGive(xSdMutex);
-      return false;
-    }
-    size_t written = f.write((const uint8_t *)json, len);
-    f.close();
-    if (written != len) {
-      LittleFS.remove(path);
+    if (!hudLittleFsWriteAtomicBytesLocked(path, json, len)) {
       xSemaphoreGive(xSdMutex);
       return false;
     }
@@ -829,6 +1188,7 @@ public:
       setActiveTrackShape(importedSpec.id, fsShapeBuf_, shapeN, fsPitBuf_,
                           pitN);
     }
+    loadPersistedTrackRefFromDiskLocked(importedSpec.id, S.trackReverseDir);
     xSemaphoreGive(xSdMutex);
 
     setActiveTrack(importedSpec);
@@ -1212,6 +1572,30 @@ public:
     return true;
   }
 
+  bool resetCustomSfToFreeLocked(HUDState &hs) {
+    const TrackGateSpec cur = getActiveTrack();
+    if (strcmp(cur.id, "CUSTOM_SF") != 0 &&
+        strcmp(hs.activeTrackId, "CUSTOM_SF") != 0) {
+      return false;
+    }
+    TrackGateSpec freeSpec = {};
+    snprintf(freeSpec.id, sizeof(freeSpec.id), "FREE");
+    snprintf(freeSpec.name, sizeof(freeSpec.name), "FREE TRACK");
+    freeSpec.lengthKm = 2.50f;
+    freeSpec.sf.valid = false;
+    if (lockTracks(25)) {
+      if (strcmp(pendingCustomTrack_.id, "CUSTOM_SF") == 0) {
+        customTrackSaveDirty_ = false;
+      }
+      unlockTracks();
+    }
+    setActiveTrack(freeSpec);
+    clearActiveTrackShape("FREE");
+    applyTrackSpecToStateLocked(freeSpec, hs);
+    saveNvsDirty_.store(true, std::memory_order_release);
+    return true;
+  }
+
   // Called by TrackProEngine while xDataMutex IS held; updates Driver & Overall
   // bests without doing any blocking Flash I/O.
   void applyCompletedLapToStateLocked(HUDState &hs, CompletedLapSummary &lap) {
@@ -1287,6 +1671,12 @@ public:
 
   // Called from sensorTelemetryTask OUTSIDE xDataMutex, OR from
   // flushSyncBeforeSleep().
+  void resetFsWriteBackoff() {
+    fsWriteBackoffUntilMs_ = 0;
+    fsWriteFailStreak_ = 0;
+    fsWriteHalted_ = false;
+  }
+
   void processPendingFsOps(bool forceNow = false) {
     uint32_t nowMs = millis();
     bool hasLaps = false, hasStages = false;
@@ -1323,6 +1713,11 @@ public:
     const bool busyDriving = (S.runState == STATE_RUNNING ||
                               S.runState == STATE_STAGING_COUNTDOWN ||
                               S.speedKph > 10.0f);
+    const bool allowFsWrites =
+        forceNow ||
+        (!fsWriteHalted_ &&
+         (fsWriteBackoffUntilMs_ == 0 ||
+          (int32_t)(nowMs - fsWriteBackoffUntilMs_) >= 0));
     bool wantDriversJson =
         saveDriversJsonDirty_.load(std::memory_order_acquire);
     bool wantRefreshTracks =
@@ -1333,10 +1728,18 @@ public:
         (!busyDriving || forceNow);
     bool wantSelectTrack =
         (pendingTrackSelectPacked_.load(std::memory_order_acquire) >= 0);
+    bool wantLoadTrackRef =
+        loadTrackRefDirty_.load(std::memory_order_acquire);
+    bool wantSaveTrackRef =
+        saveTrackRefDirty_.load(std::memory_order_acquire) &&
+        (!busyDriving || forceNow);
 
-    if (!hasLaps && !hasStages && !wantDriversJson && !needCustomTrack &&
-        !needDeleteTrack && !wantRefreshTracks && !wantRefreshStats &&
-        !wantSelectTrack && !forceNow) {
+    const bool wantAnyWrite =
+        allowFsWrites && (hasLaps || hasStages || wantDriversJson ||
+                          needCustomTrack || wantSaveTrackRef);
+    if (!wantAnyWrite && !needDeleteTrack && !wantRefreshTracks &&
+        !wantRefreshStats && !wantSelectTrack && !wantLoadTrackRef &&
+        !forceNow) {
       return;
     }
 
@@ -1345,66 +1748,99 @@ public:
       return;
     }
 
+    auto onWriteResult = [&](bool ok) {
+      if (ok) {
+        fsWriteFailStreak_ = 0;
+        fsWriteBackoffUntilMs_ = 0;
+        fsWriteHalted_ = false;
+      } else {
+        hudLittleFsRaiseStorageFullWarn();
+        if (fsWriteFailStreak_ < 255)
+          fsWriteFailStreak_++;
+        fsWriteBackoffUntilMs_ = nowMs + FS_WRITE_BACKOFF_MS;
+        if (fsWriteFailStreak_ >= FS_WRITE_MAX_RETRIES) {
+          fsWriteHalted_ = true;
+          Serial.println(
+              "[TRACK] LittleFS write retry cap reached; halting queue writes");
+        }
+      }
+    };
+
     feedWdtIfSubscribed();
     ensureDirsLocked();
 
     // 1. Drain completed lap summaries to /queue/pending_laps.jsonl (peek
     // first, advance head ONLY after durable write succeeds)
     uint8_t batchN = 0;
-    portENTER_CRITICAL(&ringMux_);
-    for (uint8_t k = 0; k < ringCount_ && k < LAP_RING_CAP; k++) {
-      fsBatch_[batchN++] = ring_[(ringHead_ + k) % LAP_RING_CAP];
-    }
-    portEXIT_CRITICAL(&ringMux_);
-
-    if (batchN > 0) {
-      if (appendLapsToQueueLocked(fsBatch_, batchN)) {
-        portENTER_CRITICAL(&ringMux_);
-        uint8_t popN = min<uint8_t>(batchN, ringCount_);
-        ringHead_ = (ringHead_ + popN) % LAP_RING_CAP;
-        ringCount_ -= popN;
-        portEXIT_CRITICAL(&ringMux_);
-      } else {
-        batchN = 0;
+    if (allowFsWrites) {
+      portENTER_CRITICAL(&ringMux_);
+      for (uint8_t k = 0; k < ringCount_ && k < LAP_RING_CAP; k++) {
+        fsBatch_[batchN++] = ring_[(ringHead_ + k) % LAP_RING_CAP];
       }
-      feedWdtIfSubscribed();
+      portEXIT_CRITICAL(&ringMux_);
+
+      if (batchN > 0) {
+        if (appendLapsToQueueLocked(fsBatch_, batchN)) {
+          portENTER_CRITICAL(&ringMux_);
+          uint8_t popN = min<uint8_t>(batchN, ringCount_);
+          ringHead_ = (ringHead_ + popN) % LAP_RING_CAP;
+          ringCount_ -= popN;
+          portEXIT_CRITICAL(&ringMux_);
+          onWriteResult(true);
+        } else {
+          batchN = 0;
+          onWriteResult(false);
+        }
+        feedWdtIfSubscribed();
+      }
     }
 
     // 1b. Drain completed rally stage summaries to /queue/stage_runs.jsonl
     uint8_t stgBatchN = 0;
-    portENTER_CRITICAL(&ringMux_);
-    for (uint8_t k = 0; k < stageRingCount_ && k < STAGE_RING_CAP; k++) {
-      fsStageBatch_[stgBatchN++] =
-          stageRing_[(stageRingHead_ + k) % STAGE_RING_CAP];
-    }
-    portEXIT_CRITICAL(&ringMux_);
-
-    if (stgBatchN > 0) {
-      if (appendStagesToQueueLocked(fsStageBatch_, stgBatchN)) {
-        portENTER_CRITICAL(&ringMux_);
-        uint8_t popN = min<uint8_t>(stgBatchN, stageRingCount_);
-        stageRingHead_ = (stageRingHead_ + popN) % STAGE_RING_CAP;
-        stageRingCount_ -= popN;
-        portEXIT_CRITICAL(&ringMux_);
-      } else {
-        stgBatchN = 0;
+    if (allowFsWrites && !fsWriteHalted_) {
+      portENTER_CRITICAL(&ringMux_);
+      for (uint8_t k = 0; k < stageRingCount_ && k < STAGE_RING_CAP; k++) {
+        fsStageBatch_[stgBatchN++] =
+            stageRing_[(stageRingHead_ + k) % STAGE_RING_CAP];
       }
-      feedWdtIfSubscribed();
+      portEXIT_CRITICAL(&ringMux_);
+
+      if (stgBatchN > 0) {
+        if (appendStagesToQueueLocked(fsStageBatch_, stgBatchN)) {
+          portENTER_CRITICAL(&ringMux_);
+          uint8_t popN = min<uint8_t>(stgBatchN, stageRingCount_);
+          stageRingHead_ = (stageRingHead_ + popN) % STAGE_RING_CAP;
+          stageRingCount_ -= popN;
+          portEXIT_CRITICAL(&ringMux_);
+          onWriteResult(true);
+        } else {
+          stgBatchN = 0;
+          onWriteResult(false);
+        }
+        feedWdtIfSubscribed();
+      }
     }
 
     // 2. Save named/custom track or stage JSON if captured
     bool scannedTracks = false;
-    if (needCustomTrack && lockTracks(50)) {
+    if (allowFsWrites && !fsWriteHalted_ && needCustomTrack && lockTracks(50)) {
       fsCustomSpec_ = pendingCustomTrack_;
       customTrackSaveDirty_ = false;
       unlockTracks();
-      saveCustomTrackJsonLocked(fsCustomSpec_);
+      const bool savedTrk = saveCustomTrackJsonLocked(fsCustomSpec_);
+      onWriteResult(savedTrk);
+      if (!savedTrk && !fsWriteHalted_ && lockTracks(20)) {
+        customTrackSaveDirty_ = true;
+        unlockTracks();
+      }
       feedWdtIfSubscribed();
-      if (!busyDriving || forceNow) {
-        scanTracksLocked();
-        scannedTracks = true;
-      } else {
-        refreshTracksReq_.store(true, std::memory_order_release);
+      if (savedTrk) {
+        if (!busyDriving || forceNow) {
+          scanTracksLocked();
+          scannedTracks = true;
+        } else {
+          refreshTracksReq_.store(true, std::memory_order_release);
+        }
       }
     }
 
@@ -1435,6 +1871,17 @@ public:
       if (delIsCustom && strcmp(delId, "FREE") != 0 && delPath[0] &&
           LittleFS.exists(delPath)) {
         LittleFS.remove(delPath);
+      }
+      if (delIsCustom && strcmp(delId, "FREE") != 0) {
+        char refDelF[48] = "", refDelR[48] = "";
+        if (buildTrackRefFilePath(delId, false, refDelF, sizeof(refDelF)) &&
+            LittleFS.exists(refDelF)) {
+          LittleFS.remove(refDelF);
+        }
+        if (buildTrackRefFilePath(delId, true, refDelR, sizeof(refDelR)) &&
+            LittleFS.exists(refDelR)) {
+          LittleFS.remove(refDelR);
+        }
       }
       feedWdtIfSubscribed();
       scanTracksLocked();
@@ -1482,7 +1929,8 @@ public:
     // 3. Persist /drivers.json if dirty (clear atomic BEFORE snapshotting so
     // concurrent edits aren't lost)
     bool savedDrivers = false;
-    if (saveDriversJsonDirty_.exchange(false, std::memory_order_acq_rel)) {
+    if (allowFsWrites && !fsWriteHalted_ &&
+        saveDriversJsonDirty_.exchange(false, std::memory_order_acq_rel)) {
       uint8_t actIdx = 0;
       uint16_t actStint = 1;
       ensureCachedTrackPool();
@@ -1493,11 +1941,72 @@ public:
         actIdx = S.activeDriverIdx;
         actStint = S.activeStintNum;
         xSemaphoreGive(xDataMutex);
-        saveDriversJsonLocked(fsDrvCopy_, actIdx, actStint);
-        savedDrivers = true;
+        const bool okDrv = saveDriversJsonLocked(fsDrvCopy_, actIdx, actStint);
+        onWriteResult(okDrv);
+        if (okDrv) {
+          savedDrivers = true;
+        } else if (!fsWriteHalted_) {
+          saveDriversJsonDirty_.store(true, std::memory_order_release);
+        }
         feedWdtIfSubscribed();
       } else {
         saveDriversJsonDirty_.store(true, std::memory_order_release);
+      }
+    }
+
+    // 3b. Deferred persisted reference lap load/save (never writes while
+    // actively driving unless forceNow before sleep)
+    bool reloadedTrackRef = false;
+    if (loadTrackRefDirty_.exchange(false, std::memory_order_acq_rel)) {
+      char reqId[20] = "";
+      bool reqRev = false;
+      if (lockTracks(30)) {
+        snprintf(reqId, sizeof(reqId), "%s", pendingRefLoadTrackId_);
+        reqRev = pendingRefLoadRevDir_;
+        unlockTracks();
+      }
+      if (reqId[0]) {
+        loadPersistedTrackRefFromDiskLocked(reqId, reqRev);
+        reloadedTrackRef = true;
+      }
+      feedWdtIfSubscribed();
+    }
+    if (allowFsWrites && !fsWriteHalted_ && (!busyDriving || forceNow) &&
+        saveTrackRefDirty_.exchange(false, std::memory_order_acq_rel)) {
+      ensureCachedTrackPool();
+      size_t snapLen = 0U;
+      char snapId[20] = "";
+      bool snapRev = false;
+      if (fsRefIoBuf_ && persistedRefBlob_ && shapeMutex_ &&
+          xSemaphoreTake(shapeMutex_, pdMS_TO_TICKS(30)) == pdTRUE) {
+        if (persistedRefLen_ > 0U &&
+            persistedRefLen_ <= hud_pure::MAX_PERSISTED_REF_BYTES &&
+            persistedRefTrackId_[0]) {
+          memcpy(fsRefIoBuf_, persistedRefBlob_, persistedRefLen_);
+          snapLen = persistedRefLen_;
+          snprintf(snapId, sizeof(snapId), "%s", persistedRefTrackId_);
+          snapRev = persistedRefRevDir_;
+        }
+        xSemaphoreGive(shapeMutex_);
+      }
+      char refPath[48] = "";
+      if (snapLen > 0U &&
+          buildTrackRefFilePath(snapId, snapRev, refPath, sizeof(refPath))) {
+        const size_t totB = LittleFS.totalBytes();
+        const size_t usedB = LittleFS.usedBytes();
+        const bool hasHeadroom =
+            (totB > usedB) && ((totB - usedB) >= (384UL * 1024UL));
+        if (hasHeadroom) {
+          const bool okRef =
+              hudLittleFsWriteAtomicBytesLocked(refPath, fsRefIoBuf_, snapLen);
+          onWriteResult(okRef);
+          if (!okRef && !fsWriteHalted_) {
+            saveTrackRefDirty_.store(true, std::memory_order_release);
+          }
+        } else {
+          hudLittleFsRaiseStorageFullWarn();
+        }
+        feedWdtIfSubscribed();
       }
     }
 
@@ -1548,6 +2057,10 @@ public:
     if (hasSelectedSpec) {
       setActiveTrack(selectedCopy);
       withDataLockSafe([&]() {
+        if (S.runState == STATE_RUNNING ||
+            S.runState == STATE_STAGING_COUNTDOWN) {
+          stopActiveStageRunLocked(nullptr, false);
+        }
         if (strcmp(S.activeTrackId, selectedCopy.id) != 0) {
           resetSessionOverallBestsLocked(S);
         }
@@ -1564,7 +2077,13 @@ public:
           saveNvsDirty_.store(true, std::memory_order_release);
         }
       }
+    } else if (reloadedTrackRef) {
+      trackRefReloadedNotify_.store(true, std::memory_order_release);
     }
+  }
+
+  bool consumeTrackRefReloadedNotify() {
+    return trackRefReloadedNotify_.exchange(false, std::memory_order_acq_rel);
   }
 
   void flushSyncBeforeSleep() {
@@ -1730,6 +2249,14 @@ private:
   uint16_t activeShapeCount_ = 0;
   uint16_t activePitCount_ = 0;
   char activeShapeTrackId_[20] = "";
+  uint8_t *persistedRefBlob_ = nullptr;
+  uint8_t *fsRefIoBuf_ = nullptr;
+  size_t persistedRefLen_ = 0U;
+  float persistedRefBestSec_ = 0.0f;
+  char persistedRefTrackId_[20] = "";
+  bool persistedRefRevDir_ = false;
+  char pendingRefLoadTrackId_[20] = "";
+  bool pendingRefLoadRevDir_ = false;
   SemaphoreHandle_t shapeMutex_ = nullptr;
   mutable SemaphoreHandle_t trackMutex_ = nullptr;
 
@@ -1823,6 +2350,22 @@ private:
         fsPitBuf_ = (PitShapePt *)calloc(MAX_PIT_SHAPE_PTS, sizeof(PitShapePt));
       }
     }
+    if (!persistedRefBlob_) {
+      persistedRefBlob_ =
+          (uint8_t *)ps_calloc(1, hud_pure::MAX_PERSISTED_REF_BYTES);
+      if (!persistedRefBlob_) {
+        persistedRefBlob_ =
+            (uint8_t *)calloc(1, hud_pure::MAX_PERSISTED_REF_BYTES);
+      }
+    }
+    if (!fsRefIoBuf_) {
+      fsRefIoBuf_ =
+          (uint8_t *)ps_calloc(1, hud_pure::MAX_PERSISTED_REF_BYTES);
+      if (!fsRefIoBuf_) {
+        fsRefIoBuf_ =
+            (uint8_t *)calloc(1, hud_pure::MAX_PERSISTED_REF_BYTES);
+      }
+    }
   }
 
   template <typename Fn> bool withDataLockSafe(Fn &&fn) {
@@ -1858,6 +2401,9 @@ private:
   std::atomic<int32_t> pendingTrackSelectPacked_{-1};
   std::atomic<bool> selectedSkipRecce_{false};
   std::atomic<bool> trackSelectedNotify_{false};
+  std::atomic<bool> trackRefReloadedNotify_{false};
+  std::atomic<bool> saveTrackRefDirty_{false};
+  std::atomic<bool> loadTrackRefDirty_{false};
   std::atomic<uint16_t> activeShapeCountAtomic_{0};
   std::atomic<uint16_t> activePitCountAtomic_{0};
   std::atomic<uint32_t> activeShapeRev_{0};
@@ -1866,6 +2412,11 @@ private:
   char deleteTrackId_[20] = "";
   uint32_t lastNvsSaveMs_ = 0;
   uint32_t lastStatRefreshMs_ = 0;
+  static constexpr uint32_t FS_WRITE_BACKOFF_MS = 8000UL;
+  static constexpr uint8_t FS_WRITE_MAX_RETRIES = 4;
+  uint32_t fsWriteBackoffUntilMs_ = 0;
+  uint8_t fsWriteFailStreak_ = 0;
+  bool fsWriteHalted_ = false;
 
   static void ensureDefaultDriversLocked(HUDState &hs) {
     for (uint8_t i = 0; i < MAX_DRIVER_PROFILES; i++) {
@@ -1935,6 +2486,8 @@ private:
         hs.customLon[0] = 0.5 * (spec.sf.lonA + spec.sf.lonB);
       }
     } else if (spec.sf.valid) {
+      hs.stageIdx = 0;
+      hs.freeStageType = TYPE_TRACK;
       hs.freeGateSeparated = false;
     }
   }
@@ -2110,9 +2663,12 @@ private:
       LittleFS.mkdir("/lang");
     if (!LittleFS.exists("/recce"))
       LittleFS.mkdir("/recce");
+    if (!LittleFS.exists("/refs"))
+      LittleFS.mkdir("/refs");
   }
 
   void loadDriversFromLittleFsIfMissingOrTaggedLocked() {
+    hudLittleFsRecoverTmpIfDestMissingLocked("/drivers.json");
     if (!LittleFS.exists("/drivers.json")) {
       saveDriversJsonLocked(S.drivers, S.activeDriverIdx, S.activeStintNum);
       return;
@@ -2131,7 +2687,7 @@ private:
     if (hasNvsBlob)
       return;
 
-    File f = LittleFS.open("/drivers.json", "r");
+    File f = hudLittleFsOpenReadWithTmpFallbackLocked("/drivers.json");
     if (!f || f.size() <= 2 || f.size() > 8192) {
       if (f)
         f.close();
@@ -2484,7 +3040,7 @@ private:
   static bool parseTrackFileLocked(const char *path, TrackGateSpec &outSpec) {
     if (!path)
       return false;
-    File f = LittleFS.open(path, "r");
+    File f = hudLittleFsOpenReadWithTmpFallbackLocked(path);
     if (!f)
       return false;
     bool ok = parseTrackOpenFileLocked(f, outSpec);
@@ -2693,14 +3249,95 @@ private:
     return count;
   }
 
+  void loadPersistedTrackRefFromDiskLocked(const char *trackId,
+                                           bool reverseDir) {
+    ensureCachedTrackPool();
+    if (!persistedRefBlob_ || !fsRefIoBuf_ || !shapeMutex_)
+      return;
+    // Do not wipe an unsaved freshly-staged reference for the exact same track
+    if (saveTrackRefDirty_.load(std::memory_order_acquire) &&
+        xSemaphoreTake(shapeMutex_, pdMS_TO_TICKS(25)) == pdTRUE) {
+      const bool keepUnsaved =
+          (persistedRefLen_ > 0U && trackId &&
+           strcmp(persistedRefTrackId_, trackId) == 0 &&
+           persistedRefRevDir_ == reverseDir);
+      xSemaphoreGive(shapeMutex_);
+      if (keepUnsaved)
+        return;
+    }
+
+    size_t gotLen = 0U;
+    float gotBestSec = 0.0f;
+    char refPath[48] = "";
+    if (trackId && trackId[0] &&
+        buildTrackRefFilePath(trackId, reverseDir, refPath, sizeof(refPath))) {
+      hudLittleFsRecoverTmpIfDestMissingLocked(refPath);
+      if (LittleFS.exists(refPath)) {
+        File rf = LittleFS.open(refPath, FILE_READ);
+        if (rf && !rf.isDirectory()) {
+          const size_t sz = (size_t)rf.size();
+          if (sz >= sizeof(hud_pure::PersistedTrackRefHdr) +
+                        2U * sizeof(hud_pure::PersistedTrackRefRec) &&
+              sz <= hud_pure::MAX_PERSISTED_REF_BYTES) {
+            const size_t rd = rf.readBytes((char *)fsRefIoBuf_, sz);
+            if (rd == sz) {
+              hud_pure::PersistedTrackRefHdr hdr = {};
+              memcpy(&hdr, fsRefIoBuf_, sizeof(hdr));
+              if (hdr.magic[0] == 'T' && hdr.magic[1] == 'R' &&
+                  hdr.magic[2] == 'F' && hdr.magic[3] == '1' &&
+                  hdr.version == 1U &&
+                  ((hdr.reverseDir != 0U) == reverseDir) &&
+                  std::isfinite(hdr.lapTimeSec) && hdr.lapTimeSec >= 2.0f) {
+                uint32_t crc = 0xFFFFFFFFUL;
+                crc = hud_pure::crc32UpdateBytes(crc, fsRefIoBuf_, 16U);
+                crc = hud_pure::crc32UpdateBytes(
+                    crc, fsRefIoBuf_ + sizeof(hud_pure::PersistedTrackRefHdr),
+                    sz - sizeof(hud_pure::PersistedTrackRefHdr));
+                if ((crc ^ 0xFFFFFFFFUL) == hdr.crc32) {
+                  gotLen = sz;
+                  gotBestSec = hdr.lapTimeSec;
+                }
+              }
+            }
+          }
+        }
+        if (rf)
+          rf.close();
+      }
+    }
+
+    if (xSemaphoreTake(shapeMutex_, pdMS_TO_TICKS(30)) == pdTRUE) {
+      if (gotLen > 0U && trackId) {
+        memcpy(persistedRefBlob_, fsRefIoBuf_, gotLen);
+        persistedRefLen_ = gotLen;
+        persistedRefBestSec_ = gotBestSec;
+        snprintf(persistedRefTrackId_, sizeof(persistedRefTrackId_), "%s",
+                 trackId);
+        persistedRefRevDir_ = reverseDir;
+      } else {
+        persistedRefLen_ = 0U;
+        persistedRefBestSec_ = 0.0f;
+        if (trackId) {
+          snprintf(persistedRefTrackId_, sizeof(persistedRefTrackId_), "%s",
+                   trackId);
+        } else {
+          persistedRefTrackId_[0] = '\0';
+        }
+        persistedRefRevDir_ = reverseDir;
+      }
+      xSemaphoreGive(shapeMutex_);
+    }
+  }
+
   void loadActiveTrackShapeFromFileLocked(const char *path,
                                           const char *trackId) {
     ensureCachedTrackPool();
+    loadPersistedTrackRefFromDiskLocked(trackId, S.trackReverseDir);
     if (!path || !path[0] || !fsShapeBuf_) {
       clearActiveTrackShape(trackId);
       return;
     }
-    File f = LittleFS.open(path, "r");
+    File f = hudLittleFsOpenReadWithTmpFallbackLocked(path);
     if (!f) {
       clearActiveTrackShape(trackId);
       return;
@@ -2746,6 +3383,7 @@ private:
       tmpSpecs = (TrackGateSpec *)calloc(MAX_TRACK_LIST, sizeof(TrackGateSpec));
 
     uint8_t tmpCount = 0;
+    hudLittleFsRecoverDirTmpSuffixLocked("/tracks", ".json");
     File dir = LittleFS.open("/tracks");
     if (dir && dir.isDirectory()) {
       File f = dir.openNextFile();
@@ -2754,7 +3392,8 @@ private:
         vTaskDelay(1);
         if (!f.isDirectory()) {
           const char *nm = f.name();
-          if (nm && strstr(nm, ".json")) {
+          const size_t nmLen = nm ? strlen(nm) : 0U;
+          if (nmLen > 5U && strcasecmp(nm + nmLen - 5U, ".json") == 0) {
             char fullPath[48];
             if (nm[0] == '/')
               snprintf(fullPath, sizeof(fullPath), "%s", nm);
@@ -2877,7 +3516,7 @@ private:
     if (strcmp(spec.id, "CUSTOM_SF") != 0 && spec.id[0]) {
       char lowSlug[24] = "";
       size_t j = 0;
-      for (size_t i = 0; spec.id[i] && j + 1 < sizeof(lowSlug); i++) {
+      for (size_t i = 0; spec.id[i] && j < 20 && j + 1 < sizeof(lowSlug); i++) {
         char c = (char)tolower((unsigned char)spec.id[i]);
         if (isalnum((unsigned char)c) || c == '_' || c == '-') {
           lowSlug[j++] = c;
@@ -2888,35 +3527,51 @@ private:
         snprintf(path, sizeof(path), "/tracks/%s.json", lowSlug);
       }
     }
-    File f = LittleFS.open(path, "w");
-    if (!f)
-      return false;
-    char idEsc[32], nameEsc[40];
-    hud_pure::jsonEscapeCopy(spec.id, idEsc, sizeof(idEsc));
-    hud_pure::jsonEscapeCopy(spec.name, nameEsc, sizeof(nameEsc));
-    f.printf("{\"id\":\"%s\",\"name\":\"%s\",\"type\":\"%s\",\"custom\":true,"
-             "\"length_km\":%.3f,"
-             "\"sf\":{\"lat1\":%.7f,\"lon1\":%.7f,\"lat2\":%.7f,\"lon2\":%.7f,"
-             "\"heading\":%.1f}",
-             idEsc, nameEsc, spec.isStage ? "stage" : "track",
-             (double)spec.lengthKm, spec.sf.latA, spec.sf.lonA, spec.sf.latB,
-             spec.sf.lonB, (double)spec.sf.headingDeg);
-    if (spec.fin.valid) {
-      f.printf(",\"fin\":{\"lat1\":%.7f,\"lon1\":%.7f,\"lat2\":%.7f,\"lon2\":%."
-               "7f,\"heading\":%.1f}",
-               spec.fin.latA, spec.fin.lonA, spec.fin.latB, spec.fin.lonB,
-               (double)spec.fin.headingDeg);
-    }
-    f.print("}\n");
-    f.close();
-    return true;
+    return hudLittleFsWriteAtomicLocked(
+        path,
+        [&](File &f) -> bool {
+          char idEsc[32], nameEsc[40];
+          hud_pure::jsonEscapeCopy(spec.id, idEsc, sizeof(idEsc));
+          hud_pure::jsonEscapeCopy(spec.name, nameEsc, sizeof(nameEsc));
+          int w1 = f.printf(
+              "{\"id\":\"%s\",\"name\":\"%s\",\"type\":\"%s\",\"custom\":true,"
+              "\"length_km\":%.3f,"
+              "\"sf\":{\"lat1\":%.7f,\"lon1\":%.7f,\"lat2\":%.7f,\"lon2\":%.7f,"
+              "\"heading\":%.1f}",
+              idEsc, nameEsc, spec.isStage ? "stage" : "track",
+              (double)spec.lengthKm, spec.sf.latA, spec.sf.lonA, spec.sf.latB,
+              spec.sf.lonB, (double)spec.sf.headingDeg);
+          if (w1 <= 0 || f.getWriteError())
+            return false;
+          if (spec.fin.valid) {
+            int w2 = f.printf(
+                ",\"fin\":{\"lat1\":%.7f,\"lon1\":%.7f,\"lat2\":%.7f,\"lon2\":%."
+                "7f,\"heading\":%.1f}",
+                spec.fin.latA, spec.fin.lonA, spec.fin.latB, spec.fin.lonB,
+                (double)spec.fin.headingDeg);
+            if (w2 <= 0 || f.getWriteError())
+              return false;
+          }
+          size_t w3 = f.print("}\n");
+          return (w3 > 0U) && !f.getWriteError();
+        },
+        20U);
   }
 
   static bool appendStagesToQueueLocked(const CompletedStageSummary *stages,
                                         uint8_t count) {
-    File f = LittleFS.open("/queue/stage_runs.jsonl", "a");
-    if (!f)
+    hudLittleFsFeedWdtSafe();
+    const size_t freeB = hudLittleFsFreeBytesLocked();
+    const size_t minNeed = max<size_t>(16384U, (size_t)count * 512U + 8192U);
+    if (freeB < minNeed) {
+      hudLittleFsRaiseStorageFullWarn();
       return false;
+    }
+    File f = LittleFS.open("/queue/stage_runs.jsonl", "a");
+    if (!f) {
+      hudLittleFsRaiseStorageFullWarn();
+      return false;
+    }
     bool allOk = true;
     for (uint8_t i = 0; i < count; i++) {
       const CompletedStageSummary &st = stages[i];
@@ -2940,41 +3595,65 @@ private:
           (double)st.splits[0], (double)st.splits[1], (double)st.splits[2],
           (double)st.splits[3], (double)st.avgSpeedKph, (double)st.topSpeedKph,
           (double)st.maxLatG, (double)st.maxLonG, (double)st.hdop);
-      if (n <= 0)
+      if (n <= 0 || f.getWriteError()) {
         allOk = false;
+        break;
+      }
     }
+    f.flush();
+    if (f.getWriteError())
+      allOk = false;
     f.close();
+    if (!allOk) {
+      hudLittleFsRaiseStorageFullWarn();
+    }
     return allOk;
   }
 
   static bool saveDriversJsonLocked(const DriverProfile *drvs, uint8_t actIdx,
                                     uint16_t actStint) {
-    File f = LittleFS.open("/drivers.json", "w");
-    if (!f)
-      return false;
-    f.printf("{\"active_driver\":%u,\"active_stint\":%u,\"drivers\":[",
-             (unsigned)actIdx, (unsigned)actStint);
-    for (uint8_t i = 0; i < MAX_DRIVER_PROFILES; i++) {
-      char nameEsc[32], tagEsc[12];
-      hud_pure::jsonEscapeCopy(drvs[i].name, nameEsc, sizeof(nameEsc));
-      hud_pure::jsonEscapeCopy(drvs[i].tag, tagEsc, sizeof(tagEsc));
-      f.printf("%s{\"name\":\"%s\",\"tag\":\"%s\",\"stint\":%u,\"stint_lap\":%"
-               "u,\"valid_laps\":%u,\"best_lap\":%.3f}",
-               (i > 0) ? "," : "", nameEsc, tagEsc,
-               (unsigned)drvs[i].stintCount,
-               (unsigned)(drvs[i].stintLapNum > 0 ? drvs[i].stintLapNum : 1),
-               (unsigned)drvs[i].validLaps, (double)drvs[i].bestLapSec);
-    }
-    f.print("]}\n");
-    f.close();
-    return true;
+    return hudLittleFsWriteAtomicLocked(
+        "/drivers.json",
+        [&](File &f) -> bool {
+          int w0 =
+              f.printf("{\"active_driver\":%u,\"active_stint\":%u,\"drivers\":[",
+                       (unsigned)actIdx, (unsigned)actStint);
+          if (w0 <= 0 || f.getWriteError())
+            return false;
+          for (uint8_t i = 0; i < MAX_DRIVER_PROFILES; i++) {
+            char nameEsc[32], tagEsc[12];
+            hud_pure::jsonEscapeCopy(drvs[i].name, nameEsc, sizeof(nameEsc));
+            hud_pure::jsonEscapeCopy(drvs[i].tag, tagEsc, sizeof(tagEsc));
+            int wi = f.printf(
+                "%s{\"name\":\"%s\",\"tag\":\"%s\",\"stint\":%u,\"stint_lap\":%"
+                "u,\"valid_laps\":%u,\"best_lap\":%.3f}",
+                (i > 0) ? "," : "", nameEsc, tagEsc,
+                (unsigned)drvs[i].stintCount,
+                (unsigned)(drvs[i].stintLapNum > 0 ? drvs[i].stintLapNum : 1),
+                (unsigned)drvs[i].validLaps, (double)drvs[i].bestLapSec);
+            if (wi <= 0 || f.getWriteError())
+              return false;
+          }
+          size_t wEnd = f.print("]}\n");
+          return (wEnd > 0U) && !f.getWriteError();
+        },
+        20U);
   }
 
   static bool appendLapsToQueueLocked(const CompletedLapSummary *laps,
                                       uint8_t count) {
-    File f = LittleFS.open("/queue/pending_laps.jsonl", "a");
-    if (!f)
+    hudLittleFsFeedWdtSafe();
+    const size_t freeB = hudLittleFsFreeBytesLocked();
+    const size_t minNeed = max<size_t>(16384U, (size_t)count * 512U + 8192U);
+    if (freeB < minNeed) {
+      hudLittleFsRaiseStorageFullWarn();
       return false;
+    }
+    File f = LittleFS.open("/queue/pending_laps.jsonl", "a");
+    if (!f) {
+      hudLittleFsRaiseStorageFullWarn();
+      return false;
+    }
     bool allOk = true;
     for (uint8_t i = 0; i < count; i++) {
       const CompletedLapSummary &l = laps[i];
@@ -3004,10 +3683,18 @@ private:
           (double)l.sec[1], (double)l.sec[2], (double)l.topSpeedKph,
           (double)apexClean, (unsigned)l.maxRpm, (double)l.maxLatG,
           (double)l.maxLonG, lapFlagName(l.flag), (double)l.avgHdop);
-      if (n <= 0)
+      if (n <= 0 || f.getWriteError()) {
         allOk = false;
+        break;
+      }
     }
+    f.flush();
+    if (f.getWriteError())
+      allOk = false;
     f.close();
+    if (!allOk) {
+      hudLittleFsRaiseStorageFullWarn();
+    }
     return allOk;
   }
 
@@ -3052,6 +3739,13 @@ private:
     }
     size_t tot = s_cachedTot;
     size_t used = s_cachedUsed;
+    if (tot > used && (tot - used) >= 65536U) {
+      bool fullWarn = false;
+      withDataLockSafe([&]() { fullWarn = S.storageFullWarn; });
+      if (!fullWarn) {
+        resetFsWriteBackoff();
+      }
+    }
 
     // Exact lap/telemetry/recce user data footprint (matches EMPTY DATA scope)
     uint64_t dataBytes = 0ULL;

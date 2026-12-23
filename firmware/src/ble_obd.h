@@ -1013,6 +1013,7 @@ private:
         }
         if (pClient_->isConnected()) pClient_->disconnect();
         BleRadioCoordinator::waitGapConnIdle(600);
+        dropPending_ = false;
 
         NimBLEAddress addr(std::string(dialMac), dialAddrType);
         if (!pClient_->connect(addr, true)) {

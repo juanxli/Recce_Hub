@@ -491,6 +491,24 @@ void test_imu_gravity_removal_static_tilted_and_dynamic(void) {
     TEST_ASSERT_TRUE(f.latG > 0.90f);
     TEST_ASSERT_FLOAT_WITHIN(0.05f, 0.0f, f.longG);
 
+    // 5b. Symmetric gentle sustained sweeper (+/-0.35G at 100 kph, +/-0.08 rad/s yaw over 4.0s)
+    f.resetFromRestingSample(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, true);
+    f.settleSec = 0.0f;
+    for (int k = 0; k < 800; k++) {
+        f.step(0.0f, 0.35f, 1.0f, 0.0f, 0.0f, 0.08f, 0.005f, 100.0f);
+    }
+    const float fRight = f.latG;
+    TEST_ASSERT_TRUE(fRight > 0.30f);
+
+    f.resetFromRestingSample(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, true);
+    f.settleSec = 0.0f;
+    for (int k = 0; k < 800; k++) {
+        f.step(0.0f, -0.35f, 1.0f, 0.0f, 0.0f, -0.08f, 0.005f, 100.0f);
+    }
+    const float fLeft = f.latG;
+    TEST_ASSERT_TRUE(fLeft < -0.30f);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, fRight + fLeft);
+
     // 6. 3-Pose IMU orientation solver (identity, inverted/rotated, wrong-hand, too-close)
     float rId[9] = {}, orthoErr = 99.0f;
     const float idUp[3] = {0.0f, 0.0f, 1.0f};
@@ -904,6 +922,436 @@ void test_friends_created_driver_cycling(void) {
     TEST_ASSERT_EQUAL_UINT8(0, hud_pure::stepCreatedDriver(fb, 1, 0, +1));
 }
 
+void test_pose_fusion_2d_cornering_and_yaw_sign(void) {
+    // Simulate a 90 deg right-hand corner at 25 m/s (90 km/h, +30 deg/s CW)
+    // with 100ms delayed 10Hz GNSS vs 200Hz BMI088 gyro (-30 dps right-handed +Z up).
+    hud_pure::TrackPoseFusion2D pf;
+    const double lat0 = 40.6160;
+    const double lon0 = -3.5840;
+    const double kDeg2Rad = 0.01745329251994329577;
+    const double lonScale = 111320.0 * cos(lat0 * kDeg2Rad);
+    const double latScale = 111132.0;
+
+    // Ground truth trajectory ring (200Hz, 20 ticks = 100ms delay)
+    double tLat[800], tLon[800];
+    float tHead[800];
+    double curLat = lat0, curLon = lon0;
+    float curHead = 0.0f; // due North
+    const float spdMps = 25.0f;
+    const float dt = 0.005f;
+
+    pf.updateGnss(curLat, curLon, curHead, spdMps, 1.0f, 0.10f);
+
+    float maxFusedErrM = 0.0f;
+    float maxRawLagErrM = 0.0f;
+    for (int i = 0; i < 600; i++) {
+        // First 1.0s straight North, then 2.0s right-hand turn at +30 deg/s CW
+        const float trueTurnDps = (i >= 200) ? 30.0f : 0.0f;
+        const float rawGyroDps = -trueTurnDps; // right-handed +Z up: -wz = CW right
+        const float dH = trueTurnDps * dt;
+        const float midRad = (float)((curHead + 0.5f * dH) * kDeg2Rad);
+        curLat += ((double)(spdMps * dt * cosf(midRad))) / latScale;
+        curLon += ((double)(spdMps * dt * sinf(midRad))) / lonScale;
+        curHead = hud_pure::TrackPoseFusion2D::wrap360(curHead + dH);
+        tLat[i] = curLat;
+        tLon[i] = curLon;
+        tHead[i] = curHead;
+
+        pf.predict(spdMps, rawGyroDps, dt, true);
+
+        // 10 Hz GNSS epoch arriving with 100ms (20 ticks) pipeline delay
+        if (i >= 20 && (i % 20) == 0) {
+            const int lagIdx = i - 20;
+            pf.updateGnss(tLat[lagIdx], tLon[lagIdx], tHead[lagIdx], spdMps, 1.2f, 0.10f);
+        }
+
+        if (i >= 240) {
+            const float fErrE = (float)((pf.fusedLon - curLon) * lonScale);
+            const float fErrN = (float)((pf.fusedLat - curLat) * latScale);
+            const float fErr = hypotf(fErrE, fErrN);
+            if (fErr > maxFusedErrM) maxFusedErrM = fErr;
+
+            const int lastGnssIdx = (i >= 20) ? ((i / 20) * 20 - 20) : 0;
+            const float rErrE = (float)((tLon[lastGnssIdx] - curLon) * lonScale);
+            const float rErrN = (float)((tLat[lastGnssIdx] - curLat) * latScale);
+            const float rErr = hypotf(rErrE, rErrN);
+            if (rErr > maxRawLagErrM) maxRawLagErrM = rErr;
+        }
+    }
+    // Raw 10Hz lagged GNSS lags by ~2.5-5.0m in the corner; 200Hz fused pose
+    // stays tightly locked on the true corner arc (< 0.6m error!)
+    TEST_ASSERT_GREATER_THAN_FLOAT(2.4f, maxRawLagErrM);
+    TEST_ASSERT_LESS_THAN_FLOAT(0.6f, maxFusedErrM);
+    TEST_ASSERT_TRUE(pf.yawSignLocked);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, -1.0f, pf.yawSign);
+
+    // Online yaw-sign auto-flip test: mount IMU with inverted Z polarity (+30 dps on right turn)
+    hud_pure::TrackPoseFusion2D pfFlip;
+    pfFlip.resetYawSignCal(-1.0f);
+    double flLat = lat0, flLon = lon0;
+    float flHead = 0.0f;
+    pfFlip.updateGnss(flLat, flLon, flHead, spdMps, 1.0f, 0.0f);
+    for (int i = 1; i <= 300; i++) {
+        const float dH = 30.0f * dt; // turning right (+30 CW)
+        const float midRad = (float)((flHead + 0.5f * dH) * kDeg2Rad);
+        flLat += ((double)(spdMps * dt * cosf(midRad))) / latScale;
+        flLon += ((double)(spdMps * dt * sinf(midRad))) / lonScale;
+        flHead = hud_pure::TrackPoseFusion2D::wrap360(flHead + dH);
+        pfFlip.predict(spdMps, +30.0f, dt, true); // inverted Z gyro polarity
+        if ((i % 20) == 0) {
+            pfFlip.updateGnss(flLat, flLon, flHead, spdMps, 1.0f, 0.0f);
+        }
+    }
+    TEST_ASSERT_TRUE(pfFlip.yawSignLocked);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, +1.0f, pfFlip.yawSign);
+}
+
+void test_racetrack_pit_lane_offtrack_and_sf_rules(void) {
+    // 1. Strict 2D directional gate cone: +/-60 deg forward only
+    const hud_pure::GateLine2D sfNorth =
+        hud_pure::makePerpGateFromPoint(40.617, -3.585, 0.0f, 15.0f);
+    float crossT = 0.0f, frac = 0.0f;
+    // Perpendicular sideways paddock crossing (Eastbound across Northbound S/F) -> REJECT
+    TEST_ASSERT_FALSE(hud_pure::checkGateCrossing2D(
+        40.61699, -3.58515, 1.0f, 40.61701, -3.58485, 1.1f, sfNorth, crossT, frac));
+    // Backwards-diagonal 100 deg crossing (was wrongly accepted by dot >= -0.25) -> REJECT
+    TEST_ASSERT_FALSE(hud_pure::checkGateCrossing2D(
+        40.61702, -3.58510, 1.0f, 40.61698, -3.58490, 1.1f, sfNorth, crossT, frac));
+
+    // 2. Track surface classification: main straight vs parallel pit lane vs off-track paddock
+    const hud_pure::TrackSurfaceClass onMain =
+        hud_pure::classifyTrackSurface(true, 2.0f, -4.5f, true, 16.0f, 8.0f, true);
+    TEST_ASSERT_TRUE(onMain.onMainTrack);
+    TEST_ASSERT_FALSE(onMain.inPitCorridor);
+    TEST_ASSERT_FALSE(onMain.farOffTrack);
+
+    const hud_pure::TrackSurfaceClass inPit =
+        hud_pure::classifyTrackSurface(true, 14.0f, 7.5f, true, 1.5f, 8.0f, true);
+    TEST_ASSERT_TRUE(inPit.inPitCorridor);
+    TEST_ASSERT_FALSE(inPit.onMainTrack);
+
+    const hud_pure::TrackSurfaceClass inPaddock =
+        hud_pure::classifyTrackSurface(true, 35.0f, 28.5f, true, 22.0f, 8.0f, true);
+    TEST_ASSERT_TRUE(inPaddock.farOffTrack);
+    TEST_ASSERT_FALSE(inPaddock.onMainTrack);
+    TEST_ASSERT_FALSE(inPaddock.inPitCorridor);
+
+    // 3. Coming from completely off-track directly onto S/F (no on-track approach) -> REJECT
+    TEST_ASSERT_EQUAL_UINT8(
+        hud_pure::SF_REJECT,
+        hud_pure::evaluateStartFinishCrossing(
+            false, onMain, 45.0f, true, 5.0f, 0.0f,
+            true, false, false, 5.0f, 0.3f, 0.0f, 0.0f, 3850.0f, true, -1));
+
+    // 4. Passing S/F backwards (heading 180 deg vs gate 0 deg) -> REJECT
+    TEST_ASSERT_EQUAL_UINT8(
+        hud_pure::SF_REJECT,
+        hud_pure::evaluateStartFinishCrossing(
+            false, onMain, 60.0f, true, 180.0f, 0.0f,
+            true, false, false, 120.0f, 5.0f, 0.0f, 0.0f, 3850.0f, true, -1));
+
+    // 5. Driving down pit lane past S/F from IDLE or OUTLAP -> NEVER starts a timed lap
+    TEST_ASSERT_EQUAL_UINT8(
+        hud_pure::SF_REJECT,
+        hud_pure::evaluateStartFinishCrossing(
+            true, inPit, 58.0f, true, 0.0f, 0.0f,
+            true, false, false, 0.0f, 0.0f, 0.0f, 0.0f, 3850.0f, true, -1));
+    TEST_ASSERT_EQUAL_UINT8(
+        hud_pure::SF_REJECT,
+        hud_pure::evaluateStartFinishCrossing(
+            false, inPit, 58.0f, true, 0.0f, 0.0f,
+            false, true, false, 0.0f, 0.0f, 200.0f, 15.0f, 3850.0f, true, -1));
+
+    // 6. Pitting after a driven lap and passing pit-lane S/F -> logs INLAP cleanly
+    TEST_ASSERT_EQUAL_UINT8(
+        hud_pure::SF_PIT_INLAP_FINISH,
+        hud_pure::evaluateStartFinishCrossing(
+            true, inPit, 55.0f, true, 0.0f, 0.0f,
+            false, false, true, 0.0f, 0.0f, 3600.0f, 108.0f, 3850.0f, true, 1));
+
+    // 7. Clean outlap finishing on main track heading forward -> starts Timed Lap 1
+    TEST_ASSERT_EQUAL_UINT8(
+        hud_pure::SF_START_OR_FINISH,
+        hud_pure::evaluateStartFinishCrossing(
+            false, onMain, 145.0f, true, 3.0f, 0.0f,
+            false, true, false, 3400.0f, 95.0f, 3500.0f, 98.0f, 3850.0f, true, 1));
+
+    // 8. Paddock shortcut (only 450m of 3850m circuit) -> SF_SHORTCUT_INVALID (never PB!)
+    TEST_ASSERT_EQUAL_UINT8(
+        hud_pure::SF_SHORTCUT_INVALID,
+        hud_pure::evaluateStartFinishCrossing(
+            false, onMain, 110.0f, true, 2.0f, 0.0f,
+            false, false, false, 120.0f, 4.0f, 450.0f, 24.0f, 3850.0f, true, -1));
+
+    // 9. Clean full flying lap -> SF_START_OR_FINISH
+    TEST_ASSERT_EQUAL_UINT8(
+        hud_pure::SF_START_OR_FINISH,
+        hud_pure::evaluateStartFinishCrossing(
+            false, onMain, 165.0f, true, 358.0f, 0.0f,
+            false, false, false, 3800.0f, 101.0f, 3840.0f, 102.3f, 3850.0f, true, 1));
+
+    // 10. GNSS hAcc uncertainty allowance for off-track limits (HDOP 1.2-1.8 tuned)
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, hud_pure::trackLimitHAccMarginM(0.6f));
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.715f, hud_pure::trackLimitHAccMarginM(2.0f));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 1.75f, hud_pure::trackLimitHAccMarginM(5.0f));
+}
+
+void test_pose_fusion_2d_hdop_multipath_rejection(void) {
+    // Drive straight North at 12 m/s (~43 km/h) under realistic HDOP 1.6 / hAcc 2.2m
+    const double lat0 = 40.617000;
+    const double lon0 = -3.585000;
+    const double latScale = 111132.0;
+    const double lonScale = 111320.0 * cos(lat0 * 0.01745329251994329577);
+    const float spdMps = 12.0f;
+    const float dt = 0.005f;
+
+    hud_pure::TrackPoseFusion2D pf;
+    pf.resetYawSignCal(-1.0f);
+    double trueLat = lat0, trueLon = lon0;
+    TEST_ASSERT_TRUE(pf.updateGnss(trueLat, trueLon, 0.0f, spdMps, 2.2f, 0.092f, 1.6f));
+
+    // Propagate 0.5s (100 ticks) straight North with clean HDOP 1.6 updates
+    for (int i = 1; i <= 100; i++) {
+        trueLat += (double)(spdMps * dt) / latScale;
+        pf.predict(spdMps, 0.0f, dt, true);
+        if ((i % 20) == 0) {
+            TEST_ASSERT_TRUE(pf.updateGnss(trueLat, trueLon, 0.0f, spdMps, 2.2f, 0.0f, 1.6f));
+        }
+    }
+    const float preSpikeE = pf.posE;
+
+    // Inject a 9m sideways multipath bounce with HDOP 5.70 (like TLOG0003 max spike)
+    const double spikeLon = trueLon + 9.0 / lonScale;
+    TEST_ASSERT_FALSE(pf.updateGnss(trueLat, spikeLon, 0.0f, spdMps, 2.8f, 0.0f, 5.70f));
+    // Fused car dot must stay untouched on track!
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, preSpikeE, pf.posE);
+    TEST_ASSERT_EQUAL_UINT8(1, pf.consecutiveRejects);
+
+    // Wild 35m teleport with HDOP 5.70 must also be rejected on first spike
+    const double wildLon = trueLon + 35.0 / lonScale;
+    TEST_ASSERT_FALSE(pf.updateGnss(trueLat, wildLon, 0.0f, spdMps, 4.0f, 0.0f, 5.70f));
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, preSpikeE, pf.posE);
+
+    // Normal HDOP 1.6 fix resumes -> accepted and resets reject counter
+    trueLat += (double)(spdMps * 0.1f) / latScale;
+    for (int i = 0; i < 20; i++) pf.predict(spdMps, 0.0f, dt, true);
+    TEST_ASSERT_TRUE(pf.updateGnss(trueLat, trueLon, 0.0f, spdMps, 2.2f, 0.0f, 1.6f));
+    TEST_ASSERT_EQUAL_UINT8(0, pf.consecutiveRejects);
+
+    // Sustained 8m real offset over 4 consecutive epochs -> rejected 3x, accepted on 4th
+    const double shiftLon = trueLon + 8.0 / lonScale;
+    TEST_ASSERT_FALSE(pf.updateGnss(trueLat, shiftLon, 0.0f, spdMps, 2.2f, 0.0f, 1.7f));
+    TEST_ASSERT_FALSE(pf.updateGnss(trueLat, shiftLon, 0.0f, spdMps, 2.2f, 0.0f, 1.7f));
+    TEST_ASSERT_FALSE(pf.updateGnss(trueLat, shiftLon, 0.0f, spdMps, 2.2f, 0.0f, 1.7f));
+    TEST_ASSERT_TRUE(pf.updateGnss(trueLat, shiftLon, 0.0f, spdMps, 2.2f, 0.0f, 1.7f));
+    TEST_ASSERT_EQUAL_UINT8(0, pf.consecutiveRejects);
+    TEST_ASSERT_TRUE(pf.posE > preSpikeE + 0.8f);
+}
+
+void test_inertial_lat_g_polarity_and_nan_safety(void) {
+    // Kinematic +Y (right turn, +0.92g) maps to inertial -0.92g (left tower / left G-ball)
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, -0.92f, hud_pure::inertialLatG(0.92f));
+    // Kinematic -Y (left turn, -0.92g) maps to inertial +0.92g (right tower / right G-ball)
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, +0.92f, hud_pure::inertialLatG(-0.92f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.0f, hud_pure::inertialLatG(0.0f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.0f, hud_pure::inertialLatG(NAN));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.0f, hud_pure::inertialLatG(INFINITY));
+}
+
+void test_pose_fusion_2d_hairpin_tangent_overshoot_and_sustained_hdop6(void) {
+    const double lat0 = 43.479500;
+    const double lon0 = -3.795500;
+    const double kD2R = 0.01745329251994329577;
+    const double lonScale = 111320.0 * cos(lat0 * kD2R);
+    const double latScale = 111132.0;
+    const float spdMps = 16.0f; // 57.6 km/h
+    const float dt = 0.005f;
+
+    hud_pure::TrackPoseFusion2D pf;
+    pf.resetYawSignCal(-1.0f);
+    double trueLat = lat0, trueLon = lon0;
+    float trueHead = 0.0f;
+    TEST_ASSERT_TRUE(pf.updateGnss(trueLat, trueLon, trueHead, spdMps, 1.0f, 0.0f, 1.0f));
+
+    // Phase 1 (2.0s straight North) with +1.2 deg/s constant gyro Z-bias:
+    // verify tight straight-line GPS tracking AND online gyro bias estimation.
+    pf.setLockedYawSign(-1.0f);
+    const float injectedBiasDps = 1.2f;
+    for (int i = 1; i <= 400; ++i) {
+        trueLat += (double)(spdMps * dt) / latScale;
+        pf.predict(spdMps, injectedBiasDps, dt, true, 0.0f);
+        if ((i % 20) == 0) {
+            TEST_ASSERT_TRUE(pf.updateGnss(trueLat, trueLon, 0.0f, spdMps, 1.0f, 0.0f, 1.0f));
+        }
+    }
+    TEST_ASSERT_TRUE(pf.gyroBiasDps > 0.25f);
+    TEST_ASSERT_FLOAT_WITHIN(0.25f, 0.0f, (float)((pf.fusedLon - trueLon) * lonScale));
+
+    // Phase 2 (2.5s = 25 GNSS epochs @ 10Hz): sharp 112.5 deg right-hand hairpin
+    // (+45 deg/s CW) while GNSS simultaneously suffers an HDOP=6.2 burst AND
+    // projects straight North off the outside tangent ("thinks still going straight").
+    const double cornerEntryLat = trueLat;
+    const double cornerEntryLon = trueLon;
+    float maxCornerErrM = 0.0f;
+    uint16_t rejectedBurstCnt = 0;
+    for (int i = 1; i <= 500; ++i) {
+        const float turnDps = 45.0f;
+        const float kinLatG = (spdMps * (turnDps * (float)kD2R)) / 9.80665f;
+        const float dH = turnDps * dt;
+        const float midRad = (float)((trueHead + 0.5f * dH) * kD2R);
+        trueLat += (double)(spdMps * dt * cosf(midRad)) / latScale;
+        trueLon += (double)(spdMps * dt * sinf(midRad)) / lonScale;
+        trueHead = hud_pure::TrackPoseFusion2D::wrap360(trueHead + dH);
+
+        pf.predict(spdMps, -turnDps + pf.gyroBiasDps, dt, true, kinLatG);
+
+        if ((i % 20) == 0) {
+            const double tangentOvershootLat =
+                cornerEntryLat + (double)(spdMps * ((float)i * dt)) / latScale;
+            const bool accepted = pf.updateGnss(
+                tangentOvershootLat, cornerEntryLon, 0.0f, spdMps, 4.5f, 0.0f, 6.2f);
+            if (!accepted) {
+                rejectedBurstCnt++;
+            }
+        }
+        const float eE = (float)((pf.fusedLon - trueLon) * lonScale);
+        const float eN = (float)((pf.fusedLat - trueLat) * latScale);
+        const float errM = hypotf(eE, eN);
+        if (errM > maxCornerErrM) maxCornerErrM = errM;
+    }
+    // Raw tangent-overshot GPS is >25m off-track by apex/exit; 200Hz fused pose
+    // rejects the sustained HDOP=6.2 burst (>20 epochs, NOT collapsing at 3!)
+    // and stays within <1.2m of the true hairpin arc with track-limit cooldown armed.
+    TEST_ASSERT_TRUE(rejectedBurstCnt >= 20U);
+    TEST_ASSERT_LESS_THAN_FLOAT(1.20f, maxCornerErrM);
+    TEST_ASSERT_FALSE(pf.isTrackLimitSettled());
+
+    // Multi-epoch moderate corner (15 deg/s = only 1.5 deg per 10Hz epoch) +
+    // centripetal latG yaw-sign auto-calibration test
+    hud_pure::TrackPoseFusion2D pfGentle;
+    pfGentle.resetYawSignCal(-1.0f);
+    double gLat = lat0, gLon = lon0;
+    float gHead = 0.0f;
+    pfGentle.updateGnss(gLat, gLon, gHead, 20.0f, 1.1f, 0.0f, 1.1f);
+    for (int i = 1; i <= 320; ++i) {
+        const float turnDps = 15.0f; // 1.5 deg per 10Hz epoch (< old 3.0 deg threshold!)
+        const float kinLatG = (20.0f * (turnDps * (float)kD2R)) / 9.80665f;
+        const float dH = turnDps * dt;
+        const float midRad = (float)((gHead + 0.5f * dH) * kD2R);
+        gLat += (double)(20.0f * dt * cosf(midRad)) / latScale;
+        gLon += (double)(20.0f * dt * sinf(midRad)) / lonScale;
+        gHead = hud_pure::TrackPoseFusion2D::wrap360(gHead + dH);
+        // Simulate inverted gyro (+15 dps on right turn)
+        pfGentle.predict(20.0f, +turnDps, dt, true, kinLatG);
+        if ((i % 20) == 0) {
+            pfGentle.updateGnss(gLat, gLon, gHead, 20.0f, 1.1f, 0.0f, 1.1f);
+        }
+    }
+    TEST_ASSERT_TRUE(pfGentle.yawSignLocked);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, +1.0f, pfGentle.yawSign);
+}
+
+void test_pit_exit_upstream_of_sf_and_adaptive_gate_margin(void) {
+    const hud_pure::TrackSurfaceClass onMain =
+        hud_pure::classifyTrackSurface(true, 1.8f, -3.5f, true, 10.0f, 7.0f, true);
+    const hud_pure::TrackSurfaceClass onMergeApron =
+        hud_pure::classifyTrackSurface(true, 7.0f, 5.8f, true, 9.5f, 7.0f, true);
+    const hud_pure::TrackSurfaceClass inPit =
+        hud_pure::classifyTrackSurface(true, 14.0f, 7.5f, true, 1.5f, 8.0f, true);
+
+    // 1. Pit exit 10m (0.35s) upstream of S/F: WITHOUT recentPitExit, approach guard
+    //    blocks paddock cuts; WITH recentPitExit, both OUTLAP and IDLE Hot-Start
+    //    immediately trigger Timed Lap 1!
+    TEST_ASSERT_EQUAL_UINT8(
+        hud_pure::SF_REJECT,
+        hud_pure::evaluateStartFinishCrossing(
+            false, onMain, 52.0f, true, 3.0f, 0.0f,
+            false, true, false, 10.0f, 0.35f, 10.0f, 0.35f, 2400.0f, true, -1, false));
+    TEST_ASSERT_EQUAL_UINT8(
+        hud_pure::SF_START_OR_FINISH,
+        hud_pure::evaluateStartFinishCrossing(
+            false, onMain, 52.0f, true, 3.0f, 0.0f,
+            false, true, false, 10.0f, 0.35f, 10.0f, 0.35f, 2400.0f, true, -1, true));
+    TEST_ASSERT_EQUAL_UINT8(
+        hud_pure::SF_START_OR_FINISH,
+        hud_pure::evaluateStartFinishCrossing(
+            false, onMergeApron, 48.0f, true, 4.0f, 0.0f,
+            true, false, false, 6.0f, 0.25f, 0.0f, 0.0f, 2400.0f, true, -1, true, 1.5f));
+
+    // 2. Driving inside pit lane past S/F MUST still be rejected even if recentPitExit=true
+    TEST_ASSERT_EQUAL_UINT8(
+        hud_pure::SF_REJECT,
+        hud_pure::evaluateStartFinishCrossing(
+            true, inPit, 55.0f, true, 0.0f, 0.0f,
+            false, true, false, 10.0f, 0.35f, 10.0f, 0.35f, 2400.0f, true, -1, true));
+
+    // 3. Adaptive S/F lateral gate capture margin catches valid crossings slightly past
+    //    narrow user-drawn gate posts while rejecting adjacent roads & reverse crossings
+    const double lat0 = 43.4795;
+    const double lon0 = -3.7955;
+    const double lonScale = 111320.0 * cos(lat0 * 0.01745329251994329577);
+    const hud_pure::GateLine2D narrowSf =
+        hud_pure::makePerpGateFromPoint(lat0, lon0, 0.0f, 5.0f); // 10m total width
+    float crossT = 0.0f, frac = 0.0f;
+    const double lonEast7m = lon0 + 7.0 / lonScale; // 2m outside 5m half-width post
+    TEST_ASSERT_FALSE(hud_pure::checkGateCrossing2D(
+        43.47945, lonEast7m, 5.00f, 43.47955, lonEast7m, 5.05f, narrowSf, crossT, frac, 0.0f));
+    TEST_ASSERT_TRUE(hud_pure::checkGateCrossing2D(
+        43.47945, lonEast7m, 5.00f, 43.47955, lonEast7m, 5.05f, narrowSf, crossT, frac, 3.5f));
+    // Reverse crossing with extra width still strictly rejected
+    TEST_ASSERT_FALSE(hud_pure::checkGateCrossing2D(
+        43.47955, lonEast7m, 5.00f, 43.47945, lonEast7m, 5.05f, narrowSf, crossT, frac, 3.5f));
+    // Adjacent service road 16m away still rejected
+    const double lonEast16m = lon0 + 16.0 / lonScale;
+    TEST_ASSERT_FALSE(hud_pure::checkGateCrossing2D(
+        43.47945, lonEast16m, 5.00f, 43.47955, lonEast16m, 5.05f, narrowSf, crossT, frac, 3.5f));
+}
+
+void test_persisted_track_ref_trf1_codec_downsample_and_crc(void) {
+    static RefTracePt denseTrace[900];
+    const float totalLenM = 3600.0f;
+    const float totalSec = 96.420f;
+    for (size_t i = 0; i < 900; ++i) {
+        const float u = (float)i / 899.0f;
+        denseTrace[i].distM = u * totalLenM;
+        denseTrace[i].timeSec = u * totalSec;
+        denseTrace[i].speedKph = 110.0f + 35.0f * sinf(u * 6.28318f);
+        denseTrace[i].lat = 43.479500 + 0.0020 * sin((double)u * 6.28318);
+        denseTrace[i].lon = -3.795500 + 0.0025 * cos((double)u * 6.28318);
+    }
+
+    static uint8_t blob[hud_pure::MAX_PERSISTED_REF_BYTES];
+    const size_t encBytes = hud_pure::encodePersistedTrackRef(
+        denseTrace, 900, totalLenM, totalSec, false, blob, sizeof(blob));
+    TEST_ASSERT_TRUE(encBytes > sizeof(hud_pure::PersistedTrackRefHdr));
+    TEST_ASSERT_TRUE(encBytes <= hud_pure::MAX_PERSISTED_REF_BYTES);
+
+    static RefTracePt decoded[400];
+    size_t decCount = 0;
+    float decLenM = 0.0f, decTimeSec = 0.0f;
+    TEST_ASSERT_TRUE(hud_pure::decodePersistedTrackRef(
+        blob, encBytes, false, decoded, 400, decCount, decLenM, decTimeSec));
+    TEST_ASSERT_EQUAL_UINT32(hud_pure::MAX_PERSISTED_REF_PTS, (uint32_t)decCount);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, totalLenM, decLenM);
+    TEST_ASSERT_FLOAT_WITHIN(0.002f, totalSec, decTimeSec);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, decoded[0].distM);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, totalLenM, decoded[decCount - 1].distM);
+    TEST_ASSERT_FLOAT_WITHIN(0.002f, totalSec, decoded[decCount - 1].timeSec);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, (float)denseTrace[0].lat, (float)decoded[0].lat);
+    for (size_t i = 1; i < decCount; ++i) {
+        TEST_ASSERT_TRUE(decoded[i].distM > decoded[i - 1].distM);
+    }
+
+    // Wrong track direction flag must reject cleanly
+    TEST_ASSERT_FALSE(hud_pure::decodePersistedTrackRef(
+        blob, encBytes, true, decoded, 400, decCount, decLenM, decTimeSec));
+
+    // 1-bit payload corruption must fail CRC32 check
+    blob[encBytes / 2] ^= 0x04U;
+    TEST_ASSERT_FALSE(hud_pure::decodePersistedTrackRef(
+        blob, encBytes, false, decoded, 400, decCount, decLenM, decTimeSec));
+}
+
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -934,5 +1382,12 @@ int main(int argc, char** argv) {
     RUN_TEST(test_friends_mode_v2_helpers);
     RUN_TEST(test_audit_regression_guards);
     RUN_TEST(test_friends_created_driver_cycling);
+    RUN_TEST(test_pose_fusion_2d_cornering_and_yaw_sign);
+    RUN_TEST(test_racetrack_pit_lane_offtrack_and_sf_rules);
+    RUN_TEST(test_pose_fusion_2d_hdop_multipath_rejection);
+    RUN_TEST(test_inertial_lat_g_polarity_and_nan_safety);
+    RUN_TEST(test_pose_fusion_2d_hairpin_tangent_overshoot_and_sustained_hdop6);
+    RUN_TEST(test_pit_exit_upstream_of_sf_and_adaptive_gate_margin);
+    RUN_TEST(test_persisted_track_ref_trf1_codec_downsample_and_crc);
     return UNITY_END();
 }

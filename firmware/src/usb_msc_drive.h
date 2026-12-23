@@ -22,32 +22,35 @@
 // USB flash drive when connected to any PC / Mac / phone via USB-C.
 //
 // Architecture:
-// - Logical 16 MB FAT16 volume (32,768 sectors x 512 B, 4 sectors/cluster =
-//   8,167 data clusters >= 4085 so Windows fastfat.sys / macOS / Linux mount
-//   it strictly as 16-bit FAT16).
-// - Backed by a 1.25 MB PSRAM window (2,560 sectors = 1,310,720 bytes) so
-//   TinyUSB SCSI READ10/WRITE10 callbacks execute in <3 us via pure memcpy
+// - 1:1 backed 2.50 MB FAT16 volume (5,120 sectors x 512 B, 1 sector/cluster =
+//   5,047 data clusters >= 4085 so Windows fastfat.sys / macOS / Linux mount
+//   it strictly as 16-bit FAT16 without ever overflowing the PSRAM backing).
+// - TinyUSB SCSI READ10/WRITE10 callbacks execute in <3 us via pure memcpy
 //   without ever touching LittleFS or blocking the priority-24 usbd task.
 // ============================================================================
 
 class HudUsbDrive {
 public:
-    static constexpr uint32_t TOTAL_SECTORS       = 32768; // 16 MB logical FAT16 volume
+    static constexpr uint32_t PSRAM_SECTORS       = 5120;  // 2.50 MB physical PSRAM backing window
+    static constexpr uint32_t TOTAL_SECTORS       = PSRAM_SECTORS; // 2.50 MB logical FAT16 volume (1:1 backed)
     static constexpr uint16_t SECTOR_SIZE         = 512;
-    static constexpr uint8_t  SECTORS_PER_CLUSTER = 4;     // 2,048 bytes / cluster (8,167 clusters = FAT16)
+    static constexpr uint8_t  SECTORS_PER_CLUSTER = 1;     // 512 B / cluster (5,047 data clusters -> valid FAT16)
     static constexpr uint16_t CLUSTER_BYTES       = SECTOR_SIZE * SECTORS_PER_CLUSTER;
     static constexpr uint16_t RESERVED_SECTORS    = 1;     // LBA 0 = Boot Sector
     static constexpr uint8_t  NUM_FATS            = 2;
-    static constexpr uint16_t SECTORS_PER_FAT     = 32;    // 32 sectors/FAT = 8,192 FAT16 entries
-    static constexpr uint16_t ROOT_DIR_ENTRIES    = 512;   // 32 sectors (LBA 65..96)
+    static constexpr uint16_t SECTORS_PER_FAT     = 20;    // 20 sectors/FAT = 5,120 FAT16 entries (>= 5,049 needed)
+    static constexpr uint16_t ROOT_DIR_ENTRIES    = 512;   // 32 sectors (LBA 41..72)
     static constexpr uint16_t ROOT_DIR_SECTORS    = (ROOT_DIR_ENTRIES * 32) / SECTOR_SIZE;
     static constexpr uint16_t FAT1_LBA            = RESERVED_SECTORS;                     // LBA 1
-    static constexpr uint16_t FAT2_LBA            = FAT1_LBA + SECTORS_PER_FAT;           // LBA 33
-    static constexpr uint16_t ROOT_DIR_LBA        = FAT2_LBA + SECTORS_PER_FAT;           // LBA 65
-    static constexpr uint16_t FIRST_DATA_LBA      = ROOT_DIR_LBA + ROOT_DIR_SECTORS;      // LBA 97
-    static constexpr uint32_t PSRAM_SECTORS       = 5120;  // 2.50 MB physical PSRAM backing window (2x telemetry capacity)
+    static constexpr uint16_t FAT2_LBA            = FAT1_LBA + SECTORS_PER_FAT;           // LBA 21
+    static constexpr uint16_t ROOT_DIR_LBA        = FAT2_LBA + SECTORS_PER_FAT;           // LBA 41
+    static constexpr uint16_t FIRST_DATA_LBA      = ROOT_DIR_LBA + ROOT_DIR_SECTORS;      // LBA 73
     static constexpr uint32_t PSRAM_BYTES         = PSRAM_SECTORS * SECTOR_SIZE;
-    static constexpr uint16_t MAX_PSRAM_CLUSTERS  = (uint16_t)((PSRAM_SECTORS - FIRST_DATA_LBA) / SECTORS_PER_CLUSTER);
+    static constexpr uint16_t MAX_PSRAM_CLUSTERS  = (uint16_t)((PSRAM_SECTORS - FIRST_DATA_LBA) / SECTORS_PER_CLUSTER); // 5047
+
+    static_assert(TOTAL_SECTORS == PSRAM_SECTORS, "Logical FAT16 volume must match PSRAM backing");
+    static_assert(MAX_PSRAM_CLUSTERS >= 4085 && MAX_PSRAM_CLUSTERS < 65525, "FAT16 requires 4085..65524 clusters");
+    static_assert((uint32_t)SECTORS_PER_FAT * (SECTOR_SIZE / 2U) >= (uint32_t)MAX_PSRAM_CLUSTERS + 2U, "FAT16 table too small");
 
     static HudUsbDrive& instance() {
         static HudUsbDrive inst;
@@ -90,16 +93,23 @@ public:
         pendingRefresh_ = true;
     }
 
+    static bool isBusyDriving() {
+        return (S.runState == STATE_RUNNING ||
+                S.runState == STATE_STAGING_COUNTDOWN ||
+                S.speedKph > 10.0f);
+    }
+
     void processPending() {
         if (!diskBuf_) return;
         if (pendingRefresh_) {
+            if (isBusyDriving()) return;
             bool pulse = pendingRemountPulse_;
             pendingRefresh_ = false;
             pendingRemountPulse_ = false;
             rebuildFromLittleFs(pulse);
             return;
         }
-        if (hostWriteDirty_ && (millis() - lastHostWriteMs_) >= 1500UL) {
+        if (hostWriteDirty_ && !isBusyDriving() && (millis() - lastHostWriteMs_) >= 1500UL) {
             hostWriteDirty_ = false;
             scanHostWrittenTracks();
         }
@@ -111,7 +121,12 @@ public:
     bool hasPendingRefresh() const { return pendingRefresh_; }
 
     void rebuildFromLittleFs(bool remountPulse) {
+        (void)remountPulse;
         if (!diskBuf_ || S.powerPhase == PHASE_SLEEP) return;
+        if (isBusyDriving()) {
+            requestRefresh(true);
+            return;
+        }
         rebuildStage_ = 1;
 
         // Flush any buffered telemetry records in RAM to LittleFS before
@@ -127,24 +142,35 @@ public:
         rebuildStage_ = 2;
         mediaAllowed_.store(false, std::memory_order_release);
 #if !ARDUINO_USB_MODE
-        // Unmount MSC media during explicit FAT16 remounts so Windows/macOS observe
-        // NOT_READY and invalidate cached FAT1/cluster state on remount.
-        // Silent background refreshes keep MSC mounted while mediaAllowed_ guards diskBuf_.
-        if (remountPulse) {
-            msc_.mediaPresent(false);
-        }
+        // Always pulse MSC media offline on rebuild so Windows/macOS observe
+        // NOT_READY and invalidate cached FAT1/directory/cluster state on remount.
+        msc_.mediaPresent(false);
 #endif
         // Wait briefly for any in-flight TinyUSB prio-24 SCSI read/write callback to finish
         for (int w = 0; w < 25 && mscIoInFlight_.load(std::memory_order_acquire) > 0; w++) {
             vTaskDelay(pdMS_TO_TICKS(2));
         }
-        if (remountPulse) {
-            // Hold NOT_READY across at least one Windows 1 Hz TEST_UNIT_READY poll
-            // so fastfat.sys drops its cached directory/FAT tables cleanly.
-            for (int w = 0; w < 12; w++) {
-                feedWdtSafe();
-                vTaskDelay(pdMS_TO_TICKS(100));
-            }
+        // Hold NOT_READY across at least one Windows 1 Hz TEST_UNIT_READY poll
+        // so fastfat.sys drops its cached directory/FAT tables cleanly.
+        for (int w = 0; w < 12 && S.powerPhase != PHASE_SLEEP; w++) {
+            feedWdtSafe();
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        if (S.powerPhase == PHASE_SLEEP) {
+            rebuildStage_ = 0;
+            return;
+        }
+
+        // Process any pending host-written tracks BEFORE acquiring xSdMutex or
+        // formatting FAT16 (scanHostWrittenTracks acquires non-recursive xSdMutex
+        // via importCustomTrackJson / importNotesFromTrackJson).
+        if (formatted_ && hostWriteDirty_ && S.powerPhase != PHASE_SLEEP) {
+            hostWriteDirty_ = false;
+            scanHostWrittenTracks();
+        }
+        if (S.powerPhase == PHASE_SLEEP) {
+            rebuildStage_ = 0;
+            return;
         }
 
         rebuildStage_ = 3;
@@ -154,10 +180,8 @@ public:
             if (formatted_) {
                 mediaAllowed_.store(true, std::memory_order_release);
 #if !ARDUINO_USB_MODE
-                if (remountPulse || !mscMounted_) {
-                    msc_.mediaPresent(true);
-                    mscMounted_ = true;
-                }
+                msc_.mediaPresent(true);
+                mscMounted_ = true;
 #endif
             }
             rebuildStage_ = 0;
@@ -271,10 +295,8 @@ public:
         if (S.powerPhase != PHASE_SLEEP) {
             mediaAllowed_.store(true, std::memory_order_release);
 #if !ARDUINO_USB_MODE
-            if (remountPulse || !mscMounted_) {
-                msc_.mediaPresent(true);
-                mscMounted_ = true;
-            }
+            msc_.mediaPresent(true);
+            mscMounted_ = true;
 #endif
         }
         rebuildStage_ = 0;
@@ -566,13 +588,13 @@ private:
         bpb[0] = 0xEB; bpb[1] = 0x3C; bpb[2] = 0x90;
         memcpy(bpb + 3, "MSDOS5.0", 8);
         putLe16(bpb + 11, SECTOR_SIZE);          // BytsPerSec = 512
-        bpb[13] = SECTORS_PER_CLUSTER;           // SecPerClus = 4 (2 KB)
+        bpb[13] = SECTORS_PER_CLUSTER;           // SecPerClus = 1 (512 B)
         putLe16(bpb + 14, RESERVED_SECTORS);     // RsvdSecCnt = 1
         bpb[16] = NUM_FATS;                      // NumFATs = 2
         putLe16(bpb + 17, ROOT_DIR_ENTRIES);     // RootEntCnt = 512
-        putLe16(bpb + 19, (uint16_t)TOTAL_SECTORS); // TotSec16 = 32768
+        putLe16(bpb + 19, (uint16_t)TOTAL_SECTORS); // TotSec16 = 5120 (2.50 MB)
         bpb[21] = 0xF8;                          // Media = Fixed/Removable Disk
-        putLe16(bpb + 22, SECTORS_PER_FAT);      // FATSz16 = 32
+        putLe16(bpb + 22, SECTORS_PER_FAT);      // FATSz16 = 20
         putLe16(bpb + 24, 32);                   // SecPerTrk
         putLe16(bpb + 26, 64);                   // NumHeads
         putLe32(bpb + 28, 0);                    // HiddSec
