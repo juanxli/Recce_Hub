@@ -14,3 +14,6 @@ logs/
 stage-planner-pages/
 .DS_Store
 Thumbs.db
+
+*.obj
+recce logs/

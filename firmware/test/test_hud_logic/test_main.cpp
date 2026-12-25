@@ -2,6 +2,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "hud_granular_cfg.h"
 #include "hud_logic_pure.h"
 #include "hud_i18n.h"
 #include "codriver_soundbank.h"
@@ -205,30 +206,273 @@ void test_gate_line_2d_and_crossing_interpolation(void) {
     TEST_ASSERT_TRUE(fabs(gate.lonA - gate.lonB) > 0.0001);
     TEST_ASSERT_FLOAT_WITHIN(1e-5f, (float)gate.latA, (float)gate.latB);
 
-    // Move due North across gate midpoint from t=10.00s to t=10.04s (25 Hz fix)
+    // Move due North across gate midpoint from t=10.00s to t=10.10s (10 Hz fix, ~4.42m = 159 km/h)
     float crossT = 0.0f;
     float frac = 0.0f;
     const bool hit = hud_pure::checkGateCrossing2D(
-        40.61691, -3.585, 10.00f,
-        40.61709, -3.585, 10.04f,
+        40.61698, -3.585, 10.00f,
+        40.61702, -3.585, 10.10f,
         gate, crossT, frac);
     TEST_ASSERT_TRUE(hit);
     TEST_ASSERT_FLOAT_WITHIN(0.05f, 0.50f, frac);
-    TEST_ASSERT_FLOAT_WITHIN(0.005f, 10.02f, crossT);
+    TEST_ASSERT_FLOAT_WITHIN(0.005f, 10.05f, crossT);
 
     // Opposite heading crossing (due South through Northbound gate) must be rejected
     const bool revHit = hud_pure::checkGateCrossing2D(
-        40.61709, -3.585, 11.00f,
-        40.61691, -3.585, 11.04f,
+        40.61702, -3.585, 11.00f,
+        40.61698, -3.585, 11.10f,
         gate, crossT, frac);
     TEST_ASSERT_FALSE(revHit);
 
     // Missed gate far to the East must be rejected
     const bool missHit = hud_pure::checkGateCrossing2D(
-        40.61691, -3.5840, 12.00f,
-        40.61709, -3.5840, 12.04f,
+        40.61698, -3.5840, 12.00f,
+        40.61702, -3.5840, 12.10f,
         gate, crossT, frac);
     TEST_ASSERT_FALSE(missHit);
+}
+
+void test_gate_crossing_teleport_and_extra_width_cap(void) {
+    const double lat0 = 40.617;
+    const double lon0 = -3.585;
+    const double lonScale = 111320.0 * cos(lat0 * 0.01745329251994329577);
+    const hud_pure::GateLine2D gate = hud_pure::makePerpGateFromPoint(lat0, lon0, 0.0f, 15.0f);
+    float crossT = 0.0f;
+    float frac = 0.0f;
+
+    // Step just under 18.0 m (~17.69 m) accepted
+    TEST_ASSERT_TRUE(hud_pure::checkGateCrossing2D(
+        40.61692, lon0, 10.00f,
+        40.61708, lon0, 10.10f,
+        gate, crossT, frac));
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 0.50f, frac);
+
+    // Teleport steps > 18.0 m (~18.79 m and ~22.11 m) strictly rejected
+    TEST_ASSERT_FALSE(hud_pure::checkGateCrossing2D(
+        40.616915, lon0, 10.00f,
+        40.617085, lon0, 10.10f,
+        gate, crossT, frac));
+    TEST_ASSERT_FALSE(hud_pure::checkGateCrossing2D(
+        40.61690, lon0, 10.00f,
+        40.61710, lon0, 10.10f,
+        gate, crossT, frac));
+
+    // extraHalfWidthM cap at 0.25 * slen:
+    // Gate halfWidth=5.0 m => slen=10.0 m => max extraFrac=0.25 (2.5 m) + base 0.02 (0.2 m)
+    // => max capture distance from center = 5.0 + 2.7 = 7.7 m even when extraHalfWidthM=10.0 m.
+    const hud_pure::GateLine2D narrowGate = hud_pure::makePerpGateFromPoint(lat0, lon0, 0.0f, 5.0f);
+    const double lonEast74m = lon0 + 7.4 / lonScale;
+    const double lonEast82m = lon0 + 8.2 / lonScale;
+    const double lonWest82m = lon0 - 8.2 / lonScale;
+
+    TEST_ASSERT_TRUE(hud_pure::checkGateCrossing2D(
+        40.61698, lonEast74m, 20.00f,
+        40.61702, lonEast74m, 20.10f,
+        narrowGate, crossT, frac, 10.0f));
+    TEST_ASSERT_FALSE(hud_pure::checkGateCrossing2D(
+        40.61698, lonEast82m, 20.00f,
+        40.61702, lonEast82m, 20.10f,
+        narrowGate, crossT, frac, 10.0f));
+    TEST_ASSERT_FALSE(hud_pure::checkGateCrossing2D(
+        40.61698, lonWest82m, 20.00f,
+        40.61702, lonWest82m, 20.10f,
+        narrowGate, crossT, frac, 10.0f));
+}
+
+void test_classify_track_surface_pit_hairpin_hysteresis(void) {
+    // Overlapping pit-exit / hairpin geometry (pitWidth=8m => pitHalfWidth=5m):
+    // Point is slightly over main kerb (mainExcess=0.6m) and inside pit corridor (pitDist=3.5m).
+    // On a flying lap (wasInPit=false), hysteresis keeps car onMainTrack=true, inPitCorridor=false.
+    const hud_pure::TrackSurfaceClass overlapFlying =
+        hud_pure::classifyTrackSurface(true, 4.5f, 0.6f, true, 3.5f, 8.0f, true, false);
+    TEST_ASSERT_TRUE(overlapFlying.onMainTrack);
+    TEST_ASSERT_FALSE(overlapFlying.inPitCorridor);
+
+    // On the exact same coordinates while exiting pits (wasInPit=true), hysteresis keeps inPitCorridor=true.
+    const hud_pure::TrackSurfaceClass overlapInPit =
+        hud_pure::classifyTrackSurface(true, 4.5f, 0.6f, true, 3.5f, 8.0f, true, true);
+    TEST_ASSERT_TRUE(overlapInPit.inPitCorridor);
+    TEST_ASSERT_FALSE(overlapInPit.onMainTrack);
+
+    // Even when closer to pit centerline (pitDist=2m vs mainCenter=6m), mainExcess=1.0m <= 1.2m
+    // protects flying lap (wasInPit=false), while wasInPit=true retains pit corridor (1.0m > 0.2m).
+    const hud_pure::TrackSurfaceClass edgeFlying =
+        hud_pure::classifyTrackSurface(true, 6.0f, 1.0f, true, 2.0f, 8.0f, true, false);
+    TEST_ASSERT_TRUE(edgeFlying.onMainTrack);
+    TEST_ASSERT_FALSE(edgeFlying.inPitCorridor);
+
+    const hud_pure::TrackSurfaceClass edgeInPit =
+        hud_pure::classifyTrackSurface(true, 6.0f, 1.0f, true, 2.0f, 8.0f, true, true);
+    TEST_ASSERT_TRUE(edgeInPit.inPitCorridor);
+    TEST_ASSERT_FALSE(edgeInPit.onMainTrack);
+
+    // Once merged cleanly onto main track (mainExcess=-2.0m <= 0.2m), wasInPit=true exits pit corridor.
+    const hud_pure::TrackSurfaceClass mergedMain =
+        hud_pure::classifyTrackSurface(true, 2.5f, -2.0f, true, 2.0f, 8.0f, true, true);
+    TEST_ASSERT_TRUE(mergedMain.onMainTrack);
+    TEST_ASSERT_FALSE(mergedMain.inPitCorridor);
+
+    // Clearly entering pit lane (mainExcess=2.5m > 1.2m and pitDist+1.5m < mainCenter) enters pit corridor.
+    const hud_pure::TrackSurfaceClass enterPit =
+        hud_pure::classifyTrackSurface(true, 8.0f, 2.5f, true, 2.0f, 8.0f, true, false);
+    TEST_ASSERT_TRUE(enterPit.inPitCorridor);
+    TEST_ASSERT_FALSE(enterPit.onMainTrack);
+}
+
+void test_pose_fusion_2d_low_speed_hairpin_200ms_lag(void) {
+    // Tight 45 km/h (12.5 m/s) R=15m hairpin (47.7 deg/s) with 200 ms delayed 10 Hz GNSS
+    // verifies manual ekfGnssLagMs=200ms stays well inside HIST_CAP=64 (320ms @ 200Hz)
+    // without cornering lag or outside-edge overshoot.
+    hud_pure::TrackPoseFusion2D pf;
+    const double lat0 = 40.6160;
+    const double lon0 = -3.5840;
+    const double kD2R = 0.01745329251994329577;
+    const double lonScale = 111320.0 * cos(lat0 * kD2R);
+    const double latScale = 111132.0;
+
+    double tLat[900], tLon[900];
+    float tHead[900];
+    double curLat = lat0, curLon = lon0;
+    float curHead = 0.0f;
+    const float spdMps = 12.5f; // 45 km/h
+    const float dt = 0.005f;
+    const int lagTicks = 40; // 200 ms @ 200 Hz
+
+    pf.setLockedYawSign(-1.0f);
+    pf.updateGnss(curLat, curLon, curHead, spdMps, 1.2f, 0.200f, 1.2f);
+
+    float maxFusedErrM = 0.0f;
+    float maxRawLagErrM = 0.0f;
+    for (int i = 0; i < 800; ++i) {
+        // 1.0s straight North, then 3.0s tight 47.7 deg/s right-hand hairpin (~143 deg)
+        const float turnDps = (i >= 200) ? 47.746f : 0.0f;
+        const float kinLatG = (spdMps * (turnDps * (float)kD2R)) / 9.80665f;
+        const float dH = turnDps * dt;
+        const float midRad = (float)((curHead + 0.5f * dH) * kD2R);
+        curLat += ((double)(spdMps * dt * cosf(midRad))) / latScale;
+        curLon += ((double)(spdMps * dt * sinf(midRad))) / lonScale;
+        curHead = hud_pure::TrackPoseFusion2D::wrap360(curHead + dH);
+        tLat[i] = curLat;
+        tLon[i] = curLon;
+        tHead[i] = curHead;
+
+        pf.predict(spdMps, -turnDps, dt, true, kinLatG);
+
+        if (i >= lagTicks && (i % 20) == 0) {
+            const int lagIdx = i - lagTicks;
+            TEST_ASSERT_TRUE(pf.updateGnss(
+                tLat[lagIdx], tLon[lagIdx], tHead[lagIdx], spdMps, 1.2f, 0.200f, 1.2f));
+        }
+
+        if (i >= 260) {
+            const float fErr = hypotf(
+                (float)((pf.fusedLon - curLon) * lonScale),
+                (float)((pf.fusedLat - curLat) * latScale));
+            if (fErr > maxFusedErrM) maxFusedErrM = fErr;
+
+            const int lastGnssIdx = (i >= lagTicks) ? ((i / 20) * 20 - lagTicks) : 0;
+            const float rErr = hypotf(
+                (float)((tLon[lastGnssIdx] - curLon) * lonScale),
+                (float)((tLat[lastGnssIdx] - curLat) * latScale));
+            if (rErr > maxRawLagErrM) maxRawLagErrM = rErr;
+        }
+    }
+    TEST_ASSERT_GREATER_THAN_FLOAT(2.2f, maxRawLagErrM);
+    TEST_ASSERT_LESS_THAN_FLOAT(0.50f, maxFusedErrM);
+}
+
+void test_pose_fusion_2d_hairpin_exit_and_chicane_lag_alignment(void) {
+    // Regression proof for time-aligning turn rate (predTurnDps) to t_now - effLag:
+    // At 45 km/h (12.5 m/s) in a tight R=15 m hairpin (+47.75 deg/s) with 200 ms GNSS lag,
+    // once the driver unwinds steering to 0 deg/s at hairpin exit (or reverses to -47.75 deg/s
+    // in a chicane), the next 2 GNSS epochs (t_exit+50ms, t_exit+150ms) STILL represent the car
+    // inside the right hairpin (t_obs = t_now - 200ms) and can carry outward tangent overshoot
+    // (-2.2m left of predH) and lagging heading (-10 deg).
+    const double lat0 = 40.6160;
+    const double lon0 = -3.5840;
+    const double kD2R = 0.01745329251994329577;
+    const double lonScale = 111320.0 * cos(lat0 * kD2R);
+    const double latScale = 111132.0;
+    const float spdMps = 12.5f; // 45 km/h
+    const float dt = 0.005f;
+    const int lagTicks = 40; // 200 ms @ 200 Hz
+
+    auto runTransition = [&](float postTurnDps, float& outMaxCrossErrM,
+                             float& outMaxHeadErrDeg, float& outAbsGyroBiasDps) {
+        hud_pure::TrackPoseFusion2D pf;
+        double tLat[400], tLon[400];
+        float tHead[400];
+        double curLat = lat0, curLon = lon0;
+        float curHead = 0.0f;
+
+        pf.setLockedYawSign(-1.0f);
+        pf.updateGnss(curLat, curLon, curHead, spdMps, 1.2f, 0.200f, 1.2f);
+
+        outMaxCrossErrM = 0.0f;
+        outMaxHeadErrDeg = 0.0f;
+        // 0..239 (1.2s): tight +47.75 deg/s right hairpin
+        // 240..319 (0.4s): exit straight (0 deg/s) or chicane reversal (-47.75 deg/s)
+        for (int i = 0; i < 320; ++i) {
+            const float turnDps = (i < 240) ? 47.746f : postTurnDps;
+            const float kinLatG = (spdMps * (turnDps * (float)kD2R)) / 9.80665f;
+            const float dH = turnDps * dt;
+            const float midRad = (float)((curHead + 0.5f * dH) * kD2R);
+            curLat += ((double)(spdMps * dt * cosf(midRad))) / latScale;
+            curLon += ((double)(spdMps * dt * sinf(midRad))) / lonScale;
+            curHead = hud_pure::TrackPoseFusion2D::wrap360(curHead + dH);
+            tLat[i] = curLat;
+            tLon[i] = curLon;
+            tHead[i] = curHead;
+
+            pf.predict(spdMps, -turnDps, dt, true, kinLatG);
+
+            if (i >= lagTicks && (i % 20) == 0) {
+                const int lagIdx = i - lagTicks;
+                double obsLat = tLat[lagIdx];
+                double obsLon = tLon[lagIdx];
+                float obsHead = tHead[lagIdx];
+                // Inject realistic outward tangent overshoot (-2.2m left of predH) and
+                // lagging heading (-10 deg) on the two hairpin-exit epochs whose obs timestamp
+                // (lagIdx < 240) is still inside the right hairpin after steering unwound/flipped.
+                if (i >= 240 && lagIdx < 240) {
+                    const float obsRad = (float)(tHead[lagIdx] * kD2R);
+                    const float nE = cosf(obsRad);
+                    const float nN = -sinf(obsRad);
+                    obsLon += (double)(-2.2f * nE) / lonScale;
+                    obsLat += (double)(-2.2f * nN) / latScale;
+                    obsHead = hud_pure::TrackPoseFusion2D::wrap360(tHead[lagIdx] - 10.0f);
+                }
+                pf.updateGnss(obsLat, obsLon, obsHead, spdMps, 1.2f, 0.200f, 1.2f);
+            }
+
+            if (i >= 240 && i < 280) {
+                const float eE = (float)((pf.fusedLon - curLon) * lonScale);
+                const float eN = (float)((pf.fusedLat - curLat) * latScale);
+                const float curRad = (float)(curHead * kD2R);
+                const float crossErr = fabsf(eE * cosf(curRad) - eN * sinf(curRad));
+                const float headErr = fabsf(hud_pure::TrackPoseFusion2D::wrap180(pf.headingDeg - curHead));
+                if (crossErr > outMaxCrossErrM) outMaxCrossErrM = crossErr;
+                if (headErr > outMaxHeadErrDeg) outMaxHeadErrDeg = headErr;
+            }
+            if (i == 279) {
+                outAbsGyroBiasDps = fabsf(pf.gyroBiasDps);
+            }
+        }
+    };
+
+    // Case 1: Hairpin exit to straight (0 deg/s)
+    float exitCrossErrM = 0.0f, exitHeadErrDeg = 0.0f, exitGyroBiasDps = 0.0f;
+    runTransition(0.0f, exitCrossErrM, exitHeadErrDeg, exitGyroBiasDps);
+    TEST_ASSERT_LESS_THAN_FLOAT(0.20f, exitCrossErrM);
+    TEST_ASSERT_LESS_THAN_FLOAT(1.00f, exitHeadErrDeg);
+    TEST_ASSERT_LESS_THAN_FLOAT(0.01f, exitGyroBiasDps);
+
+    // Case 2: Tight chicane reversal (+47.75 -> -47.75 deg/s)
+    float chicaneCrossErrM = 0.0f, chicaneHeadErrDeg = 0.0f, chicaneGyroBiasDps = 0.0f;
+    runTransition(-47.746f, chicaneCrossErrM, chicaneHeadErrDeg, chicaneGyroBiasDps);
+    TEST_ASSERT_LESS_THAN_FLOAT(0.20f, chicaneCrossErrM);
+    TEST_ASSERT_LESS_THAN_FLOAT(1.00f, chicaneHeadErrDeg);
+    TEST_ASSERT_LESS_THAN_FLOAT(0.01f, chicaneGyroBiasDps);
 }
 
 void test_pure_json_helpers_and_escape(void) {
@@ -320,7 +564,7 @@ void test_i18n_catalog_integrity(void) {
     TEST_ASSERT_EQUAL_STRING(kHudStrEs[STR_PIT_TITLE], hudTr(STR_PIT_TITLE, LANG_ES));
     TEST_ASSERT_EQUAL_STRING(kHudStrEn[STR_LANG_VAL], hudTr(STR_LANG_VAL, LANG_EN));
     TEST_ASSERT_EQUAL_STRING(kHudStrEs[STR_LANG_VAL], hudTr(STR_LANG_VAL, LANG_ES));
-    TEST_ASSERT_EQUAL_STRING("3. SINC.", hudTr(STR_PIT_TAB_SYNC, LANG_ES));
+    TEST_ASSERT_EQUAL_STRING("3. USB/DATOS", hudTr(STR_PIT_TAB_SYNC, LANG_ES));
     TEST_ASSERT_EQUAL_STRING("EDIT PROFILE", hudTr(STR_EDIT_TAG, LANG_EN));
     TEST_ASSERT_EQUAL_STRING("EDITAR PERFIL", hudTr(STR_EDIT_TAG, LANG_ES));
     TEST_ASSERT_EQUAL_STRING("V. BOX: ON", hudTr(STR_INLAP_ON, LANG_ES));
@@ -331,7 +575,7 @@ void test_i18n_catalog_integrity(void) {
     TEST_ASSERT_EQUAL_STRING("CUSTOM PIT", hudTr(STR_PIT_TITLE, LANG_ES));
     TEST_ASSERT_EQUAL_STRING("BOX ON", hudTr(STR_INLAP_ON, LANG_ES));
     // Non-overridden ES key falls back to compiled table; EN unaffected
-    TEST_ASSERT_EQUAL_STRING("3. SINC.", hudTr(STR_PIT_TAB_SYNC, LANG_ES));
+    TEST_ASSERT_EQUAL_STRING("3. USB/DATOS", hudTr(STR_PIT_TAB_SYNC, LANG_ES));
     TEST_ASSERT_EQUAL_STRING("TRACK-DAY & PIT HUB", hudTr(STR_PIT_TITLE, LANG_EN));
     HudI18n::instance().clearOverrides();
     TEST_ASSERT_EQUAL_STRING("BOXES Y PISTA", hudTr(STR_PIT_TITLE, LANG_ES));
@@ -560,8 +804,9 @@ void test_gnss_jitter_tracker_and_hdop_stats(void) {
         jt.pushPositionFix(baseLat + dn / metersPerDegLat, baseLon + de / metersPerDegLon);
     }
     TEST_ASSERT_EQUAL_UINT8(20, jt.ptCount);
-    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, jt.meanEastM);
-    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, jt.meanNorthM);
+    // Anchor latches on i=0 (+0.50 m E, +0.50 m N), so true centroid is (-0.50 m, -0.50 m) relative to anchor
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, -0.50f, jt.meanEastM);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, -0.50f, jt.meanNorthM);
     // All points are at radius sqrt(0.5^2 + 0.5^2) ~= 0.7071 m
     TEST_ASSERT_FLOAT_WITHIN(0.03f, 0.707f, jt.cep50M);
     TEST_ASSERT_FLOAT_WITHIN(0.03f, 0.707f, jt.r95M);
@@ -1352,6 +1597,289 @@ void test_persisted_track_ref_trf1_codec_downsample_and_crc(void) {
         blob, encBytes, false, decoded, 400, decCount, decLenM, decTimeSec));
 }
 
+void test_gnss_adequacy_progress_and_hysteresis(void) {
+    // Offline receiver -> 0%
+    const auto off = hud_pure::evalGnssAdequacyProgress(false, false, 10, 8, 1.0f, 1.5f, false, 9);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, off.progress);
+    TEST_ASSERT_FALSE(off.adequate);
+    TEST_ASSERT_EQUAL_UINT8(0, off.litLeds);
+
+    // Searching without fix -> 0.08..0.45
+    const auto search = hud_pure::evalGnssAdequacyProgress(true, false, 5, 0, 9.9f, 50.0f, false, 9);
+    TEST_ASSERT_FALSE(search.adequate);
+    TEST_ASSERT_TRUE(search.progress >= 0.08f && search.progress <= 0.45f);
+    TEST_ASSERT_TRUE(search.litLeds >= 1 && search.litLeds <= 4);
+
+    // Weak 3D fix (5 sats, hdop 3.2, hAcc 7.0) -> ~0.55..0.72
+    const auto weak = hud_pure::evalGnssAdequacyProgress(true, true, 10, 5, 3.2f, 7.0f, false, 9);
+    TEST_ASSERT_FALSE(weak.adequate);
+    TEST_ASSERT_TRUE(weak.progress >= 0.55f && weak.progress <= 0.72f);
+
+    // Almost adequate (7 sats, hdop 2.3, hAcc 3.5) -> ~0.85..0.92
+    const auto nearOk = hud_pure::evalGnssAdequacyProgress(true, true, 12, 7, 2.3f, 3.5f, false, 9);
+    TEST_ASSERT_FALSE(nearOk.adequate);
+    TEST_ASSERT_TRUE(nearOk.progress >= 0.85f && nearOk.progress <= 0.92f);
+
+    // Adequate (8 sats, hdop 1.4, hAcc 1.8) -> 1.0, adequate == true
+    const auto ok = hud_pure::evalGnssAdequacyProgress(true, true, 14, 8, 1.4f, 1.8f, false, 9);
+    TEST_ASSERT_TRUE(ok.adequate);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.0f, ok.progress);
+    TEST_ASSERT_EQUAL_UINT8(9, ok.litLeds);
+
+    // Hysteresis holds (5 sats, hdop 2.5, hAcc 4.5) when previously adequate
+    const auto hold = hud_pure::evalGnssAdequacyProgress(true, true, 9, 5, 2.5f, 4.5f, true, 9);
+    TEST_ASSERT_TRUE(hold.adequate);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.0f, hold.progress);
+
+    // Hysteresis drops when HDOP degrades to 3.0
+    const auto drop = hud_pure::evalGnssAdequacyProgress(true, true, 9, 5, 3.0f, 4.5f, true, 9);
+    TEST_ASSERT_FALSE(drop.adequate);
+    TEST_ASSERT_TRUE(drop.progress < 1.0f);
+}
+
+void test_granular_cfg_clamping_and_helpers(void) {
+    // Default sanity check
+    GranularCfg def{};
+    TEST_ASSERT_FALSE(def.deltaLedLinear);
+    TEST_ASSERT_TRUE(def.ledDeltaOn);
+    TEST_ASSERT_TRUE(def.ledSideGOn);
+    TEST_ASSERT_TRUE(def.ledChassisAidOn);
+    TEST_ASSERT_TRUE(def.ledHazardOn);
+    TEST_ASSERT_TRUE(def.ledDeltaSpillOn);
+    hud_granular::clampCfg(def);
+    TEST_ASSERT_EQUAL_UINT8(0, def.pitSpeedOverrideKph);
+    TEST_ASSERT_EQUAL_UINT8(4, def.lapHoldDurSec);
+    TEST_ASSERT_EQUAL_UINT8(0, def.purpleDeltaTenths);
+    TEST_ASSERT_EQUAL_UINT8(29, def.codriverLookaheadTenths);
+    TEST_ASSERT_EQUAL_UINT8(1, def.recceCornerSens);
+    TEST_ASSERT_EQUAL_UINT8(20, def.dragLaunchGHund);
+    TEST_ASSERT_TRUE(def.dragAutoArmOn);
+    TEST_ASSERT_EQUAL_UINT8(0, def.chassisAidPreset);
+    TEST_ASSERT_EQUAL_UINT8(120, def.oilWarnC);
+    TEST_ASSERT_EQUAL_UINT8(100, def.ectWarnC);
+    TEST_ASSERT_EQUAL_UINT8(17, def.boostWarnTenthsBar);
+    TEST_ASSERT_EQUAL_UINT8(18, def.tpmsMinTenthsBar);
+    TEST_ASSERT_TRUE(def.coldAlertsOn);
+    TEST_ASSERT_TRUE(def.nonCritPopupsOn);
+    TEST_ASSERT_EQUAL_UINT8(15, def.ignSleepDelaySec);
+    TEST_ASSERT_EQUAL_UINT16(120, def.screenTimeoutSec);
+    TEST_ASSERT_EQUAL_INT8(-4, def.micClapDbfs);
+    TEST_ASSERT_TRUE(def.shiftBeepOn);
+    TEST_ASSERT_TRUE(def.autoPopupsOn);
+    TEST_ASSERT_EQUAL_UINT8(0, def.bootViewIdx);
+    TEST_ASSERT_EQUAL_UINT8(65, def.ledHwCapPct);
+    TEST_ASSERT_FALSE(def.pmicVreg410);
+    TEST_ASSERT_EQUAL_UINT8(80, def.pmicBatCompMohm);
+    TEST_ASSERT_EQUAL_UINT16(1024, def.pmicMaxChgMa);
+    TEST_ASSERT_EQUAL_UINT8(10, def.gnssMinElevDeg);
+    TEST_ASSERT_EQUAL_UINT8(18, def.gnssMinCnoDb);
+    TEST_ASSERT_TRUE(def.gnssSbasOn);
+    TEST_ASSERT_EQUAL_UINT8(0, def.ekfGnssLagMs);
+    TEST_ASSERT_FALSE(def.deltaLedLinear);
+    TEST_ASSERT_TRUE(def.ledDeltaOn);
+    TEST_ASSERT_TRUE(def.ledSideGOn);
+    TEST_ASSERT_TRUE(def.ledChassisAidOn);
+    TEST_ASSERT_TRUE(def.ledHazardOn);
+    TEST_ASSERT_TRUE(def.ledDeltaSpillOn);
+
+    // Out-of-range low clamping & discrete snapping
+    GranularCfg lo{};
+    lo.pitSpeedOverrideKph = 12;
+    lo.lapHoldDurSec = 0;
+    lo.purpleDeltaTenths = 2;
+    lo.codriverLookaheadTenths = 5;
+    lo.recceCornerSens = 0;
+    lo.dragLaunchGHund = 3;
+    lo.chassisAidPreset = 0;
+    lo.oilWarnC = 80;
+    lo.ectWarnC = 70;
+    lo.boostWarnTenthsBar = 4;
+    lo.tpmsMinTenthsBar = 8;
+    lo.ignSleepDelaySec = 6;
+    lo.screenTimeoutSec = 5;
+    lo.micClapDbfs = -45;
+    lo.bootViewIdx = 0;
+    lo.ledHwCapPct = 10;
+    lo.pmicBatCompMohm = 5;
+    lo.pmicMaxChgMa = 100;
+    lo.gnssMinElevDeg = 1;
+    lo.gnssMinCnoDb = 2;
+    lo.ekfGnssLagMs = 10;
+    hud_granular::clampCfg(lo);
+    TEST_ASSERT_EQUAL_UINT8(40, lo.pitSpeedOverrideKph);
+    TEST_ASSERT_EQUAL_UINT8(2, lo.lapHoldDurSec);
+    TEST_ASSERT_EQUAL_UINT8(5, lo.purpleDeltaTenths);
+    TEST_ASSERT_EQUAL_UINT8(15, lo.codriverLookaheadTenths);
+    TEST_ASSERT_EQUAL_UINT8(10, lo.dragLaunchGHund);
+    TEST_ASSERT_EQUAL_UINT8(110, lo.oilWarnC);
+    TEST_ASSERT_EQUAL_UINT8(95, lo.ectWarnC);
+    TEST_ASSERT_EQUAL_UINT8(12, lo.boostWarnTenthsBar);
+    TEST_ASSERT_EQUAL_UINT8(14, lo.tpmsMinTenthsBar);
+    TEST_ASSERT_EQUAL_UINT8(0, lo.ignSleepDelaySec);
+    TEST_ASSERT_EQUAL_UINT16(30, lo.screenTimeoutSec);
+    TEST_ASSERT_EQUAL_INT8(-12, lo.micClapDbfs);
+    TEST_ASSERT_EQUAL_UINT8(30, lo.ledHwCapPct);
+    TEST_ASSERT_EQUAL_UINT8(0, lo.pmicBatCompMohm);
+    TEST_ASSERT_EQUAL_UINT16(512, lo.pmicMaxChgMa);
+    TEST_ASSERT_EQUAL_UINT8(5, lo.gnssMinElevDeg);
+    TEST_ASSERT_EQUAL_UINT8(10, lo.gnssMinCnoDb);
+    TEST_ASSERT_EQUAL_UINT8(0, lo.ekfGnssLagMs);
+
+    // Out-of-range high clamping & step snapping
+    GranularCfg hi{};
+    hi.pitSpeedOverrideKph = 200;
+    hi.lapHoldDurSec = 99;
+    hi.purpleDeltaTenths = 99;
+    hi.codriverLookaheadTenths = 99;
+    hi.recceCornerSens = 9;
+    hi.dragLaunchGHund = 99;
+    hi.chassisAidPreset = 99;
+    hi.oilWarnC = 200;
+    hi.ectWarnC = 150;
+    hi.boostWarnTenthsBar = 50;
+    hi.tpmsMinTenthsBar = 40;
+    hi.ignSleepDelaySec = 120;
+    hi.screenTimeoutSec = 999;
+    hi.micClapDbfs = 25;
+    hi.bootViewIdx = 99;
+    hi.ledHwCapPct = 250;
+    hi.pmicBatCompMohm = 200;
+    hi.pmicMaxChgMa = 5000;
+    hi.gnssMinElevDeg = 45;
+    hi.gnssMinCnoDb = 50;
+    hi.ekfGnssLagMs = 240;
+    hud_granular::clampCfg(hi);
+    TEST_ASSERT_EQUAL_UINT8(80, hi.pitSpeedOverrideKph);
+    TEST_ASSERT_EQUAL_UINT8(8, hi.lapHoldDurSec);
+    TEST_ASSERT_EQUAL_UINT8(50, hi.purpleDeltaTenths);
+    TEST_ASSERT_EQUAL_UINT8(45, hi.codriverLookaheadTenths);
+    TEST_ASSERT_EQUAL_UINT8(2, hi.recceCornerSens);
+    TEST_ASSERT_EQUAL_UINT8(35, hi.dragLaunchGHund);
+    TEST_ASSERT_EQUAL_UINT8(3, hi.chassisAidPreset);
+    TEST_ASSERT_EQUAL_UINT8(135, hi.oilWarnC);
+    TEST_ASSERT_EQUAL_UINT8(110, hi.ectWarnC);
+    TEST_ASSERT_EQUAL_UINT8(24, hi.boostWarnTenthsBar);
+    TEST_ASSERT_EQUAL_UINT8(21, hi.tpmsMinTenthsBar);
+    TEST_ASSERT_EQUAL_UINT8(60, hi.ignSleepDelaySec);
+    TEST_ASSERT_EQUAL_UINT16(300, hi.screenTimeoutSec);
+    TEST_ASSERT_EQUAL_INT8(0, hi.micClapDbfs);
+    TEST_ASSERT_EQUAL_UINT8(4, hi.bootViewIdx);
+    TEST_ASSERT_EQUAL_UINT8(100, hi.ledHwCapPct);
+    TEST_ASSERT_EQUAL_UINT8(80, hi.pmicBatCompMohm);
+    TEST_ASSERT_EQUAL_UINT16(2048, hi.pmicMaxChgMa);
+    TEST_ASSERT_EQUAL_UINT8(15, hi.gnssMinElevDeg);
+    TEST_ASSERT_EQUAL_UINT8(22, hi.gnssMinCnoDb);
+    TEST_ASSERT_EQUAL_UINT8(200, hi.ekfGnssLagMs);
+
+    // Legacy NVS value 160 ms stays untouched and cycleEkfLagMs steps 0->50..200->0
+    GranularCfg leg{};
+    leg.ekfGnssLagMs = 160;
+    hud_granular::clampCfg(leg);
+    TEST_ASSERT_EQUAL_UINT8(160, leg.ekfGnssLagMs);
+    TEST_ASSERT_EQUAL_UINT8(50, hud_granular::cycleEkfLagMs(0));
+    TEST_ASSERT_EQUAL_UINT8(170, hud_granular::cycleEkfLagMs(160));
+    TEST_ASSERT_EQUAL_UINT8(200, hud_granular::cycleEkfLagMs(190));
+    TEST_ASSERT_EQUAL_UINT8(0, hud_granular::cycleEkfLagMs(200));
+
+    // Non-default LED curve & layer toggle states survive clampCfg
+    GranularCfg ledToggled{};
+    ledToggled.deltaLedLinear = true;
+    ledToggled.ledDeltaOn = false;
+    ledToggled.ledSideGOn = false;
+    ledToggled.ledChassisAidOn = false;
+    ledToggled.ledHazardOn = false;
+    ledToggled.ledDeltaSpillOn = false;
+    hud_granular::clampCfg(ledToggled);
+    TEST_ASSERT_TRUE(ledToggled.deltaLedLinear);
+    TEST_ASSERT_FALSE(ledToggled.ledDeltaOn);
+    TEST_ASSERT_FALSE(ledToggled.ledSideGOn);
+    TEST_ASSERT_FALSE(ledToggled.ledChassisAidOn);
+    TEST_ASSERT_FALSE(ledToggled.ledHazardOn);
+    TEST_ASSERT_FALSE(ledToggled.ledDeltaSpillOn);
+
+    // EV Mass 25kg step snapping & 800..3000kg clamping
+    TEST_ASSERT_EQUAL_UINT16(800, hud_granular::clampEvMassKg(400));
+    TEST_ASSERT_EQUAL_UINT16(1825, hud_granular::clampEvMassKg(1814));
+    TEST_ASSERT_EQUAL_UINT16(1850, hud_granular::clampEvMassKg(1840));
+    TEST_ASSERT_EQUAL_UINT16(3000, hud_granular::clampEvMassKg(4200));
+
+    // Fine Co-Driver lead meters & SY6970 register helpers
+    TEST_ASSERT_TRUE(hud_pure::codriverLeadMetersSec(30.0f, 4.5f) >
+                     hud_pure::codriverLeadMetersSec(30.0f, 1.5f));
+    TEST_ASSERT_EQUAL_HEX8(0x95U, hud_granular::sy6970Reg08ForBatComp(80));
+    TEST_ASSERT_EQUAL_HEX8(0x4DU, hud_granular::sy6970Reg08ForBatComp(40));
+    TEST_ASSERT_EQUAL_HEX8(0x01U, hud_granular::sy6970Reg08ForBatComp(0));
+    TEST_ASSERT_TRUE(hud_granular::sy6970VregBits(false) >
+                     hud_granular::sy6970VregBits(true));
+
+    // Recce sensitivity scale & Chassis aid presets
+    TEST_ASSERT_TRUE(hud_granular::recceCornerCurvatureScale(0) > 1.0f);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.0f, hud_granular::recceCornerCurvatureScale(1));
+    TEST_ASSERT_TRUE(hud_granular::recceCornerCurvatureScale(2) < 1.0f);
+    TEST_ASSERT_FALSE(hud_granular::getChassisAidThresholds(AID_PRESET_OFF).enabled);
+    TEST_ASSERT_TRUE(hud_granular::getChassisAidThresholds(AID_PRESET_SLICK).latG >
+                     hud_granular::getChassisAidThresholds(AID_PRESET_STREET).latG);
+}
+
+void test_ubx_itow_nano_week_rollover_and_gnss_lap_timing(void) {
+    // 10 Hz mid-second delta must NOT double-count milliseconds
+    TEST_ASSERT_EQUAL_INT64(
+        100003000LL,
+        hud_pure::ubxITowNanoDeltaNs(10100U, 100012000L, 10200U, 200015000L));
+    TEST_ASSERT_TRUE(fabs(
+        hud_pure::ubxITowNanoDeltaSec(10100U, 100012000L, 10200U, 200015000L) -
+        0.100003) < 1e-9);
+
+    // Integer-second wrap with negative nano offset (-200 us)
+    TEST_ASSERT_EQUAL_INT64(
+        99790000LL,
+        hud_pure::ubxITowNanoDeltaNs(10900U, 900010000L, 11000U, -200000L));
+
+    // GPS week rollover (604800000 ms) forward and reverse
+    TEST_ASSERT_EQUAL_INT64(
+        100100000LL,
+        hud_pure::ubxITowNanoDeltaNs(604799950U, 950120000L, 50U, 50220000L));
+    TEST_ASSERT_EQUAL_INT64(
+        -100100000LL,
+        hud_pure::ubxITowNanoDeltaNs(50U, 50220000L, 604799950U, 950120000L));
+
+    // Monotonic GNSS clock + interpolated gate crossing across GPS week rollover
+    hud_pure::UbxMonotonicClock clk;
+    double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+    double t4 = 0.0, t5 = 0.0, t6 = 0.0, t7 = 0.0;
+    TEST_ASSERT_TRUE(fabs(clk.stepEpoch(604790000U, 0L, t0)) < 1e-9);
+    TEST_ASSERT_TRUE(fabs(clk.stepEpoch(604790100U, 100000000L, t1) - 0.1) < 1e-9);
+    clk.stepEpoch(604799950U, 950000000L, t2);
+    TEST_ASSERT_TRUE(fabs(clk.stepEpoch(50U, 50000000L, t3) - 0.1) < 1e-9);
+    clk.stepEpoch(10000U, 0L, t4);
+    TEST_ASSERT_TRUE(fabs(clk.stepEpoch(10100U, 100000000L, t5) - 0.1) < 1e-9);
+    clk.stepEpoch(20000U, 0L, t6);
+    TEST_ASSERT_TRUE(fabs(clk.stepEpoch(20100U, 100000000L, t7) - 0.1) < 1e-9);
+
+    const hud_pure::GateLine2D gSf =
+        hud_pure::makePerpGateFromPoint(43.4795, -3.7955, 0.0f, 10.0f);
+    float gT = 0.0f, gF = 0.0f;
+    TEST_ASSERT_TRUE(hud_pure::checkGateCrossing2D(
+        43.47946, -3.7955, 0.0f, 43.47956, -3.7955, 0.1f, gSf, gT, gF, 0.0f));
+
+    const double lapStart = hud_pure::interpEpochTimeDouble(t0, t1, gF);
+    const double s1Cross = hud_pure::interpEpochTimeDouble(t2, t3, 0.5f);
+    const double s2Cross = hud_pure::interpEpochTimeDouble(t4, t5, 0.25f);
+    const double sfCross = hud_pure::interpEpochTimeDouble(t6, t7, 0.6f);
+    const double lapDur = sfCross - lapStart;
+    const double s1Dur = s1Cross - lapStart;
+    const double s2Dur = s2Cross - s1Cross;
+    const double s3Dur = sfCross - s2Cross;
+    TEST_ASSERT_TRUE(fabs(lapDur - 30.02) < 1e-4);
+    TEST_ASSERT_TRUE(fabs((s1Dur + s2Dur + s3Dur) - lapDur) < 1e-6);
+
+    // Non-decreasing guard on backwards glitch
+    double tBack = 0.0;
+    const double dBack = clk.stepEpoch(20050U, 50000000L, tBack);
+    TEST_ASSERT_TRUE(fabs(dBack) < 1e-9);
+    TEST_ASSERT_TRUE(fabs(tBack - t7) < 1e-9);
+}
+
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -1367,6 +1895,10 @@ int main(int argc, char** argv) {
     RUN_TEST(test_soundbank_parse_modifiers_to_cues);
     RUN_TEST(test_utf8_spanish_glyph_decoder);
     RUN_TEST(test_gate_line_2d_and_crossing_interpolation);
+    RUN_TEST(test_gate_crossing_teleport_and_extra_width_cap);
+    RUN_TEST(test_classify_track_surface_pit_hairpin_hysteresis);
+    RUN_TEST(test_pose_fusion_2d_low_speed_hairpin_200ms_lag);
+    RUN_TEST(test_pose_fusion_2d_hairpin_exit_and_chicane_lag_alignment);
     RUN_TEST(test_pure_json_helpers_and_escape);
     RUN_TEST(test_format_lap_time_and_dual_best_and_slug);
     RUN_TEST(test_i18n_catalog_integrity);
@@ -1389,5 +1921,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_pose_fusion_2d_hairpin_tangent_overshoot_and_sustained_hdop6);
     RUN_TEST(test_pit_exit_upstream_of_sf_and_adaptive_gate_margin);
     RUN_TEST(test_persisted_track_ref_trf1_codec_downsample_and_crc);
+    RUN_TEST(test_gnss_adequacy_progress_and_hysteresis);
+    RUN_TEST(test_granular_cfg_clamping_and_helpers);
+    RUN_TEST(test_ubx_itow_nano_week_rollover_and_gnss_lap_timing);
     return UNITY_END();
 }

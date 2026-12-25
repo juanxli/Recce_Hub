@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hud_granular_cfg.h"
 #include "hud_i18n.h"
 #include <Arduino.h>
 #include <FS.h>
@@ -313,27 +314,48 @@ enum MenuTab : uint8_t {
 };
 static constexpr uint8_t MENU_TAB_COUNT = 4;
 
-// TAB_VEHICLE (13 items: Page 0 = 0..5, Page 1 = 6..12)
-static constexpr uint8_t VEH_ITEM_COUNT = 13;
+// TAB_VEHICLE (28 items: Page 0 = 0..5, Page 1 = 6..13, Page 2 = 14..19, Page 3
+// = 20..27)
+static constexpr uint8_t VEH_ITEM_COUNT = 28;
 static constexpr uint8_t VEH_IDX_DATA_SRC = 0;
 static constexpr uint8_t VEH_IDX_MODE = 1;
-static constexpr uint8_t VEH_IDX_DRV_KW_RPM = 2;   // slider: EV Max Drive kW or ICE Redline RPM
-static constexpr uint8_t VEH_IDX_REG_KW_SHF = 3;   // slider: EV Max Regen kW or ICE Shift Start %
-static constexpr uint8_t VEH_IDX_G_RANGE = 4;      // G-Meter Range (1.0..3.0 G)
-static constexpr uint8_t VEH_IDX_DELTA_SCALE = 5;  // Delta Scale (AUTO / 0.5..5.0s)
-static constexpr uint8_t VEH_IDX_EV_PRESET = 6;    // EV Preset (or CUSTOM)
-static constexpr uint8_t VEH_IDX_EV_REGEN_G = 7;   // EV Max Regen G (0.15..0.50G)
-static constexpr uint8_t VEH_IDX_TREE_STINT = 8;   // Drag Tree / Track Stint
+static constexpr uint8_t VEH_IDX_DRV_KW_RPM =
+    2; // slider: EV Max Drive kW or ICE Redline RPM
+static constexpr uint8_t VEH_IDX_REG_KW_SHF =
+    3; // slider: EV Max Regen kW or ICE Shift Start %
+static constexpr uint8_t VEH_IDX_G_RANGE = 4; // G-Meter Range (1.0..3.0 G)
+static constexpr uint8_t VEH_IDX_DELTA_SCALE =
+    5; // Delta Scale (AUTO / 0.5..5.0s)
+static constexpr uint8_t VEH_IDX_EV_PRESET = 6;  // EV Preset (or CUSTOM)
+static constexpr uint8_t VEH_IDX_EV_REGEN_G = 7; // EV Max Regen G (0.15..0.50G)
+static constexpr uint8_t VEH_IDX_TREE_STINT = 8; // Drag Tree / Track Stint
 static constexpr uint8_t VEH_IDX_TRACK_LIMITS = 9;
 static constexpr uint8_t VEH_IDX_PIT_LANE = 10;
 static constexpr uint8_t VEH_IDX_FRIENDS = 11;
 static constexpr uint8_t VEH_IDX_UNITS = 12;
+static constexpr uint8_t VEH_IDX_MOUNT_POS = 13;
+static constexpr uint8_t VEH_IDX_OBD_EV_PROF = 14;
+static constexpr uint8_t VEH_IDX_PIT_SPEED = 15;
+static constexpr uint8_t VEH_IDX_EV_MASS = 16; // slider: 800..3000 kg (25 kg)
+static constexpr uint8_t VEH_IDX_CODRIVER_LEAD =
+    17; // slider: 1.5..4.5 s (0.2 s)
+static constexpr uint8_t VEH_IDX_RECCE_SENS = 18;
+static constexpr uint8_t VEH_IDX_CHASSIS_AID = 19;
+static constexpr uint8_t VEH_IDX_DRAG_LAUNCH_G = 20;
+static constexpr uint8_t VEH_IDX_DRAG_AUTO_ARM = 21;
+static constexpr uint8_t VEH_IDX_OIL_WARN = 22;
+static constexpr uint8_t VEH_IDX_ECT_WARN = 23;
+static constexpr uint8_t VEH_IDX_BOOST_WARN = 24;
+static constexpr uint8_t VEH_IDX_TPMS_WARN = 25;
+static constexpr uint8_t VEH_IDX_COLD_ALERTS = 26;
+static constexpr uint8_t VEH_IDX_NONCRIT_POP = 27;
 
-// TAB_HUD (10 items: Page 0 = 0..4, Page 1 = 5..9)
-static constexpr uint8_t HUD_ITEM_COUNT = 10;
-static constexpr uint8_t HUD_IDX_OLED_BRT = 0;     // slider
-static constexpr uint8_t HUD_IDX_LED_BRT = 1;      // slider
-static constexpr uint8_t HUD_IDX_VOLUME = 2;       // slider
+// TAB_HUD (24 items: Page 0 = 0..4, Page 1 = 5..9, Page 2 = 10..17, Page 3
+// = 18..23)
+static constexpr uint8_t HUD_ITEM_COUNT = 24;
+static constexpr uint8_t HUD_IDX_OLED_BRT = 0; // slider
+static constexpr uint8_t HUD_IDX_LED_BRT = 1;  // slider
+static constexpr uint8_t HUD_IDX_VOLUME = 2;   // slider
 static constexpr uint8_t HUD_IDX_AUDIO_MODE = 3;
 static constexpr uint8_t HUD_IDX_NIGHT_STAGE = 4;
 static constexpr uint8_t HUD_IDX_SIDE_LED = 5;
@@ -341,24 +363,49 @@ static constexpr uint8_t HUD_IDX_DELTA_LED = 6;
 static constexpr uint8_t HUD_IDX_SCR_SLEEP = 7;
 static constexpr uint8_t HUD_IDX_LANG = 8;
 static constexpr uint8_t HUD_IDX_DEBUG_BAR = 9;
+static constexpr uint8_t HUD_IDX_COLOR_FILL = 10;
+static constexpr uint8_t HUD_IDX_BOOT_VIEW = 11;
+static constexpr uint8_t HUD_IDX_LAP_HOLD = 12;
+static constexpr uint8_t HUD_IDX_PURPLE_DELTA = 13;
+static constexpr uint8_t HUD_IDX_SCR_TIMEOUT = 14;
+static constexpr uint8_t HUD_IDX_SHIFT_BEEP = 15;
+static constexpr uint8_t HUD_IDX_MIC_CLAP = 16;
+static constexpr uint8_t HUD_IDX_AUTO_POPUPS = 17;
+static constexpr uint8_t HUD_IDX_DELTA_CURVE = 18;
+static constexpr uint8_t HUD_IDX_LED_DELTA = 19;
+static constexpr uint8_t HUD_IDX_LED_SIDE_G = 20;
+static constexpr uint8_t HUD_IDX_LED_CHASSIS = 21;
+static constexpr uint8_t HUD_IDX_LED_HAZARD = 22;
+static constexpr uint8_t HUD_IDX_LED_SPILL = 23;
 
-// TAB_SYSTEM (15 items: Page 0 = 0..6, Page 1 = 7..14)
-static constexpr uint8_t SYS_ITEM_COUNT = 15;
+// TAB_SYSTEM (24 items: Page 0 = 0..6, Page 1 = 7..14, Page 2 = 15..19, Page 3
+// = 20..23)
+static constexpr uint8_t SYS_ITEM_COUNT = 24;
 static constexpr uint8_t SYS_IDX_BLE = 0;
 static constexpr uint8_t SYS_IDX_GNSS_RATE = 1;
 static constexpr uint8_t SYS_IDX_GNSS_DBG = 2;
 static constexpr uint8_t SYS_IDX_IMU_CAL = 3;
 static constexpr uint8_t SYS_IDX_BATT_CHG = 4;
 static constexpr uint8_t SYS_IDX_CLEAR_FAULTS = 5;
-static constexpr uint8_t SYS_IDX_SLEEP = 6;        // full-width red tile on Page 0 Row 3
+static constexpr uint8_t SYS_IDX_SLEEP =
+    6; // full-width red tile on Page 0 Row 3
 static constexpr uint8_t SYS_IDX_TOUCH_CAL = 7;
 static constexpr uint8_t SYS_IDX_TOUCH_RST = 8;
 static constexpr uint8_t SYS_IDX_DEMO_SIM = 9;
 static constexpr uint8_t SYS_IDX_VEH_SIM = 10;
 static constexpr uint8_t SYS_IDX_AIDS_SIM = 11;
-static constexpr uint8_t SYS_IDX_AUDIO_TEST = 12;  // with live Mic VU bar
+static constexpr uint8_t SYS_IDX_AUDIO_TEST = 12; // with live Mic VU bar
 static constexpr uint8_t SYS_IDX_SWEEP_TEST = 13;
 static constexpr uint8_t SYS_IDX_LED_TEST = 14;
+static constexpr uint8_t SYS_IDX_LED_HW_CAP = 15; // slider: 30..100%
+static constexpr uint8_t SYS_IDX_IGN_SLEEP = 16;
+static constexpr uint8_t SYS_IDX_PMIC_VREG = 17;
+static constexpr uint8_t SYS_IDX_PMIC_COMP = 18;
+static constexpr uint8_t SYS_IDX_PMIC_MAX_CHG = 19;
+static constexpr uint8_t SYS_IDX_GNSS_ELEV = 20;
+static constexpr uint8_t SYS_IDX_GNSS_CNO = 21;
+static constexpr uint8_t SYS_IDX_GNSS_SBAS = 22;
+static constexpr uint8_t SYS_IDX_EKF_LAG = 23;
 enum ScreenSleepMode : uint8_t {
   SCR_SLEEP_ON = 0,
   SCR_SLEEP_DRIVE_5K = 1,
@@ -1400,7 +1447,8 @@ struct HUDState {
 
   // Test Timers
   float ledTestTimerSec = 0.0f;
-  float thermalStressSec = 0.0f; // >0: thermal stress test (LEDs/OLED uncapped + CPU burn)
+  float thermalStressSec =
+      0.0f; // >0: thermal stress test (LEDs/OLED uncapped + CPU burn)
   float ledPreviewTimerSec = 0.0f;
   float shiftTestTimerSec = 0.0f;
   uint16_t shiftPreTestRpm = 0;
@@ -1543,6 +1591,10 @@ inline void formatPressStr(char *buf, size_t n, float bar, bool imperial,
 }
 
 inline float getPurpleDeltaThresholdSec(StageType stType) {
+#ifdef ARDUINO
+  if (g_granularCfg.purpleDeltaTenths > 0)
+    return (float)g_granularCfg.purpleDeltaTenths * 0.1f;
+#endif
   if (stType == TYPE_TRACK)
     return 1.0f;
   if (stType == TYPE_DRAG)

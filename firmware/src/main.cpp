@@ -245,8 +245,12 @@ static bool s_text10HzValid = false;
 // ============================================================================
 // VEHICLE MOUNT POSITION (GNSS OFF-TRACK / S-F / IMU LEVER-ARM COMPENSATION)
 // ============================================================================
-static constexpr int VEH_IDX_MOUNT_POS = (int)VEH_ITEM_COUNT;
-static constexpr int VEH_MENU_TOTAL_ITEMS = (int)VEH_ITEM_COUNT + 1;
+static constexpr int VEH_MENU_TOTAL_ITEMS = (int)VEH_ITEM_COUNT;
+
+GranularCfg g_granularCfg;
+static std::atomic<bool> s_saveGranularReq{false};
+static std::atomic<bool> s_gnssCfgDirty{false};
+static std::atomic<bool> s_pmicCfgDirty{false};
 
 struct CarMountPreset {
   const char *nameEn;
@@ -369,6 +373,8 @@ static inline float hudAutoDeltaScaleSec(const HUDState &hs, StageType t) {
 
 static inline float hudPurpleDeltaThresholdSec(const HUDState &hs,
                                                StageType t) {
+  if (g_granularCfg.purpleDeltaTenths > 0)
+    return (float)g_granularCfg.purpleDeltaTenths * 0.1f;
   if (t == TYPE_RALLY && isHillClimbActive(hs))
     return 1.5f;
   return getPurpleDeltaThresholdSec(t);
@@ -638,9 +644,9 @@ struct EvImuPowerFilter {
     }
     const float medLong = median5(medBuf);
 
-    // Mount-angle-independent road bump detector (vertical G + severe pitch/roll
-    // shock; threshold set high enough that normal braking dive & cornering
-    // body roll never trigger pothole hold).
+    // Mount-angle-independent road bump detector (vertical G + severe
+    // pitch/roll shock; threshold set high enough that normal braking dive &
+    // cornering body roll never trigger pothole hold).
     const float vertShock = constrain((vertDynG - 0.14f) / 0.28f, 0.0f, 1.0f);
     const float pitchShock =
         (speedKph >= 8.0f)
@@ -723,9 +729,10 @@ static inline void setEvDisplayLongGAtomic(float v, float vLed = 0.0f) {
 }
 
 void hudOnLapCompleted(const CompletedLapSummary &lap) {
-  // Snappy 4.0s finish-line lap freeze (readable without lingering)
-  if (S.track.lapHoldSec > 4.0f) {
-    S.track.lapHoldSec = 4.0f;
+  const float maxHoldSec =
+      (float)constrain((int)g_granularCfg.lapHoldDurSec, 2, 8);
+  if (S.track.lapHoldSec > maxHoldSec) {
+    S.track.lapHoldSec = maxHoldSec;
   }
   if (lap.flag == LAP_VALID) {
     S.friendsStintLaps++;
@@ -1299,10 +1306,9 @@ static void initSy6970Safe(bool tmpPresent) {
   // (VREG=4208mV = 4.20V cell target)
   setSy6970RegMasked(SY6970_REG_SYS, 0x0E, 0x0A);
   setSy6970RegMasked(SY6970_REG_VREG, 0xFC,
-                     (uint8_t)(((4208U - 3840U) / 16U) << 2));
-  // SY6970 hardware battery-path IR compensation matching VTC6_EXT_PATH_OHM:
-  // REG_08H = 0x95 -> BAT_COMP=80mOhm [100], VCLAMP=+160mV [101], TREG=80C [01]
-  amoled.SY.writeRegister(0x08, 0x95);
+                     hud_granular::sy6970VregBits(g_granularCfg.pmicVreg410));
+  amoled.SY.writeRegister(
+      0x08, hud_granular::sy6970Reg08ForBatComp(g_granularCfg.pmicBatCompMohm));
   setSy6970RegMasked(0x07, 0x01, 0x00);
   amoled.SY.setPrechargeCurr(256);
   amoled.SY.enableChargingTermination();
@@ -1316,7 +1322,10 @@ static void initSy6970Safe(bool tmpPresent) {
   }
   S.battPresent = hudProbeSy6970BatteryLocked();
   if (S.battPresent) {
-    uint16_t initMa = tmpPresent ? BMS_MAX_CHARGE_MA : 1024U;
+    const uint16_t userCapMa =
+        constrain(g_granularCfg.pmicMaxChgMa, (uint16_t)512U, (uint16_t)2048U);
+    uint16_t initMa =
+        min<uint16_t>(userCapMa, tmpPresent ? BMS_MAX_CHARGE_MA : 2048U);
     enforceSy6970InputLimit3250Locked();
     setSy6970FastChargeMa(initMa);
     amoled.SY.enableCharge();
@@ -1353,12 +1362,13 @@ struct ThermalChargePlan {
 static ThermalChargePlan calcThermalChargeTargetMa(bool tmpPresent, float battC,
                                                    float pcbC, float coreC,
                                                    bool wasPaused) {
+  const uint16_t userCapMa =
+      constrain(g_granularCfg.pmicMaxChgMa, (uint16_t)512U, (uint16_t)2048U);
   const bool tmpOk =
       tmpPresent && isfinite(battC) && battC > -40.0f && battC < 125.0f;
   const float safePcbC = isfinite(pcbC) ? pcbC : 55.0f;
   const float safeCoreC = isfinite(coreC) ? coreC : 60.0f;
-  ThermalChargePlan out = {(uint16_t)(tmpOk ? BMS_MAX_CHARGE_MA : 1024U), false,
-                           wasPaused};
+  ThermalChargePlan out = {userCapMa, false, wasPaused};
   if (tmpOk) {
     if (wasPaused) {
       if (battC <= 46.0f && battC >= 1.0f) {
@@ -1369,12 +1379,12 @@ static ThermalChargePlan calcThermalChargeTargetMa(bool tmpPresent, float battC,
       return {0U, true, true};
     }
     if (battC <= 3.0f)
-      return {512U, true, false};
+      return {min<uint16_t>(userCapMa, 512U), true, false};
     if (battC >= 47.0f)
-      return {1024U, true, false};
+      return {min<uint16_t>(userCapMa, 1024U), true, false};
     if (battC >= 42.0f)
-      return {1984U, true, false};
-    return {BMS_MAX_CHARGE_MA, false, false};
+      return {min<uint16_t>(userCapMa, 1984U), true, false};
+    return {min<uint16_t>(userCapMa, BMS_MAX_CHARGE_MA), false, false};
   }
   if (wasPaused) {
     if (safePcbC <= 45.0f && safePcbC >= 1.0f && safeCoreC <= 52.0f) {
@@ -1386,10 +1396,10 @@ static ThermalChargePlan calcThermalChargeTargetMa(bool tmpPresent, float battC,
     return {0U, true, true};
   }
   if (safePcbC < 3.0f)
-    return {512U, true, false};
+    return {min<uint16_t>(userCapMa, 512U), true, false};
   if (safePcbC < 42.0f && safeCoreC < 52.0f)
-    return {1024U, false, false};
-  return {768U, true, false};
+    return {userCapMa, false, false};
+  return {min<uint16_t>(userCapMa, 768U), true, false};
 }
 
 struct TouchCalData {
@@ -2114,10 +2124,15 @@ void saveSettingsNvs() {
 }
 
 void loadSettingsNvs() {
+  hud_granular::loadCfgNvs(g_granularCfg);
+  ledBus.setHardwareCurrentCapPct(g_granularCfg.ledHwCapPct);
   Preferences p;
   if (!p.begin("t4s3_hud", true)) {
     s_nvsMissingCalBackup = true;
     initMissingCarProfilesLocked();
+    S.codriverTiming = hud_granular::legacyCodriverTimingBucket(
+        g_granularCfg.codriverLookaheadTenths);
+    S.activeView = g_granularCfg.bootViewIdx % 5;
     return;
   }
   uint8_t cfgVer = p.getUChar("cfgVer", 1);
@@ -2387,7 +2402,21 @@ void loadSettingsNvs() {
   }
   p.end();
   initMissingCarProfilesLocked();
-  if (hudResolveStage(S).type == TYPE_TRACK && S.activeView == 2) {
+  S.codriverTiming = hud_granular::legacyCodriverTimingBucket(
+      g_granularCfg.codriverLookaheadTenths);
+  if (g_granularCfg.pitSpeedOverrideKph > 0) {
+    S.track.pitSpeedLimitKph = g_granularCfg.pitSpeedOverrideKph;
+  }
+  S.activeView = g_granularCfg.bootViewIdx % 5;
+  const StageType bootStType = hudResolveStage(S).type;
+  if (S.friendsModeLocked && S.activeView != 0 && S.activeView != 1 &&
+      S.activeView != 3) {
+    S.activeView = 0;
+  } else if (bootStType == TYPE_DASH &&
+             (S.activeView == 1 || S.activeView == 2)) {
+    S.activeView = 0;
+  } else if (bootStType == TYPE_TRACK && S.activeView == 2 &&
+             strcmp(S.activeTrackId, "FREE") == 0) {
     S.activeView = 0;
   }
 }
@@ -2627,8 +2656,7 @@ void stopActiveStageRunLocked(const char *toastMsg = "RUN STOPPED",
   }
 }
 
-static void hudSelectDriverUnifiedLocked(uint8_t idx,
-                                         bool discardLog = false) {
+static void hudSelectDriverUnifiedLocked(uint8_t idx, bool discardLog = false) {
   idx = idx % MAX_DRIVER_PROFILES;
   if (S.runState == STATE_RUNNING || S.runState == STATE_STAGING_COUNTDOWN) {
     stopActiveStageRunLocked(nullptr, discardLog);
@@ -2645,8 +2673,7 @@ static void hudToggleTrackReverseDirLocked(bool withTone = true) {
   S.trackReverseDir = !S.trackReverseDir;
   TrackProEngine::instance().clearAllReferences();
   TrackProEngine::instance().resetLapRun(true);
-  const TrackGateSpec revTrk =
-      TrackSessionManager::instance().getActiveTrack();
+  const TrackGateSpec revTrk = TrackSessionManager::instance().getActiveTrack();
   if (revTrk.id[0]) {
     TrackSessionManager::instance().requestLoadTrackRefAsync(revTrk.id,
                                                              S.trackReverseDir);
@@ -2900,16 +2927,17 @@ void hudToggleStageFlagFromRecce(bool isFinish) {
 }
 
 void hudCycleCodriverTimingLocked() {
-  S.codriverTiming = (uint8_t)((S.codriverTiming + 1U) % 3U);
+  g_granularCfg.codriverLookaheadTenths = hud_granular::stepCodriverTenths(
+      g_granularCfg.codriverLookaheadTenths, +2);
+  S.codriverTiming = hud_granular::legacyCodriverTimingBucket(
+      g_granularCfg.codriverLookaheadTenths);
+  s_saveGranularReq = true;
   s_saveSettingsReq = true;
   AudioEngine::instance().enqueueTone(1520, 26, 0.24f, 1, 0, false);
   const bool isEs = (S.uiLang == LANG_ES);
-  const char *msg =
-      (S.codriverTiming == 0)
-          ? (isEs ? "COPILOTO: TEMPRANO 3.5s" : "CO-DRV: EARLY 3.5s")
-          : ((S.codriverTiming >= 2)
-                 ? (isEs ? "COPILOTO: TARDE 2.1s" : "CO-DRV: LATE 2.1s")
-                 : (isEs ? "COPILOTO: NORMAL 2.8s" : "CO-DRV: NORMAL 2.8s"));
+  char msg[32];
+  snprintf(msg, sizeof(msg), isEs ? "COPILOTO: %.1fs" : "CO-DRIVER: %.1fs",
+           (double)g_granularCfg.codriverLookaheadTenths * 0.1);
   showHudToast(msg, COLOR_SKY, 1100);
 }
 
@@ -2999,9 +3027,9 @@ static void hudRepeatLastPacenoteLocked() {
     return;
   const uint16_t recceCnt = RecceEngine::instance().getNoteCount();
   if (recceCnt > 0) {
-    const uint16_t reqIdx =
-        (S.lastSpokenNoteIdx < recceCnt) ? S.lastSpokenNoteIdx
-                                         : S.activePacenoteIdx;
+    const uint16_t reqIdx = (S.lastSpokenNoteIdx < recceCnt)
+                                ? S.lastSpokenNoteIdx
+                                : S.activePacenoteIdx;
     RecceNote rn = {};
     RecceNote unusedNext = {};
     bool unusedHasNext = false;
@@ -3522,7 +3550,8 @@ static void verifyTouchLongPressWakeOrResleep() {
       break;
     }
 
-    const float frac = constrain((float)(now - startMs) / (float)kHoldMs, 0.0f, 1.0f);
+    const float frac =
+        constrain((float)(now - startMs) / (float)kHoldMs, 0.0f, 1.0f);
     const float head = frac * 11.5f;
     for (int i = 0; i < TOTAL_LEDS; i++)
       leds[i] = HudRgb(0, 0, 0);
@@ -3614,10 +3643,10 @@ static void renderSingleSideTower(uint8_t baseOffset, float sideLatG,
         const float mKg = max(800.0f, (float)st.evMassKg);
         const float fastRegenKw =
             (motorBrkG * mKg * 9.80665f * vMps * 0.88f) / 1000.0f;
-        ledRegenNorm = constrain(
-            max(fastRegenKw / max(25.0f, (float)st.evMaxRegenKw),
-                motorBrkG / max(0.15f, st.evMaxRegenG)),
-            0.0f, 1.0f);
+        ledRegenNorm =
+            constrain(max(fastRegenKw / max(25.0f, (float)st.evMaxRegenKw),
+                          motorBrkG / max(0.15f, st.evMaxRegenG)),
+                      0.0f, 1.0f);
       } else {
         ledRegenG = 0.0f;
         ledFricG = 0.0f;
@@ -3867,7 +3896,8 @@ static void renderOuterChassisAids(const HUDState &st, uint32_t nowMs) {
 }
 
 #ifndef HUD_LED_BENCH_DIAG_ON_BOOT
-#define HUD_LED_BENCH_DIAG_ON_BOOT 0 // Production boot (enable 1 for standalone scope/LED bench test)
+#define HUD_LED_BENCH_DIAG_ON_BOOT                                             \
+  0 // Production boot (enable 1 for standalone scope/LED bench test)
 #endif
 static volatile bool s_ledBenchDiagReq = false;
 static bool s_ledWalkDiag = false;
@@ -3901,8 +3931,9 @@ static void thermalStressEnsureBurnTasks() {
 
 #if HUD_LED_DRIVER_HD107S
 static void runStandaloneLedBenchDiag() {
-  Serial.printf("[LED_BENCH] PHASE 1 (6s): DATA=GPIO%d (500Hz) CLK=GPIO%d (250Hz)\n",
-                PIN_LED_DATA, PIN_LED_CLK);
+  Serial.printf(
+      "[LED_BENCH] PHASE 1 (6s): DATA=GPIO%d (500Hz) CLK=GPIO%d (250Hz)\n",
+      PIN_LED_DATA, PIN_LED_CLK);
   AudioEngine::instance().enqueueTone(1200, 70, 0.30f, 1, 0, false);
   ledBus.releaseBusForDiag();
   const uint32_t t0 = millis();
@@ -3979,30 +4010,38 @@ static HudLedTestInfo hudGetLedTestInfo(float ledTestTimerSec, bool isEs) {
       "9/12 EV REGEN / FRIC",  "10/12 ABS / ESC / TC",
       "11/12 PIT / OUTLAP",    "12/12 SEVERE ERROR"};
   static const char *const kNamesEs[12] = {
-      "1/12 TEST RGBW",        "2/12 ORDEN ARCO 1-23",
-      "3/12 DELTA - (MEJOR)",  "4/12 DELTA MORADO PB",
-      "5/12 DELTA + (PEOR)",   "6/12 CAMBIO + RPM",
-      "7/12 CORTE RPM",        "8/12 FUERZAS G",
-      "9/12 EV REGEN / FRENO", "10/12 ABS / ESC / TC",
-      "11/12 PIT / OUTLAP",    "12/12 ERROR GRAVE"};
-  static const char *const kDescEn[12] = {
-      "ALL 23: RED GREEN BLUE WHITE",   "LEFT -> TOP -> RIGHT",
-      "LEFT -> RIGHT GREEN",            "GREEN -> PURPLE (CONTINUOUS)",
-      "RIGHT -> LEFT RED",              "TOP SHIFT + SIDE RPM",
-      "ALL 23 RED STROBE",              "SIDE BARS LONG + LAT G",
-      "CYAN REGEN + RED FRIC",          "TOP CORNER STROBES",
-      "BLUE PIT / AMBER OUTLAP",        "RED / WHITE ALARM FLASH"};
-  static const char *const kDescEs[12] = {
-      "TODOS: ROJO VERDE AZUL BLANCO",  "IZQ -> ARRIBA -> DER",
-      "IZQ -> DER VERDE",               "VERDE -> MORADO (SIN REINICIO)",
-      "DER -> IZQ ROJO",                "CAMBIO ARRIBA + RPM LADOS",
-      "DESTELLO ROJO CORTE",            "BARRAS LAT Y LONG G",
-      "CIAN REGEN + ROJO FRENO",        "DESTELLOS ABS ESC TC",
-      "AZUL PIT / AMBAR OUTLAP",        "FLASH ROJO / BLANCO ALARMA"};
-  static const uint16_t kCols[12] = {
-      COLOR_WHITE, COLOR_CYAN,   COLOR_EMERALD, COLOR_PURPLE,
-      COLOR_RED,   COLOR_AMBER,  COLOR_RED,     COLOR_CYAN,
-      COLOR_CYAN,  COLOR_YELLOW, COLOR_AMBER,   COLOR_RED};
+      "1/12 TEST RGBW",       "2/12 ORDEN ARCO 1-23", "3/12 DELTA - (MEJOR)",
+      "4/12 DELTA MORADO PB", "5/12 DELTA + (PEOR)",  "6/12 CAMBIO + RPM",
+      "7/12 CORTE RPM",       "8/12 FUERZAS G",       "9/12 EV REGEN / FRENO",
+      "10/12 ABS / ESC / TC", "11/12 PIT / OUTLAP",   "12/12 ERROR GRAVE"};
+  static const char *const kDescEn[12] = {"ALL 23: RED GREEN BLUE WHITE",
+                                          "LEFT -> TOP -> RIGHT",
+                                          "LEFT -> RIGHT GREEN",
+                                          "GREEN -> PURPLE (CONTINUOUS)",
+                                          "RIGHT -> LEFT RED",
+                                          "TOP SHIFT + SIDE RPM",
+                                          "ALL 23 RED STROBE",
+                                          "SIDE BARS LONG + LAT G",
+                                          "CYAN REGEN + RED FRIC",
+                                          "TOP CORNER STROBES",
+                                          "BLUE PIT / AMBER OUTLAP",
+                                          "RED / WHITE ALARM FLASH"};
+  static const char *const kDescEs[12] = {"TODOS: ROJO VERDE AZUL BLANCO",
+                                          "IZQ -> ARRIBA -> DER",
+                                          "IZQ -> DER VERDE",
+                                          "VERDE -> MORADO (SIN REINICIO)",
+                                          "DER -> IZQ ROJO",
+                                          "CAMBIO ARRIBA + RPM LADOS",
+                                          "DESTELLO ROJO CORTE",
+                                          "BARRAS LAT Y LONG G",
+                                          "CIAN REGEN + ROJO FRENO",
+                                          "DESTELLOS ABS ESC TC",
+                                          "AZUL PIT / AMBAR OUTLAP",
+                                          "FLASH ROJO / BLANCO ALARMA"};
+  static const uint16_t kCols[12] = {COLOR_WHITE,  COLOR_CYAN,  COLOR_EMERALD,
+                                     COLOR_PURPLE, COLOR_RED,   COLOR_AMBER,
+                                     COLOR_RED,    COLOR_CYAN,  COLOR_CYAN,
+                                     COLOR_YELLOW, COLOR_AMBER, COLOR_RED};
 
   HudLedTestInfo info;
   info.stage = stage;
@@ -4038,9 +4077,12 @@ void updateHardwareLeds(const HUDState &st) {
     return;
   }
 
-  // Thermal stress: all LEDs full white, 65% cap + mA limiter lifted.
+  ledBus.setHardwareCurrentCapPct(g_granularCfg.ledHwCapPct);
+
+  // Thermal stress: all LEDs full white, obeying configurable hardware current
+  // cap.
   if (st.thermalStressSec > 0.0f) {
-    ledBus.setUncapped(true);
+    ledBus.setUncapped(false);
     ledBus.setBrightness(255);
     for (int i = 0; i < TOTAL_LEDS; i++)
       leds[i] = HudRgb(255, 255, 255);
@@ -4117,28 +4159,27 @@ void updateHardwareLeds(const HUDState &st) {
   }
 
   if (st.powerPhase == PHASE_GNSS_ACQ) {
-    // Low-EMI GNSS acquisition indicator: pure DC (0/255 only, zero PWM
-    // chopping), <=15 mA total, ~0.5 Hz heartbeat (1 SPI2 burst/sec max).
-    uint8_t sr = 255, sg = 0, sb = 0;
-    if (st.sats >= 16) {
-      sr = 0;
-      sg = 255;
-      sb = 0;
-    } else if (st.sats >= 10) {
-      sr = 0;
-      sg = 255;
-      sb = 255;
-    } else if (st.sats >= 4) {
-      sr = 255;
-      sg = 255;
-      sb = 0;
-    }
+    // Low-EMI GNSS adequacy progress bar: pure DC (0/255 only, zero PWM
+    // chopping), capped brightness, turns off once adequate fix is achieved.
+    const hud_pure::GnssAdequacyState adeq = hud_pure::evalGnssAdequacyProgress(
+        st.ubloxOnline, st.gpsFixOk, st.satsTracked, st.satsUsed, st.hdop,
+        st.gnssRaw.hAccM, false, NUM_TOP_LEDS);
     const bool acqBlinkOn = ((nowMs / 1000UL) & 1UL) == 0;
-    if (masterBrt > 0 && acqBlinkOn) {
-      leds[4] = HudRgb(sr, sg, sb);
-      if (st.sats >= 4) {
-        leds[15] = HudRgb(sr, sg, sb);
-        leds[22] = HudRgb(sr, sg, sb);
+    if (masterBrt > 0 && !adeq.adequate && adeq.litLeds > 0) {
+      uint8_t sr = 255, sg = 0, sb = 0;
+      if (adeq.progress >= 0.68f) {
+        sr = 0;
+        sg = 255;
+        sb = 255;
+      } else if (adeq.progress >= 0.35f) {
+        sr = 255;
+        sg = 255;
+        sb = 0;
+      }
+      for (uint8_t k = 0; k < adeq.litLeds && k < NUM_TOP_LEDS; k++) {
+        if (k + 1U == adeq.litLeds && !acqBlinkOn)
+          continue;
+        leds[k] = HudRgb(sr, sg, sb);
       }
     }
     ledBus.setBrightness(min<uint8_t>(masterBrt, 40U));
@@ -4153,6 +4194,13 @@ void updateHardwareLeds(const HUDState &st) {
     return;
   }
 
+  static bool s_gnssAdeqLatch = false;
+  static uint32_t s_gnssAdeqFlashUntilMs = 0;
+  if (st.powerPhase != PHASE_RUN || st.demoSimOn) {
+    s_gnssAdeqLatch = false;
+    s_gnssAdeqFlashUntilMs = 0;
+  }
+
   // 1. LED Test Override — 20-second 12-stage Full HUD Function Showcase
   if (st.ledTestTimerSec > 0.0f) {
     const float elapsed = constrain(20.0f - st.ledTestTimerSec, 0.0f, 19.999f);
@@ -4163,13 +4211,13 @@ void updateHardwareLeds(const HUDState &st) {
     if (stage == 0) {
       const int sub = constrain((int)(elapsed * 2.0f), 0, 3);
       const HudRgb pal[4] = {HudRgb(255, 0, 0), HudRgb(0, 255, 0),
-                           HudRgb(0, 0, 255), HudRgb(255, 255, 255)};
+                             HudRgb(0, 0, 255), HudRgb(255, 255, 255)};
       for (int i = 0; i < TOTAL_LEDS; i++)
         leds[i] = pal[sub];
     } else if (stage == 1) {
-      static const uint8_t kArchSeq[TOTAL_LEDS] = {
-          15, 14, 13, 12, 11, 10, 9, 0,  1,  2,  3, 4,
-          5,  6,  7,  8,  16, 17, 18, 19, 20, 21, 22};
+      static const uint8_t kArchSeq[TOTAL_LEDS] = {15, 14, 13, 12, 11, 10, 9, 0,
+                                                   1,  2,  3,  4,  5,  6,  7, 8,
+                                                   16, 17, 18, 19, 20, 21, 22};
       const int pIdx =
           constrain((int)(((elapsed - 2.0f) / 1.8f) * (float)TOTAL_LEDS), 0,
                     TOTAL_LEDS - 1);
@@ -4179,9 +4227,9 @@ void updateHardwareLeds(const HUDState &st) {
     } else if (stage == 2 || stage == 3 || stage == 4) {
       const float t0 = (stage == 2) ? 3.8f : ((stage == 3) ? 5.4f : 7.0f);
       const float u = constrain((elapsed - t0) / 1.6f, 0.0f, 1.0f);
-      const float prog =
-          (stage == 2) ? (4.5f * u)
-                       : ((stage == 3) ? (4.5f + 2.5f * u) : (7.0f * u));
+      const float prog = (stage == 2)
+                             ? (4.5f * u)
+                             : ((stage == 3) ? (4.5f + 2.5f * u) : (7.0f * u));
       const uint8_t r = (stage == 4) ? 255 : ((stage == 3) ? 224 : 0);
       const uint8_t g = (stage == 4) ? 23 : ((stage == 3) ? 64 : 230);
       const uint8_t b = (stage == 4) ? 68 : ((stage == 3) ? 251 : 118);
@@ -4437,9 +4485,11 @@ void updateHardwareLeds(const HUDState &st) {
     return;
   }
 
-  // 3d. Track 1.8s Post-Lap Hold (lapHoldSec > 3.2f) 200ms flash on all 23 LEDs
-  if (activeStageDef.type == TYPE_TRACK && st.track.lapHoldSec > 3.2f &&
-      st.track.lapHoldKind != 0) {
+  // 3d. Track Post-Lap Hold 200ms flash on all 23 LEDs (first 0.8s of hold)
+  const float lapFlashFloorSec = max(
+      0.2f, (float)constrain((int)g_granularCfg.lapHoldDurSec, 2, 8) - 0.8f);
+  if (activeStageDef.type == TYPE_TRACK &&
+      st.track.lapHoldSec > lapFlashFloorSec && st.track.lapHoldKind != 0) {
     bool on = ((nowMs / 200UL) % 2UL) == 0;
     if (on) {
       uint8_t hr = (st.track.lapHoldKind == 2)
@@ -4467,6 +4517,12 @@ void updateHardwareLeds(const HUDState &st) {
                      (st.shiftLightsOn && (st.obdOk || st.demoSimOn)));
   const bool inRedlineStrobe = shiftGateActive && (st.rpm >= flashRpm);
 
+  const bool enableDeltaLeds = g_granularCfg.ledDeltaOn;
+  const bool spillDeltaToSides = g_granularCfg.ledDeltaSpillOn;
+  const bool enableHazardLeds = g_granularCfg.ledHazardOn;
+  const bool enableChassisAidLeds = g_granularCfg.ledChassisAidOn;
+  const bool enableSideGForceLeds = g_granularCfg.ledSideGOn;
+  const bool linearDeltaCurve = g_granularCfg.deltaLedLinear;
   if (inRedlineStrobe) {
     bool strobeOn = ((nowMs / 160UL) % 2UL) == 0;
     if (strobeOn) {
@@ -4529,6 +4585,7 @@ void updateHardwareLeds(const HUDState &st) {
       setGammaLed(4 + k, 0, 229, 255, inten);
     }
   } else if (activeStageDef.type == TYPE_TRACK &&
+             st.runState == STATE_RUNNING &&
              !(st.track.lapHoldSec > 0.0f && st.track.lapHoldKind != 0) &&
              !st.track.pitLimiterOn && st.track.curLapFlag == LAP_OUTLAP) {
     // 5b. Track Outlap Armed Amber Wave ("TIMED LAP STARTS AT S/F")
@@ -4538,32 +4595,101 @@ void updateHardwareLeds(const HUDState &st) {
       setGammaLed(4 - k, 255, 175, 0, inten);
       setGammaLed(4 + k, 255, 175, 0, inten);
     }
+  } else if (st.powerPhase == PHASE_RUN && st.runState == STATE_IDLE &&
+             !st.demoSimOn && activeStageDef.type != TYPE_DASH &&
+             st.resultsTimerSec <= 0.0f && !st.track.pitLimiterOn) {
+    // 5c. Idle GNSS Adequacy Progress Bar (turns off once adequate fix is held)
+    const hud_pure::GnssAdequacyState adeq = hud_pure::evalGnssAdequacyProgress(
+        st.ubloxOnline, st.gpsFixOk, st.satsTracked, st.satsUsed, st.hdop,
+        st.gnssRaw.hAccM, s_gnssAdeqLatch, NUM_TOP_LEDS);
+    if (adeq.adequate && !s_gnssAdeqLatch) {
+      s_gnssAdeqFlashUntilMs = nowMs + 650UL;
+    }
+    s_gnssAdeqLatch = adeq.adequate;
+
+    if (!adeq.adequate) {
+      if (adeq.progress > 0.0f) {
+        uint8_t pr = 255, pg = 28, pb = 48;
+        if (adeq.progress >= 0.68f) {
+          pr = 0;
+          pg = 229;
+          pb = 255;
+        } else if (adeq.progress >= 0.35f) {
+          pr = 255;
+          pg = 175;
+          pb = 0;
+        }
+        const float maxInten = st.gpsFixOk ? 0.65f : 0.35f;
+        const float fillPos = adeq.progress * (float)NUM_TOP_LEDS;
+        const float pulse =
+            0.55f + 0.45f * sinf((float)(nowMs % 833UL) * 0.0075428f);
+        for (int k = 0; k < NUM_TOP_LEDS; k++) {
+          float frac = constrain(fillPos - (float)k, 0.0f, 1.0f);
+          if (frac <= 0.02f)
+            continue;
+          const bool isLead = (k + 1 == (int)adeq.litLeds);
+          float inten = maxInten * frac * (isLead ? pulse : 1.0f);
+          setGammaLed((uint8_t)k, pr, pg, pb, inten);
+        }
+      }
+    } else if (s_gnssAdeqFlashUntilMs != 0 &&
+               (int32_t)(nowMs - s_gnssAdeqFlashUntilMs) < 0) {
+      for (int k = 0; k < NUM_TOP_LEDS; k++) {
+        setGammaLed((uint8_t)k, 0, 230, 118, 0.70f);
+      }
+    } else {
+      s_gnssAdeqFlashUntilMs = 0;
+    }
   } else {
-    // 6. Top 7 Inner Delta LEDs [1..7] (SIDES vs LEFT mode)
-    if (st.gpsFixOk || st.demoSimOn || activeStageDef.type == TYPE_DRAG) {
-      float purpleThresh = hudPurpleDeltaThresholdSec(st, activeStageDef.type);
-      float maxScaleSec = hudAutoDeltaScaleSec(st, activeStageDef.type);
-      float progress =
-          constrain((fabsf(st.deltaSec) / maxScaleSec) * 7.0f, 0.0f, 7.0f);
-      bool isAhead = (st.deltaSec <= 0.0f);
-      bool isPurple = (st.deltaSec <= -purpleThresh);
+    // 6. Center-Out Delta LEDs (Non-Linear 0..1s->2.5, 1..5s->MAX or Linear)
+    if (enableDeltaLeds &&
+        (st.gpsFixOk || st.demoSimOn || activeStageDef.type == TYPE_DRAG)) {
+      static const uint8_t kDeltaAheadSeq[12] = {4,  5,  6,  7,  8,  16,
+                                                 17, 18, 19, 20, 21, 22};
+      static const uint8_t kDeltaBehindSeq[12] = {4,  3,  2,  1,  0,  9,
+                                                  10, 11, 12, 13, 14, 15};
 
-      uint8_t dr = isAhead ? (isPurple ? 224 : 0) : 255;
-      uint8_t dg = isAhead ? (isPurple ? 64 : 230) : 23;
-      uint8_t db = isAhead ? (isPurple ? 251 : 118) : 68;
+      const bool noObd = !shiftGateActive;
+      const int maxLeds =
+          (noObd && !enableSideGForceLeds && spillDeltaToSides)
+              ? 12
+              : (noObd ? 5 : 4);
 
-      for (int k = 0; k < 7; k++) {
-        float pwm = constrain(progress - (float)k, 0.0f, 1.0f);
+      const float purpleThresh =
+          hudPurpleDeltaThresholdSec(st, activeStageDef.type);
+      const float absD = fabsf(st.deltaSec);
+      float progress = 0.0f;
+      if (linearDeltaCurve) {
+        const float maxScaleSec =
+            hudAutoDeltaScaleSec(st, activeStageDef.type);
+        progress =
+            constrain((absD / maxScaleSec) * (float)maxLeds, 0.0f,
+                      (float)maxLeds);
+      } else if (absD <= 1.0f) {
+        progress = absD * 2.5f;
+      } else {
+        const float tailFrac = constrain((absD - 1.0f) / 4.0f, 0.0f, 1.0f);
+        progress = 2.5f + tailFrac * ((float)maxLeds - 2.5f);
+      }
+
+      const bool isAhead = (st.deltaSec <= 0.0f);
+      const bool isPurple = (st.deltaSec <= -purpleThresh);
+      const uint8_t dr = isAhead ? (isPurple ? 224 : 0) : 255;
+      const uint8_t dg = isAhead ? (isPurple ? 64 : 230) : 23;
+      const uint8_t db = isAhead ? (isPurple ? 251 : 118) : 68;
+      const uint8_t *seq = isAhead ? kDeltaAheadSeq : kDeltaBehindSeq;
+
+      for (int k = 0; k < maxLeds; k++) {
+        const float pwm = constrain(progress - (float)k, 0.0f, 1.0f);
         if (pwm > 0.02f) {
-          int ledIdx =
-              (st.deltaLedMode == DELTA_LEFT || isAhead) ? (1 + k) : (7 - k);
-          setGammaLed((uint8_t)ledIdx, dr, dg, db, pwm);
+          setGammaLed(seq[k], dr, dg, db, pwm);
         }
       }
     }
 
     // 7. Hazard Perimeter Pulse [0,8] from CAUTION / DANGER pacenotes
-    if (st.hazardLedTimerSec > 0.0f && ((nowMs / 200UL) % 2UL) == 0) {
+    if (enableHazardLeds && st.hazardLedTimerSec > 0.0f &&
+        ((nowMs / 200UL) % 2UL) == 0) {
       uint8_t hr = 255, hg = st.hazardLedRed ? 23 : 234,
               hb = st.hazardLedRed ? 68 : 0;
       setGammaLed(0, hr, hg, hb, 0.85f);
@@ -4604,13 +4730,15 @@ void updateHardwareLeds(const HUDState &st) {
     }
   }
 
-  // 9. Outer 2-Per-Side Chassis Safety Aids [0,1] & [7,8] (ABS / ESC / TC —
-  // active in BOTH ICE & EV)
-  renderOuterChassisAids(st, nowMs);
+  // 9. Outer 2-Per-Side Chassis Safety Aids [0,1] & [7,8]
+  if (enableChassisAidLeds) {
+    renderOuterChassisAids(st, nowMs);
+  }
 
-  // 10. Side 2x7 Towers: EV Dual-Regen/Fric or ICE Dual-Axis G-Bars (skipped if
-  // RPM ladder active)
-  renderSideGTowers(st);
+  // 10. Side 2x7 Towers: EV Dual-Regen/Fric or ICE Dual-Axis G-Bars
+  if (enableSideGForceLeds) {
+    renderSideGTowers(st);
+  }
   ledBus.show();
 }
 
@@ -4811,13 +4939,15 @@ void updateChassisAidStates(uint32_t nowMs) {
     demoCycleEsc = (phase == 1);
     demoCycleTc = (phase == 2);
   }
+  const ChassisAidThresholds th =
+      hud_granular::getChassisAidThresholds(g_granularCfg.chassisAidPreset);
   const float combG = hypotf(S.longG, S.latG);
-  S.absActive =
-      S.manualAbs || demoCycleAbs || (S.longG > 0.92f && S.speedKph > 12.0f);
-  S.escActive =
-      S.manualEsc || demoCycleEsc || (combG > 1.16f || fabsf(S.latG) > 1.12f);
-  S.tcActive =
-      S.manualTc || demoCycleTc || (S.longG < -0.78f && S.speedKph < 110.0f);
+  S.absActive = S.manualAbs || demoCycleAbs ||
+                (th.enabled && S.longG > th.brakeG && S.speedKph > 12.0f);
+  S.escActive = S.manualEsc || demoCycleEsc ||
+                (th.enabled && (combG > th.combG || fabsf(S.latG) > th.latG));
+  S.tcActive = S.manualTc || demoCycleTc ||
+               (th.enabled && S.longG < th.accelNegG && S.speedKph < 110.0f);
 }
 
 void hudApplyEvPresetLocked(uint8_t idx) {
@@ -5297,7 +5427,9 @@ static bool ubloxConstellationsMatchRam(bool twoGnss = false,
       checkBool(UBLOX_CFG_SIGNAL_BDS_ENA, 1U) &&
       checkBool(UBLOX_CFG_SIGNAL_BDS_B1_ENA, 0U) &&
       checkBool(UBLOX_CFG_SIGNAL_BDS_B1C_ENA, 1U) &&
-      checkBool(UBLOX_CFG_SIGNAL_GLO_ENA, 0U)) {
+      checkBool(UBLOX_CFG_SIGNAL_GLO_ENA, 0U) &&
+      (!g_granularCfg.gnssSbasOn ? checkBool(UBLOX_CFG_SIGNAL_SBAS_ENA, 0U)
+                                 : true)) {
     s_ubxConstellProfile = 1;
     return true;
   }
@@ -5392,7 +5524,7 @@ static bool configureUbloxM10Constellations(uint16_t maxWaitMs = 200,
     ublox.addCfgValset(UBLOX_CFG_SIGNAL_SBAS_L1CA_ENA, false);
     return ublox.sendCfgValset(maxWaitMs);
   };
-  if (tryUbxCfgLayers(layer, sendProf1Sbas) ||
+  if ((g_granularCfg.gnssSbasOn && tryUbxCfgLayers(layer, sendProf1Sbas)) ||
       tryUbxCfgLayers(layer, sendProf1Full) ||
       tryUbxCfgLayers(layer, sendProf1SigOnly)) {
     s_ubxConstellProfile = 1;
@@ -5435,13 +5567,14 @@ static bool configureUbloxM10Sensitivity(bool highRateDrive,
 
   auto sendInfil = [&](uint8_t lyr) -> bool {
     ublox.newCfgValset(lyr);
-    // 10 deg elevation + 18 dB-Hz C/N0 while driving rejects weak barrier/ground
-    // multipath reflections that trigger cornering HDOP jumps while preserving
-    // cabin windshield sky view.
+    const int8_t drvElev =
+        (int8_t)constrain((int)g_granularCfg.gnssMinElevDeg, 5, 15);
+    const uint8_t drvCno =
+        (uint8_t)constrain((int)g_granularCfg.gnssMinCnoDb, 10, 22);
     ublox.addCfgValset(UBLOX_CFG_NAVSPG_INFIL_MINELEV,
-                       (int8_t)(highRateDrive ? 10 : 5));
+                       (int8_t)(highRateDrive ? drvElev : 5));
     ublox.addCfgValset(UBLOX_CFG_NAVSPG_INFIL_MINCNO,
-                       (uint8_t)(highRateDrive ? 18 : 10));
+                       (uint8_t)(highRateDrive ? drvCno : 10));
     return ublox.sendCfgValset(maxWaitMs);
   };
   if (sendInfil(layer))
@@ -6474,9 +6607,19 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
   float fusedStepAccumDt = 0.0f;
   float mountLastHeadDeg = 0.0f;
   bool mountHasHead = false;
-  bool hasPrevITow = false;
-  uint32_t prevITowMs = 0;
-  int32_t prevNano = 0;
+  hud_pure::UbxMonotonicClock gnssMonoClk;
+  bool resetDtNextPvt = false;
+  double pendingGnssMonoSec = 0.0;
+  bool pendingGnssMonoValid = false;
+  double prevRawGnssEpochSec = 0.0;
+  bool hasPrevRawGnssEpoch = false;
+  double lastLiveGnssAnchorSec = 0.0;
+  int64_t lastLiveGnssAnchorEspUs = 0;
+  bool hasLiveGnssAnchor = false;
+  double fusedEpochPrevSec = 0.0;
+  bool hasFusedEpochPrevSec = false;
+  double prevTickLiveGnssSec = 0.0;
+  bool hasPrevTickLiveGnss = false;
   float pendingGnssDtSec = 0.0f;
   bool pending25HzStep = false;
   float prevGnssSpdKph = 0.0f;
@@ -6573,11 +6716,10 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           }
         } else {
           imuBadStreak = 0;
-          const bool sameRaw =
-              imuHasPrevRaw && sAx == imuPrevRawA[0] &&
-              sAy == imuPrevRawA[1] && sAz == imuPrevRawA[2] &&
-              sWx == imuPrevRawW[0] && sWy == imuPrevRawW[1] &&
-              sWz == imuPrevRawW[2];
+          const bool sameRaw = imuHasPrevRaw && sAx == imuPrevRawA[0] &&
+                               sAy == imuPrevRawA[1] && sAz == imuPrevRawA[2] &&
+                               sWx == imuPrevRawW[0] && sWy == imuPrevRawW[1] &&
+                               sWz == imuPrevRawW[2];
           if (sameRaw) {
             if (imuStuckStreak < 255U)
               imuStuckStreak++;
@@ -6710,7 +6852,12 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
                       (imuNowUs - S.imuLaunchUs) > 250000LL))) {
                   S.imuLaunchUs = 0;
                 }
-                if (rawAx <= -0.18f && S.imuLaunchUs == 0 &&
+                const float fastImuG =
+                    max(0.08f, (float)constrain(
+                                   (int)g_granularCfg.dragLaunchGHund, 10, 35) *
+                                       0.01f -
+                                   0.02f);
+                if (rawAx <= -fastImuG && S.imuLaunchUs == 0 &&
                     ((S.runState == STATE_STAGING_COUNTDOWN &&
                       S.drag.greenLit) ||
                      (S.runState == STATE_IDLE && S.drag.autoArmed) ||
@@ -6967,16 +7114,26 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
               amoled.SY.disableWatchdog();
               amoled.SY.enableMeasure();
             }
+            const uint8_t wantVregBits =
+                hud_granular::sy6970VregBits(g_granularCfg.pmicVreg410);
+            const uint8_t wantReg08 = hud_granular::sy6970Reg08ForBatComp(
+                g_granularCfg.pmicBatCompMohm);
+            if (s_pmicCfgDirty.exchange(false, std::memory_order_acq_rel)) {
+              setSy6970RegMasked(SY6970_REG_VREG, 0xFC, wantVregBits);
+              amoled.SY.writeRegister(0x08, wantReg08);
+            }
             if (pmicVbus) {
-              // Keep IINLIM locked at 3250mA (REG00=0x3F) and
-              // 80mOhm/+160mV IR compensation + 80C TREG (REG08=0x95)
               int r00 = amoled.SY.readRegister(0x00);
               if (r00 >= 0 && (r00 & 0x7F) != 0x3F) {
                 enforceSy6970InputLimit3250Locked();
               }
+              int r06 = amoled.SY.readRegister(SY6970_REG_VREG);
+              if (r06 >= 0 && ((uint8_t)r06 & 0xFCU) != wantVregBits) {
+                setSy6970RegMasked(SY6970_REG_VREG, 0xFC, wantVregBits);
+              }
               int r08 = amoled.SY.readRegister(0x08);
-              if (r08 >= 0 && (uint8_t)r08 != 0x95U) {
-                amoled.SY.writeRegister(0x08, 0x95);
+              if (r08 >= 0 && (uint8_t)r08 != wantReg08) {
+                amoled.SY.writeRegister(0x08, wantReg08);
               }
             }
             ThermalChargePlan plan = calcThermalChargeTargetMa(
@@ -7033,9 +7190,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
       for (int u = 0; u < 4 && GPSSerial.available() > 0; u++) {
         ublox.checkUblox();
       }
-      const bool timingActiveMonRf =
-          (S.runState == STATE_RUNNING ||
-           S.runState == STATE_STAGING_COUNTDOWN);
+      const bool timingActiveMonRf = (S.runState == STATE_RUNNING ||
+                                      S.runState == STATE_STAGING_COUNTDOWN);
       const bool wantAutoMonRf =
           (S.runState == STATE_IDLE && !S.gpsFixOk && S.speedKph < 2.0f &&
            !localRaw.monRfValid && monRfBootAttempts < 2 &&
@@ -7236,29 +7392,22 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
 
           const uint32_t curITowMs = pvt.iTOW;
           const int32_t curNano = pvt.nano;
-          if (hasPrevITow) {
-            int64_t dMs = (int64_t)curITowMs - (int64_t)prevITowMs;
-            if (dMs < -302400000LL)
-              dMs += 604800000LL;
-            else if (dMs > 302400000LL)
-              dMs -= 604800000LL;
-            double dtExact =
-                (double)dMs * 1e-3 + (double)(curNano - prevNano) * 1e-9;
-            if (dtExact >= 0.01 && dtExact <= 0.50) {
-              pendingGnssDtSec = (float)dtExact;
-            } else {
-              pendingGnssDtSec = 0.0f;
-            }
+          double pvtMonoSec = 0.0;
+          const double dtExact =
+              gnssMonoClk.stepEpoch(curITowMs, curNano, pvtMonoSec);
+          if (!resetDtNextPvt && dtExact >= 0.01 && dtExact <= 0.50) {
+            pendingGnssDtSec = (float)dtExact;
           } else {
             pendingGnssDtSec = 0.0f;
           }
-          prevITowMs = curITowMs;
-          prevNano = curNano;
-          hasPrevITow = true;
+          resetDtNextPvt = false;
+          pendingGnssMonoSec = pvtMonoSec;
+          pendingGnssMonoValid = gnssMonoClk.initialized;
           localRaw.iTOW = curITowMs;
           localRaw.epochDtSec = pendingGnssDtSec;
         } else {
-          hasPrevITow = false;
+          resetDtNextPvt = true;
+          pendingGnssMonoValid = false;
           pendingGnssDtSec = 0.0f;
           localRaw.epochDtSec = 0.0f;
         }
@@ -7367,6 +7516,16 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
               (reqRateMode == GNSS_RATE_AUTO && !satAcquiredOk &&
                S.runState == STATE_IDLE && !S.recce.active && !wantDrag25 &&
                !wantMovingDyn);
+
+          if (s_gnssCfgDirty.exchange(false, std::memory_order_acq_rel)) {
+            if (!curGnssAcq1Mode) {
+              (void)configureUbloxM10Constellations(
+                  80, curGnss18HzMode || curGnssDrag25Mode, VAL_LAYER_RAM);
+            }
+            (void)configureUbloxM10Sensitivity(
+                curGnssDriveMode || curGnss18HzMode || curGnssDrag25Mode, 80,
+                VAL_LAYER_RAM);
+          }
 
           if (wantDrag25) {
             gnssStillSinceMs = 0;
@@ -7487,9 +7646,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           }
           localRaw.acq1HzMode = curGnssAcq1Mode;
           localRaw.drag25Mode = curGnssDrag25Mode;
-          const bool timingActiveDbd =
-              (S.runState == STATE_RUNNING ||
-               S.runState == STATE_STAGING_COUNTDOWN);
+          const bool timingActiveDbd = (S.runState == STATE_RUNNING ||
+                                        S.runState == STATE_STAGING_COUNTDOWN);
           const bool manualDbdReq = !timingActiveDbd && s_gnssDbdDumpReq;
           const bool autoDbdDue =
               (!timingActiveDbd && S.littleFsOk && S.gpsFixOk &&
@@ -7588,7 +7746,11 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         S.hdop = 9.99f;
         S.gnssRaw = localRaw;
         hasPrevGnss = false;
-        hasPrevITow = false;
+        resetDtNextPvt = true;
+        hasPrevRawGnssEpoch = false;
+        hasLiveGnssAnchor = false;
+        hasFusedEpochPrevSec = false;
+        hasPrevTickLiveGnss = false;
         hasPrevGnssSpd = false;
         if (S.powerPhase == PHASE_RUN) {
           AudioEngine::instance().enqueueTone(420, 110, 0.45f, 3, 45, true);
@@ -7782,7 +7944,11 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
                               (bLen * aLen),
                           -1.0f, 1.0f);
             const float tiltShiftDeg = acosf(dot) * 57.2957795f;
-            if (tiltShiftDeg >= 4.0f) {
+            if (!g_granularCfg.autoPopupsOn) {
+              s_imuRemountStillSec = 0.0f;
+              s_imuRemountTiltWarn = false;
+              s_imuRemountTiltDeg = 0.0f;
+            } else if (tiltShiftDeg >= 4.0f) {
               s_imuRemountStillSec = min(5.0f, s_imuRemountStillSec + dt);
               if (s_imuRemountStillSec >= 1.0f) {
                 s_imuRemountTiltWarn = true;
@@ -7811,11 +7977,11 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           S.fusedSpeedKph = s_velFusion.speedKph();
         }
         if (s_poseFusion.isCoastValid()) {
-          const float predSpdMps = (S.obdOk && S.dataSource == SRC_OBD_GPS)
-                                       ? (S.speedKph / 3.6f)
-                                       : (s_velFusion.initialized
-                                              ? s_velFusion.vMps
-                                              : (S.speedKph / 3.6f));
+          const float predSpdMps =
+              (S.obdOk && S.dataSource == SRC_OBD_GPS)
+                  ? (S.speedKph / 3.6f)
+                  : (s_velFusion.initialized ? s_velFusion.vMps
+                                             : (S.speedKph / 3.6f));
           s_poseFusion.predict(predSpdMps, S.yawRateDps, dt, true, S.latG);
           S.fusedLat = s_poseFusion.fusedLat;
           S.fusedLon = s_poseFusion.fusedLon;
@@ -7831,9 +7997,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           }
         }
       } else if (!S.demoSimOn && s_poseFusion.isCoastValid()) {
-        const float predSpdMps = s_velFusion.initialized
-                                     ? s_velFusion.vMps
-                                     : (S.speedKph / 3.6f);
+        const float predSpdMps =
+            s_velFusion.initialized ? s_velFusion.vMps : (S.speedKph / 3.6f);
         s_poseFusion.predict(predSpdMps, 0.0f, dt, false, 0.0f);
         S.fusedLat = s_poseFusion.fusedLat;
         S.fusedLon = s_poseFusion.fusedLon;
@@ -7841,11 +8006,16 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         S.poseFusedOk = s_poseFusion.isCoastValid();
       }
 
+      const int64_t stepEspNowUs = esp_timer_get_time();
       double trackStepPrevLat = S.gpsLat;
       double trackStepPrevLon = S.gpsLon;
       bool trackStepHasPrev = hasPrevGnss;
       bool trackStepNewEpoch = false;
       float trackStepGnssDt = dt;
+      double trackStepPrevEpochSec = 0.0;
+      double trackStepCurEpochSec = 0.0;
+      bool trackStepGnssTimeValid = false;
+      bool pvtEpochJustUpdated = false;
 
       if (pendingGnss && !S.demoSimOn) {
         S.gnssPvtCount = localPvtCount;
@@ -7892,9 +8062,9 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           if (mountHasHead) {
             float mntRightM = 0.0f, mntFwdM = 0.0f;
             getCarMountOffsetsAtomic(mntRightM, mntFwdM);
-            const float leverHeadDeg =
-                s_poseFusion.isCoastValid() ? s_poseFusion.headingDeg
-                                            : mountLastHeadDeg;
+            const float leverHeadDeg = s_poseFusion.isCoastValid()
+                                           ? s_poseFusion.headingDeg
+                                           : mountLastHeadDeg;
             applyCarMountGnssOffset(rawGnssLat, rawGnssLon, leverHeadDeg,
                                     mntRightM, mntFwdM, carCenterLat,
                                     carCenterLon);
@@ -7906,6 +8076,12 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             trackStepNewEpoch = true;
             if (pendingGnssDtSec >= 0.01f && pendingGnssDtSec <= 0.50f) {
               trackStepGnssDt = pendingGnssDtSec;
+            }
+            if (hasPrevRawGnssEpoch && pendingGnssMonoValid &&
+                pendingGnssMonoSec >= prevRawGnssEpochSec) {
+              trackStepPrevEpochSec = prevRawGnssEpochSec;
+              trackStepCurEpochSec = pendingGnssMonoSec;
+              trackStepGnssTimeValid = S.gpsFixOk && !S.drActive;
             }
           } else if (hasDrEpochPrev) {
             trackStepPrevLat = drEpochPrevLat;
@@ -7922,6 +8098,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           prevGnssLat = carCenterLat;
           prevGnssLon = carCenterLon;
           hasPrevGnss = true;
+          prevRawGnssEpochSec = pendingGnssMonoSec;
+          hasPrevRawGnssEpoch = pendingGnssMonoValid;
           lastGnssRxMs = pendingGnssMs;
           g_lastGnssRxMs = pendingGnssMs;
           S.gpsLat = carCenterLat;
@@ -7986,8 +8164,12 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             prevGnssSpdKph = pendingSpdKph;
             hasPrevGnssSpd = true;
             const float gnssLagSec =
-                curGnssDrag25Mode ? 0.055f
-                                  : (curGnss18HzMode ? 0.068f : 0.092f);
+                (g_granularCfg.ekfGnssLagMs >= 50)
+                    ? ((float)constrain((int)g_granularCfg.ekfGnssLagMs, 50,
+                                        200) *
+                       0.001f)
+                    : (curGnssDrag25Mode ? 0.055f
+                                         : (curGnss18HzMode ? 0.068f : 0.092f));
             s_poseFusion.updateGnss(carCenterLat, carCenterLon, pendingHead,
                                     S.fusedSpeedKph / 3.6f, localRaw.hAccM,
                                     gnssLagSec, pendingHdop);
@@ -7995,10 +8177,21 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             S.fusedLon = s_poseFusion.fusedLon;
             S.fusedHeadingDeg = s_poseFusion.headingDeg;
             S.poseFusedOk = s_poseFusion.isCoastValid();
+            if (pendingGnssMonoValid) {
+              const double effPoseLag =
+                  (S.poseFusedOk && (S.fusedSpeedKph / 3.6f) >= 2.5f)
+                      ? (double)constrain(gnssLagSec, 0.0f, 0.25f)
+                      : 0.0;
+              lastLiveGnssAnchorSec = pendingGnssMonoSec + effPoseLag;
+              lastLiveGnssAnchorEspUs = stepEspNowUs;
+              hasLiveGnssAnchor = true;
+              pvtEpochJustUpdated = true;
+            }
             s_shortDr.syncFromGnss(
                 s_poseFusion.initialized ? s_poseFusion.fusedLat : carCenterLat,
                 s_poseFusion.initialized ? s_poseFusion.fusedLon : carCenterLon,
-                s_poseFusion.initialized ? s_poseFusion.headingDeg : pendingHead);
+                s_poseFusion.initialized ? s_poseFusion.headingDeg
+                                         : pendingHead);
             S.drActive = false;
             S.drAgeSec = 0.0f;
             drAccumDt = 0.0f;
@@ -8051,7 +8244,11 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         S.satsUsed = 0;
         S.sats = S.satsTracked;
         hasPrevGnss = false;
-        hasPrevITow = false;
+        resetDtNextPvt = true;
+        hasPrevRawGnssEpoch = false;
+        hasLiveGnssAnchor = false;
+        hasFusedEpochPrevSec = false;
+        hasPrevTickLiveGnss = false;
         hasPrevGnssSpd = false;
         S.hdop = 9.99f;
         if (S.powerPhase == PHASE_RUN &&
@@ -8140,6 +8337,21 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
       // TrackProEngine whenever pose fusion is valid so S/F, Pit-Out, Sector
       // gates, and spatial delta track the curved IMU+GNSS arc smoothly even
       // across HDOP=6 multipath bursts.
+      const bool liveGnssTimingNow =
+          !S.demoSimOn && S.gpsFixOk && !S.drActive && hasLiveGnssAnchor &&
+          (stepEspNowUs >= lastLiveGnssAnchorEspUs) &&
+          ((stepEspNowUs - lastLiveGnssAnchorEspUs) <= 500000LL);
+      double curLiveGnssSec = 0.0;
+      if (liveGnssTimingNow) {
+        curLiveGnssSec =
+            pvtEpochJustUpdated
+                ? lastLiveGnssAnchorSec
+                : (lastLiveGnssAnchorSec +
+                   (double)(stepEspNowUs - lastLiveGnssAnchorEspUs) * 1e-6);
+        if (hasPrevTickLiveGnss && curLiveGnssSec < prevTickLiveGnssSec) {
+          curLiveGnssSec = prevTickLiveGnssSec;
+        }
+      }
       double trackStepCurLat = S.gpsLat;
       double trackStepCurLon = S.gpsLon;
       if (!S.demoSimOn && S.poseFusedOk &&
@@ -8149,12 +8361,15 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         if (!hasFusedEpochPrev) {
           fusedEpochPrevLat = S.fusedLat;
           fusedEpochPrevLon = S.fusedLon;
+          fusedEpochPrevSec = curLiveGnssSec;
+          hasFusedEpochPrevSec = liveGnssTimingNow;
           hasFusedEpochPrev = true;
           fusedStepAccumDt = 0.0f;
           trackStepPrevLat = S.fusedLat;
           trackStepPrevLon = S.fusedLon;
           trackStepHasPrev = false;
           trackStepNewEpoch = false;
+          trackStepGnssTimeValid = false;
         } else {
           fusedStepAccumDt += dt;
           if (fusedStepAccumDt >= 0.050f || trackStepNewEpoch) {
@@ -8162,7 +8377,25 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             trackStepPrevLon = fusedEpochPrevLon;
             trackStepHasPrev = true;
             trackStepNewEpoch = true;
-            trackStepGnssDt = constrain(fusedStepAccumDt, 0.01f, 0.50f);
+            if (liveGnssTimingNow && hasFusedEpochPrevSec) {
+              const double safeCurSec = (curLiveGnssSec >= fusedEpochPrevSec)
+                                            ? curLiveGnssSec
+                                            : fusedEpochPrevSec;
+              trackStepPrevEpochSec = fusedEpochPrevSec;
+              trackStepCurEpochSec = safeCurSec;
+              trackStepGnssTimeValid = true;
+              const double chordDt = safeCurSec - fusedEpochPrevSec;
+              trackStepGnssDt = (chordDt >= 0.01 && chordDt <= 0.50)
+                                    ? (float)chordDt
+                                    : constrain(fusedStepAccumDt, 0.01f, 0.50f);
+              fusedEpochPrevSec = safeCurSec;
+              hasFusedEpochPrevSec = true;
+            } else {
+              trackStepGnssTimeValid = false;
+              trackStepGnssDt = constrain(fusedStepAccumDt, 0.01f, 0.50f);
+              fusedEpochPrevSec = curLiveGnssSec;
+              hasFusedEpochPrevSec = liveGnssTimingNow;
+            }
             fusedEpochPrevLat = S.fusedLat;
             fusedEpochPrevLon = S.fusedLon;
             fusedStepAccumDt = 0.0f;
@@ -8171,11 +8404,30 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             trackStepPrevLon = fusedEpochPrevLon;
             trackStepHasPrev = true;
             trackStepNewEpoch = false;
+            if (liveGnssTimingNow && hasPrevTickLiveGnss) {
+              trackStepPrevEpochSec = prevTickLiveGnssSec;
+              trackStepCurEpochSec = curLiveGnssSec;
+              trackStepGnssTimeValid = true;
+            } else {
+              trackStepGnssTimeValid = false;
+            }
           }
         }
       } else {
         hasFusedEpochPrev = false;
+        hasFusedEpochPrevSec = false;
         fusedStepAccumDt = 0.0f;
+        if (!trackStepNewEpoch && liveGnssTimingNow && hasPrevTickLiveGnss) {
+          trackStepPrevEpochSec = prevTickLiveGnssSec;
+          trackStepCurEpochSec = curLiveGnssSec;
+          trackStepGnssTimeValid = true;
+        }
+      }
+      if (liveGnssTimingNow) {
+        prevTickLiveGnssSec = curLiveGnssSec;
+        hasPrevTickLiveGnss = true;
+      } else {
+        hasPrevTickLiveGnss = false;
       }
 
       // 1 Hz Far-From-Track proximity & HDOP/hAcc trend tracking
@@ -8625,13 +8877,15 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         bool sleepInhibited = (S.runState == STATE_STAGING_COUNTDOWN ||
                                S.runState == STATE_RUNNING ||
                                S.speedKph > 3.0f || S.recce.active);
-        if (vbusDropped && !sleepInhibited) {
+        if (vbusDropped && !sleepInhibited &&
+            g_granularCfg.ignSleepDelaySec > 0) {
           S.ignSleepActive = true;
           S.ignSleepDismissed = false;
-          S.ignSleepRemSec = 15.0f;
+          S.ignSleepRemSec = (float)g_granularCfg.ignSleepDelaySec;
         }
         if (S.ignSleepActive) {
-          if (pmicVbus || S.ignSleepDismissed || sleepInhibited) {
+          if (pmicVbus || S.ignSleepDismissed || sleepInhibited ||
+              g_granularCfg.ignSleepDelaySec == 0) {
             S.ignSleepActive = false;
             S.ignSleepRemSec = 0.0f;
           } else {
@@ -8661,7 +8915,7 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
       // crossing)
       uint16_t redThresh = (uint16_t)(S.redlineRpm * 0.965f);
       if (!S.evMode && S.runState == STATE_RUNNING && S.shiftLightsOn &&
-          S.rpm >= redThresh) {
+          g_granularCfg.shiftBeepOn && S.rpm >= redThresh) {
         if (!S.urgentRedlineAudioFired) {
           S.urgentRedlineAudioFired = true;
           AudioEngine::instance().triggerUrgentRedlineBeats();
@@ -8690,8 +8944,13 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         hasPrevDelta = false;
         S.deltaRateSps = 0.0f;
       }
-      if (st.type == TYPE_DRAG && S.runState == STATE_IDLE && !S.timeslipOpen &&
-          !S.menuOpen && hudHasTimingGpsLock(S)) {
+      if (g_granularCfg.dragAutoArmOn && st.type == TYPE_DRAG &&
+          S.runState == STATE_IDLE && !S.timeslipOpen && !S.menuOpen &&
+          hudHasTimingGpsLock(S)) {
+        const float armLaunchG =
+            (float)constrain((int)g_granularCfg.dragLaunchGHund, 10, 35) *
+                0.01f +
+            0.02f;
         if (S.speedKph < 1.2f && fabsf(S.longG) < 0.15f) {
           if (!S.drag.autoArmed) {
             S.drag.stillSec += dt;
@@ -8701,7 +8960,7 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             }
           }
         } else if (S.drag.autoArmed &&
-                   (S.longG < -0.22f || S.speedKph >= 3.5f)) {
+                   (S.longG < -armLaunchG || S.speedKph >= 3.5f)) {
           DragTimer::instance().launchFromAutoArm();
         } else if (!S.drag.autoArmed && S.speedKph >= 2.0f) {
           S.drag.stillSec = 0.0f;
@@ -8876,9 +9135,9 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         if (S.runState == STATE_RUNNING && !dragWaitingLaunch) {
           const int64_t nowUs = esp_timer_get_time();
           if (S.runStartUs <= 0) {
-            const float seedSec = (isfinite(S.elapsedSec) && S.elapsedSec > 0.0f)
-                                      ? S.elapsedSec
-                                      : 0.0f;
+            const float seedSec =
+                (isfinite(S.elapsedSec) && S.elapsedSec > 0.0f) ? S.elapsedSec
+                                                                : 0.0f;
             S.runStartUs =
                 nowUs - (int64_t)llround((double)seedSec * 1000000.0);
           }
@@ -8956,17 +9215,17 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             const bool poseValidNow =
                 (S.gpsFixOk || S.drActive || S.poseFusedOk) && trackStepHasPrev;
             const float effStepHAccM =
-                S.poseFusedOk
-                    ? min(S.gpsFixOk ? S.gnssRaw.hAccM : 4.5f,
-                          max(0.8f, s_poseFusion.posStdM() * 1.35f))
-                    : (S.drActive ? 4.0f : S.gnssRaw.hAccM);
+                S.poseFusedOk ? min(S.gpsFixOk ? S.gnssRaw.hAccM : 4.5f,
+                                    max(0.8f, s_poseFusion.posStdM() * 1.35f))
+                              : (S.drActive ? 4.0f : S.gnssRaw.hAccM);
             TrackProEngine::instance().stepWithGnss(
                 dt, trackStepPrevLat, trackStepPrevLon, trackStepCurLat,
-                trackStepCurLon, poseValidNow,
-                S.drActive ? 2.5f : S.hdop, customTrackGateHit,
-                trackStepNewEpoch, trackStepGnssDt, effStepHAccM,
-                s_poseFusion.isTrackLimitSettled(),
-                S.poseFusedOk ? s_poseFusion.posStdM() : 0.0f);
+                trackStepCurLon, poseValidNow, S.drActive ? 2.5f : S.hdop,
+                customTrackGateHit, trackStepNewEpoch, trackStepGnssDt,
+                effStepHAccM, s_poseFusion.isTrackLimitSettled(),
+                S.poseFusedOk ? s_poseFusion.posStdM() : 0.0f,
+                trackStepPrevEpochSec, trackStepCurEpochSec,
+                trackStepGnssTimeValid);
           }
         } else if (st.type == TYPE_RALLY && S.runState == STATE_RUNNING &&
                    !S.recce.active) {
@@ -9026,8 +9285,11 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           uint16_t recceCnt =
               (!hcRun && s_recceRunSnap) ? s_recceRunSnapCnt : 0;
           float speedMps = max(8.0f, S.speedKph / 3.6f);
-          float leadM =
-              hud_pure::codriverLeadMeters(speedMps, S.codriverTiming);
+          float leadM = hud_pure::codriverLeadMetersSec(
+              speedMps,
+              (float)constrain((int)g_granularCfg.codriverLookaheadTenths, 15,
+                               45) *
+                  0.1f);
           if (!hcRun && recceCnt > 0 && s_recceRunSnap) {
             const RecceNote *rnotes = s_recceRunSnap;
             if (liveGnss && S.gnssRaw.hAccM <= 8.0f && trackStepNewEpoch) {
@@ -9161,7 +9423,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
                                  S.customLon[S.stageIdx]);
               finishApproachDue = (dFinM <= 200.0f && dFinM > 20.0f);
             }
-          } else if (!deferFreeGpsFinish && S.distMeters >= stageLenM - 200.0f) {
+          } else if (!deferFreeGpsFinish &&
+                     S.distMeters >= stageLenM - 200.0f) {
             finishApproachDue = true;
           }
 
@@ -9276,10 +9539,9 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             (S.gpsFixOk || S.drActive ||
              (S.poseFusedOk && s_poseFusion.coastingSec <= 3.5f));
         const float idleEffHAccM =
-            S.poseFusedOk
-                ? min(S.gpsFixOk ? S.gnssRaw.hAccM : 4.5f,
-                      max(0.8f, s_poseFusion.posStdM() * 1.35f))
-                : (S.drActive ? 4.0f : S.gnssRaw.hAccM);
+            S.poseFusedOk ? min(S.gpsFixOk ? S.gnssRaw.hAccM : 4.5f,
+                                max(0.8f, s_poseFusion.posStdM() * 1.35f))
+                          : (S.drActive ? 4.0f : S.gnssRaw.hAccM);
         if (S.runState == STATE_IDLE && !S.demoSimOn && st.type == TYPE_TRACK &&
             idlePoseOk) {
           const float idleSpdKph =
@@ -9298,6 +9560,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             !S.friendsModeLocked && !S.demoSimOn && st.type == TYPE_TRACK &&
             S.track.stint == STINT_HOT && hudHasTimingGpsLock(S)) {
           float hotOverS = 0.0f, hotOverM = 0.0f;
+          double hotCrossEpochSec = 0.0;
+          bool hotHasCrossEpoch = false;
           const float hotSpdKph =
               ((S.gpsFixOk || S.poseFusedOk) && s_velFusion.initialized)
                   ? S.fusedSpeedKph
@@ -9308,7 +9572,9 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
                   idlePoseOk && max(S.satsUsed, S.satsTracked) >= 6 &&
                       trackStepHasPrev,
                   trackStepNewEpoch, trackStepGnssDt, idleEffHAccM, hotSpdKph,
-                  hotOverS, hotOverM)) {
+                  hotOverS, hotOverM, trackStepPrevEpochSec,
+                  trackStepCurEpochSec, trackStepGnssTimeValid,
+                  &hotCrossEpochSec, &hotHasCrossEpoch)) {
             resetStageRunState(true);
             releaseStageLaunchNow();
             S.elapsedSec = hotOverS;
@@ -9318,8 +9584,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             S.distMeters = hotOverM;
             S.track.curLapFlag = LAP_VALID;
             TrackProEngine::instance().armPostCrossingStart(
-                hotOverM, hotOverS, trackStepCurLat, trackStepCurLon,
-                hotSpdKph);
+                hotOverM, hotOverS, trackStepCurLat, trackStepCurLon, hotSpdKph,
+                hotCrossEpochSec, hotHasCrossEpoch, trackStepCurEpochSec);
             showHudToast(S.uiLang == LANG_ES ? "VUELTA RÁPIDA · ¡YA!"
                                              : "HOT LAP · GO!",
                          hudCol(COLOR_EMERALD), 1200);
@@ -9829,26 +10095,30 @@ evaluateVehicleSensorAlerts(const HUDState &hs,
       (void)opMinCrit;
     }
     if (hs.sensorValidMask & VALID_OIL_TEMP) {
+      const int oilWrn = constrain((int)g_granularCfg.oilWarnC, 110, 135);
+      const int oilCrit = oilWrn + 14;
       int ot = fmtTempVal(hs.oilTempC, imp);
-      if (hs.oilTempC >= 132) {
+      if (hs.oilTempC >= oilCrit) {
         snprintf(sBuf, sizeof(sBuf), "OIL %d%s", ot, tu);
         snprintf(vBuf, sizeof(vBuf), "%d %s", ot, tu);
-        snprintf(rBuf, sizeof(rBuf), "SAFE 80-%d%s", fmtTempVal(118, imp), tu);
+        snprintf(rBuf, sizeof(rBuf), "SAFE 80-%d%s", fmtTempVal(oilWrn, imp),
+                 tu);
         pushAlert("OILT", ALERT_CRIT, sBuf,
                   hs.uiLang == LANG_ES ? "SOBRECALENT. ACEITE" : "OIL OVERHEAT",
                   vBuf, rBuf,
                   hs.uiLang == LANG_ES ? "VUELTA DE REFRIG. YA"
                                        : "COOL DOWN LAP IMMEDIATELY");
-      } else if (hs.oilTempC >= 118) {
+      } else if (hs.oilTempC >= oilWrn) {
         snprintf(sBuf, sizeof(sBuf), "OIL %d%s", ot, tu);
         snprintf(vBuf, sizeof(vBuf), "%d %s", ot, tu);
-        snprintf(rBuf, sizeof(rBuf), "SAFE 80-%d%s", fmtTempVal(118, imp), tu);
+        snprintf(rBuf, sizeof(rBuf), "SAFE 80-%d%s", fmtTempVal(oilWrn, imp),
+                 tu);
         pushAlert("OILT", ALERT_WARN, sBuf,
                   hs.uiLang == LANG_ES ? "TEMP. ACEITE ALTA" : "OIL TEMP HIGH",
                   vBuf, rBuf,
                   hs.uiLang == LANG_ES ? "CAMBIAR ANTES / MÁS AIRE"
                                        : "SHORT-SHIFT / IMPROVE AIRFLOW");
-      } else if (hs.oilTempC < 65) {
+      } else if (g_granularCfg.coldAlertsOn && hs.oilTempC < 65) {
         snprintf(sBuf, sizeof(sBuf), "OIL %d%s", ot, tu);
         snprintf(vBuf, sizeof(vBuf), "%d %s", ot, tu);
         snprintf(rBuf, sizeof(rBuf), "SAFE >=%d%s", fmtTempVal(65, imp), tu);
@@ -9861,27 +10131,31 @@ evaluateVehicleSensorAlerts(const HUDState &hs,
       }
     }
     if (hs.sensorValidMask & VALID_ECT) {
+      const int ectWrn = constrain((int)g_granularCfg.ectWarnC, 95, 110);
+      const int ectCrit = ectWrn + 8;
       int ec = fmtTempVal(hs.ectC, imp);
-      if (hs.ectC >= 108) {
+      if (hs.ectC >= ectCrit) {
         snprintf(sBuf, sizeof(sBuf), "ECT %d%s", ec, tu);
         snprintf(vBuf, sizeof(vBuf), "%d %s", ec, tu);
-        snprintf(rBuf, sizeof(rBuf), "SAFE 75-%d%s", fmtTempVal(100, imp), tu);
+        snprintf(rBuf, sizeof(rBuf), "SAFE 75-%d%s", fmtTempVal(ectWrn, imp),
+                 tu);
         pushAlert("ECT", ALERT_CRIT, sBuf,
                   hs.uiLang == LANG_ES ? "RECALENT. REFRIGER."
                                        : "COOLANT OVERHEAT",
                   vBuf, rBuf,
                   hs.uiLang == LANG_ES ? "SOLTAR GAS / CALEF. MÁX"
                                        : "LIFT / HEATER MAX / CHECK FAN");
-      } else if (hs.ectC >= 100) {
+      } else if (hs.ectC >= ectWrn) {
         snprintf(sBuf, sizeof(sBuf), "ECT %d%s", ec, tu);
         snprintf(vBuf, sizeof(vBuf), "%d %s", ec, tu);
-        snprintf(rBuf, sizeof(rBuf), "SAFE 75-%d%s", fmtTempVal(100, imp), tu);
+        snprintf(rBuf, sizeof(rBuf), "SAFE 75-%d%s", fmtTempVal(ectWrn, imp),
+                 tu);
         pushAlert("ECT", ALERT_WARN, sBuf,
                   hs.uiLang == LANG_ES ? "REFRIGER. CALIENTE" : "COOLANT HOT",
                   vBuf, rBuf,
                   hs.uiLang == LANG_ES ? "BAJAR RITMO PARA ENFRIAR"
                                        : "BACK OFF PACE TO COOL");
-      } else if (hs.ectC < 70) {
+      } else if (g_granularCfg.coldAlertsOn && hs.ectC < 70) {
         snprintf(sBuf, sizeof(sBuf), "ECT %d%s", ec, tu);
         snprintf(vBuf, sizeof(vBuf), "%d %s", ec, tu);
         snprintf(rBuf, sizeof(rBuf), "SAFE >=%d%s", fmtTempVal(70, imp), tu);
@@ -9917,9 +10191,13 @@ evaluateVehicleSensorAlerts(const HUDState &hs,
       }
     }
     if (hs.sensorValidMask & VALID_BOOST) {
+      const float bstWrnBar =
+          (float)constrain((int)g_granularCfg.boostWarnTenthsBar, 12, 24) *
+          0.1f;
+      const float bstCritBar = bstWrnBar + 0.20f;
       float bv = fmtPressVal(hs.boostBar, imp);
-      float bLim = fmtPressVal(1.65f, imp);
-      if (hs.boostBar >= 1.85f) {
+      float bLim = fmtPressVal(bstWrnBar, imp);
+      if (hs.boostBar >= bstCritBar) {
         snprintf(sBuf, sizeof(sBuf), imp ? "BST %+.0fP" : "BST %+.2fB", bv);
         snprintf(vBuf, sizeof(vBuf), imp ? "%+.1f PSI" : "%+.2f BAR", bv);
         snprintf(rBuf, sizeof(rBuf),
@@ -9930,7 +10208,7 @@ evaluateVehicleSensorAlerts(const HUDState &hs,
                   vBuf, rBuf,
                   hs.uiLang == LANG_ES ? "SOLTAR GAS / WASTEGATE"
                                        : "LIFT THROTTLE / WASTEGATE");
-      } else if (hs.boostBar >= 1.65f) {
+      } else if (hs.boostBar >= bstWrnBar) {
         snprintf(sBuf, sizeof(sBuf), imp ? "BST %+.0fP" : "BST %+.2fB", bv);
         snprintf(vBuf, sizeof(vBuf), imp ? "%+.1f PSI" : "%+.2f BAR", bv);
         snprintf(rBuf, sizeof(rBuf),
@@ -10021,7 +10299,7 @@ evaluateVehicleSensorAlerts(const HUDState &hs,
                   vBuf, rBuf,
                   hs.uiLang == LANG_ES ? "REDUCIR CARGA kW CONT."
                                        : "REDUCE SUSTAINED kW LOAD");
-      } else if (hs.evCellTempC < 12) {
+      } else if (g_granularCfg.coldAlertsOn && hs.evCellTempC < 12) {
         snprintf(sBuf, sizeof(sBuf), "COLD %d%s", pkT, tu);
         snprintf(vBuf, sizeof(vBuf), "%d %s", pkT, tu);
         snprintf(rBuf, sizeof(rBuf), "SAFE >=%d%s", fmtTempVal(12, imp), tu);
@@ -10117,10 +10395,13 @@ evaluateVehicleSensorAlerts(const HUDState &hs,
   }
 
   if (hs.sensorValidMask & VALID_TPMS) {
+    const float tpMinBar =
+        (float)constrain((int)g_granularCfg.tpmsMinTenthsBar, 14, 21) * 0.1f;
+    const float tpCritBar = max(1.05f, tpMinBar - 0.35f);
     float tpv = fmtPressVal(hs.tpmsMinBar, imp);
-    float tpMin = fmtPressVal(1.8f, imp);
+    float tpMin = fmtPressVal(tpMinBar, imp);
     float tpMax = fmtPressVal(3.0f, imp);
-    if (hs.tpmsMinBar < 1.45f) {
+    if (hs.tpmsMinBar < tpCritBar) {
       snprintf(sBuf, sizeof(sBuf), imp ? "TIRE %.0f%s" : "TIRE %.1f%s", tpv,
                psu);
       snprintf(vBuf, sizeof(vBuf), imp ? "%.0f %s" : "%.1f %s", tpv, pu);
@@ -10133,7 +10414,7 @@ evaluateVehicleSensorAlerts(const HUDState &hs,
                 vBuf, rBuf,
                 hs.uiLang == LANG_ES ? "APARTARSE / REVISAR GOMA"
                                      : "PULL OFF SAFELY / CHECK TIRE");
-    } else if (hs.tpmsMinBar < 1.8f) {
+    } else if (hs.tpmsMinBar < tpMinBar) {
       snprintf(sBuf, sizeof(sBuf), imp ? "TIRE %.0f%s" : "TIRE %.1f%s", tpv,
                psu);
       snprintf(vBuf, sizeof(vBuf), imp ? "%.0f %s" : "%.1f %s", tpv, pu);
@@ -10248,14 +10529,24 @@ static void stepSensorAlarmPopup(float dt) {
   }
 
   uint32_t sig = computeAlertSignatureHash(alerts, count);
+  const bool suppressNonCrit =
+      (!g_granularCfg.nonCritPopupsOn && alerts[0].level != ALERT_CRIT);
   if (sig != S.alarmPopupHash) {
     S.alarmPopupHash = sig;
     if (sig != S.alarmAckHash) {
       S.alarmForceOpen = false;
-      S.alarmPopupTimerSec = (alerts[0].level == ALERT_CRIT) ? 0.0f : 3.0f;
-      if (canShow)
-        hudPlaySensorAlarmTone(alerts[0].level);
+      if (suppressNonCrit) {
+        S.alarmAckHash = sig;
+        S.alarmPopupTimerSec = 0.0f;
+      } else {
+        S.alarmPopupTimerSec = (alerts[0].level == ALERT_CRIT) ? 0.0f : 3.0f;
+        if (canShow)
+          hudPlaySensorAlarmTone(alerts[0].level);
+      }
     }
+  } else if (suppressNonCrit && !S.alarmForceOpen) {
+    S.alarmAckHash = sig;
+    S.alarmPopupTimerSec = 0.0f;
   } else if (S.alarmPopupTimerSec > 0.0f && canShow && !S.alarmForceOpen) {
     S.alarmPopupTimerSec = max(0.0f, S.alarmPopupTimerSec - dt);
     if (S.alarmPopupTimerSec <= 0.0f) {
@@ -10364,7 +10655,8 @@ static void renderSensorAlarmPopup(const HUDState &hs,
   }
 
   // Footer Buttons: Sensors V4 (x=42..282, y=322..370) & Dismiss (x=318..558,
-  // y=322..370); in Friends Mode suppress View 4 jump and show full-width Dismiss
+  // y=322..370); in Friends Mode suppress View 4 jump and show full-width
+  // Dismiss
   const char *dismBtn = hudTr(STR_DISMISS_BTN, lang);
   if (hs.friendsModeLocked) {
     canvas.fillRoundRect(42, 322, 516, 48, 8, hudCol(sevCol, ng));
@@ -10378,12 +10670,14 @@ static void renderSensorAlarmPopup(const HUDState &hs,
     canvas.fillRoundRect(42, 322, 240, 48, 8, hudCol(COLOR_PANEL, ng));
     canvas.drawRoundRect(42, 322, 240, 48, 8, hudCol(COLOR_CYAN, ng));
     const HudAaFont &sbF = hudPickFitFont(FONT_UI_MD, sensBtn, 224);
-    hudDrawAaText(canvas, sbF, sensBtn, 162, 322 + (48 - (int)sbF.capHeight) / 2,
-                  hudCol(COLOR_CYAN, ng), hudCol(COLOR_PANEL, ng), 1);
+    hudDrawAaText(canvas, sbF, sensBtn, 162,
+                  322 + (48 - (int)sbF.capHeight) / 2, hudCol(COLOR_CYAN, ng),
+                  hudCol(COLOR_PANEL, ng), 1);
 
     canvas.fillRoundRect(318, 322, 240, 48, 8, hudCol(sevCol, ng));
     const HudAaFont &dbF = hudPickFitFont(FONT_UI_MD, dismBtn, 224);
-    hudDrawAaText(canvas, dbF, dismBtn, 438, 322 + (48 - (int)dbF.capHeight) / 2,
+    hudDrawAaText(canvas, dbF, dismBtn, 438,
+                  322 + (48 - (int)dbF.capHeight) / 2,
                   top.level == ALERT_CRIT ? hudCol(COLOR_WHITE, ng) : COLOR_BG,
                   hudCol(sevCol, ng), 1);
   }
@@ -11678,6 +11972,8 @@ static DisabledFixKind hudSettingDisabledInfo(const HUDState &st, MenuTab tab,
       break;
     case VEH_IDX_EV_PRESET:
     case VEH_IDX_EV_REGEN_G:
+    case VEH_IDX_OBD_EV_PROF:
+    case VEH_IDX_EV_MASS:
       if (!st.evMode)
         return ret(DFIX_VEH_MODE, isEs ? "SOLO EV >" : "EV ONLY >");
       break;
@@ -11702,8 +11998,13 @@ static DisabledFixKind hudSettingDisabledInfo(const HUDState &st, MenuTab tab,
         return ret(DFIX_NONE, isEs ? "SIN AUDIO" : "NO AUDIO");
       break;
     case HUD_IDX_AUDIO_MODE:
+    case HUD_IDX_SHIFT_BEEP:
       if (noAudioHw)
         return ret(DFIX_NONE, isEs ? "SIN AUDIO" : "NO AUDIO");
+      break;
+    case HUD_IDX_MIC_CLAP:
+      if (st.audioProbeDone && !st.audioOk)
+        return ret(DFIX_NONE, isEs ? "SIN MIC" : "NO MIC");
       break;
     case HUD_IDX_SIDE_LED:
       if (st.ledBrightPct == 0)
@@ -11717,12 +12018,24 @@ static DisabledFixKind hudSettingDisabledInfo(const HUDState &st, MenuTab tab,
       if (stDef.type == TYPE_DASH)
         return ret(DFIX_STAGES, isEs ? "CUADRO >" : "NO DASH >");
       break;
+    case HUD_IDX_DELTA_CURVE:
+    case HUD_IDX_LED_DELTA:
+    case HUD_IDX_LED_SIDE_G:
+    case HUD_IDX_LED_CHASSIS:
+    case HUD_IDX_LED_HAZARD:
+    case HUD_IDX_LED_SPILL:
+      if (st.ledBrightPct == 0)
+        return ret(DFIX_LED_BRT, "LEDS 0% >");
+      break;
     default:
       break;
     }
   } else if (tab == TAB_SYSTEM) {
     switch (idx) {
     case SYS_IDX_GNSS_RATE:
+    case SYS_IDX_GNSS_ELEV:
+    case SYS_IDX_GNSS_CNO:
+    case SYS_IDX_GNSS_SBAS:
       if (!st.ubloxOnline && !st.demoSimOn)
         return ret(DFIX_GNSS_DBG, isEs ? "GNSS >" : "NO GNSS >");
       break;
@@ -12257,11 +12570,15 @@ void renderPaddockMenu(const HUDState &st) {
                                         : hudTr(STR_SF_LOOP, lang),
                    COLOR_YELLOW, ng, MICON_GNSS, COLOR_AMBER, COLOR_AMBER);
 
-      const char *cdVal =
+      const float cdSec =
+          (float)constrain((int)g_granularCfg.codriverLookaheadTenths, 15, 45) *
+          0.1f;
+      const char *cdTag =
           (st.codriverTiming == 0)
-              ? (isEs ? "TEMPRANO 3.5s" : "EARLY 3.5s")
-              : ((st.codriverTiming >= 2) ? (isEs ? "TARDE 2.1s" : "LATE 2.1s")
-                                          : "NORMAL 2.8s");
+              ? (isEs ? "TEMP." : "EARLY")
+              : ((st.codriverTiming >= 2) ? (isEs ? "TARDE" : "LATE") : "NORM");
+      char cdVal[24];
+      snprintf(cdVal, sizeof(cdVal), "%.1fs (%s)", (double)cdSec, cdTag);
       drawMenuTile(10, 272, 286, 76, false, COLOR_CYAN, COLOR_CYAN_BG,
                    isEs ? "COPILOTO" : "CO-DRIVER", cdVal, COLOR_CYAN, ng,
                    MICON_AUDIO, COLOR_CYAN, COLOR_CYAN);
@@ -12546,11 +12863,15 @@ void renderPaddockMenu(const HUDState &st) {
       }
     }
   } else if (st.menuTab == TAB_VEHICLE) {
-    const int vehPage = (st.menuFocusIdx >= 6) ? 1 : 0;
+    const int vehPage =
+        (st.menuFocusIdx < 6)
+            ? 0
+            : ((st.menuFocusIdx < 14) ? 1 : ((st.menuFocusIdx < 20) ? 2 : 3));
     const uint8_t eIdx = min((uint8_t)(EV_PRESET_COUNT - 1), st.evPresetIdx);
     const EvVehiclePreset &ep = EV_VEHICLE_PRESETS[eIdx];
     const bool evCustom =
         (st.evMaxDriveKw != ep.maxDriveKw || st.evMaxRegenKw != ep.maxRegenKw ||
+         st.evMassKg != ep.massKg ||
          fabsf(st.evMaxRegenG - ep.maxRegenG) > 0.015f);
     const StageDef vehSt = hudResolveStage(st);
     const bool hasObd = hudHasObdData(st);
@@ -12666,7 +12987,7 @@ void renderPaddockMenu(const HUDState &st) {
                    ng, MICON_DELTA,
                    st.deltaScaleSec < 0.05f ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
                    COLOR_CYAN, dltDis != nullptr, dltDis);
-    } else {
+    } else if (vehPage == 1) {
       // Page 1: EV Preset | EV Regen G | Stint/Tree | Track Limits | Pit |
       // Friends | Units
       const char *evPreDis =
@@ -12798,6 +13119,167 @@ void renderPaddockMenu(const HUDState &st) {
                      MICON_TRACK, hasOff ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
                      hasOff ? COLOR_EMERALD : COLOR_CYAN);
       }
+    } else if (vehPage == 2) {
+      // Page 2: OBD EV CAN Profile | Pit Speed Limit | EV Mass Slider |
+      // Co-Driver Lookahead Slider | Recce Sensitivity | Chassis Aid G
+      const char *evProfDis =
+          hudSettingDisabledReason(st, TAB_VEHICLE, VEH_IDX_OBD_EV_PROF);
+      const char *evProfVal =
+          (st.obdEvProfile == EV_PROF_HYUNDAI_EGMP)
+              ? "HYUNDAI E-GMP"
+              : ((st.obdEvProfile == EV_PROF_VW_MEB) ? "VW MEB" : "AUTO UDS");
+      drawMenuTile(10, 50, 286, 74, st.menuFocusIdx == VEH_IDX_OBD_EV_PROF,
+                   COLOR_WHITE,
+                   st.obdEvProfile == EV_PROF_AUTO_UDS ? COLOR_EMERALD_BG
+                                                       : COLOR_CYAN_BG,
+                   isEs ? "CAN EV OBD" : "OBD EV PROFILE", evProfVal,
+                   st.obdEvProfile == EV_PROF_AUTO_UDS ? COLOR_EMERALD_BRIGHT
+                                                       : COLOR_CYAN,
+                   ng, MICON_BLE,
+                   st.obdEvProfile == EV_PROF_AUTO_UDS ? COLOR_EMERALD_BRIGHT
+                                                       : COLOR_CYAN,
+                   COLOR_CYAN, evProfDis != nullptr, evProfDis);
+
+      char pitSpdVal[28];
+      if (g_granularCfg.pitSpeedOverrideKph == 0) {
+        snprintf(pitSpdVal, sizeof(pitSpdVal), "TRACK DB (%d %s)",
+                 (int)lroundf(fmtSpeed((float)st.track.pitSpeedLimitKph,
+                                       st.unitsImperial)),
+                 speedUnitStr(st.unitsImperial));
+      } else {
+        snprintf(pitSpdVal, sizeof(pitSpdVal), "%d %s",
+                 (int)lroundf(fmtSpeed((float)g_granularCfg.pitSpeedOverrideKph,
+                                       st.unitsImperial)),
+                 speedUnitStr(st.unitsImperial));
+      }
+      const bool pitCustom = (g_granularCfg.pitSpeedOverrideKph > 0);
+      drawMenuTile(304, 50, 286, 74, st.menuFocusIdx == VEH_IDX_PIT_SPEED,
+                   COLOR_WHITE, pitCustom ? COLOR_AMBER_BG : COLOR_CYAN_BG,
+                   isEs ? "VEL. LÍMITE BOXES" : "PIT SPEED LIMIT", pitSpdVal,
+                   pitCustom ? COLOR_AMBER : COLOR_CYAN, ng, MICON_TRACK,
+                   pitCustom ? COLOR_AMBER : COLOR_CYAN, COLOR_CYAN);
+
+      const char *massDis =
+          hudSettingDisabledReason(st, TAB_VEHICLE, VEH_IDX_EV_MASS);
+      const uint16_t massKg = hud_granular::clampEvMassKg(st.evMassKg);
+      char massTxt[20];
+      snprintf(massTxt, sizeof(massTxt), "%u kg", (unsigned)massKg);
+      const uint8_t massPct =
+          (uint8_t)constrain(((int)massKg - 800) * 100 / 2200, 0, 100);
+      drawSetupSliderRow(130, st.menuFocusIdx == VEH_IDX_EV_MASS,
+                         isEs ? "MASA VEHÍCULO EV" : "EV VEHICLE MASS", massTxt,
+                         massPct, COLOR_EMERALD_BRIGHT, COLOR_EMERALD_BG,
+                         MICON_BOLT, massDis);
+
+      const uint8_t cdT = constrain(g_granularCfg.codriverLookaheadTenths,
+                                    (uint8_t)15, (uint8_t)45);
+      char cdTxt[20];
+      snprintf(cdTxt, sizeof(cdTxt), "%.1f s", (double)cdT * 0.1);
+      const uint8_t cdPct =
+          (uint8_t)constrain(((int)cdT - 15) * 100 / 30, 0, 100);
+      drawSetupSliderRow(210, st.menuFocusIdx == VEH_IDX_CODRIVER_LEAD,
+                         isEs ? "ANTICIP. COPILOTO" : "CO-DRIVER LEAD", cdTxt,
+                         cdPct, COLOR_CYAN, COLOR_CYAN_BG, MICON_AUDIO);
+
+      const uint8_t rSens = min((uint8_t)2, g_granularCfg.recceCornerSens);
+      const char *rSensLbl = (rSens == 0)
+                                 ? (isEs ? "BAJA" : "LOW")
+                                 : ((rSens == 2) ? (isEs ? "ALTA" : "HIGH")
+                                                 : (isEs ? "MEDIA" : "MED"));
+      const uint16_t rSensCol = (rSens == 1)
+                                    ? COLOR_EMERALD_BRIGHT
+                                    : ((rSens == 2) ? COLOR_AMBER : COLOR_CYAN);
+      const uint16_t rSensBg =
+          (rSens == 1) ? COLOR_EMERALD_BG
+                       : ((rSens == 2) ? COLOR_AMBER_BG : COLOR_CYAN_BG);
+      drawMenuTile(10, 290, 286, 74, st.menuFocusIdx == VEH_IDX_RECCE_SENS,
+                   COLOR_WHITE, rSensBg,
+                   isEs ? "SENS. CURVAS RECCE" : "RECCE CORNER SENS", rSensLbl,
+                   rSensCol, ng, MICON_FLAG, rSensCol, rSensCol);
+
+      const uint8_t aidP = min((uint8_t)3, g_granularCfg.chassisAidPreset);
+      const char *aidPNames[4] = {isEs ? "CALLE (0.92G)" : "STREET (0.92G)",
+                                  isEs ? "CIRCUITO (1.1G)" : "TRACK (1.10G)",
+                                  "SLICK (1.30G)", "OFF"};
+      const uint16_t aidCol =
+          (aidP == 3) ? COLOR_AMBER
+                      : ((aidP == 0) ? COLOR_CYAN : COLOR_EMERALD_BRIGHT);
+      const uint16_t aidBg =
+          (aidP == 3) ? COLOR_AMBER_BG
+                      : ((aidP == 0) ? COLOR_CYAN_BG : COLOR_EMERALD_BG);
+      drawMenuTile(304, 290, 286, 74, st.menuFocusIdx == VEH_IDX_CHASSIS_AID,
+                   COLOR_WHITE, aidBg,
+                   isEs ? "UMBRAL AYUDAS G" : "CHASSIS AID G", aidPNames[aidP],
+                   aidCol, ng, MICON_IMU, aidCol, aidCol);
+    } else {
+      // Page 3: Drag Launch G | Drag Auto-Arm | Oil Temp Warn | ECT Warn |
+      // Boost Warn | TPMS Min Warn | Cold Alerts | Non-Crit Popups
+      char dlTxt[20];
+      snprintf(dlTxt, sizeof(dlTxt), "%.2f G",
+               (double)g_granularCfg.dragLaunchGHund * 0.01);
+      drawMenuTile(10, 50, 286, 74, st.menuFocusIdx == VEH_IDX_DRAG_LAUNCH_G,
+                   COLOR_WHITE, COLOR_CYAN_BG,
+                   isEs ? "SENS. SALIDA DRAG" : "DRAG LAUNCH G", dlTxt,
+                   COLOR_CYAN, ng, MICON_DRAG, COLOR_CYAN, COLOR_CYAN);
+
+      const bool dArm = g_granularCfg.dragAutoArmOn;
+      drawMenuTile(304, 50, 286, 74, st.menuFocusIdx == VEH_IDX_DRAG_AUTO_ARM,
+                   COLOR_WHITE, dArm ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                   isEs ? "AUTO-ARME DRAG" : "DRAG AUTO-ARM",
+                   dArm ? "ON" : "OFF",
+                   dArm ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_DRAG,
+                   dArm ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD);
+
+      char oilTxt[20];
+      snprintf(oilTxt, sizeof(oilTxt), "%d %s",
+               fmtTempVal((float)g_granularCfg.oilWarnC, st.unitsImperial),
+               tempUnitStr(st.unitsImperial));
+      drawMenuTile(10, 130, 286, 74, st.menuFocusIdx == VEH_IDX_OIL_WARN,
+                   COLOR_WHITE, COLOR_AMBER_BG,
+                   isEs ? "AVISO TEMP ACEITE" : "OIL TEMP WARN", oilTxt,
+                   COLOR_AMBER, ng, MICON_WARN, COLOR_AMBER, COLOR_AMBER);
+
+      char ectTxt[20];
+      snprintf(ectTxt, sizeof(ectTxt), "%d %s",
+               fmtTempVal((float)g_granularCfg.ectWarnC, st.unitsImperial),
+               tempUnitStr(st.unitsImperial));
+      drawMenuTile(304, 130, 286, 74, st.menuFocusIdx == VEH_IDX_ECT_WARN,
+                   COLOR_WHITE, COLOR_AMBER_BG,
+                   isEs ? "AVISO TEMP REFRIG" : "COOLANT ECT WARN", ectTxt,
+                   COLOR_AMBER, ng, MICON_WARN, COLOR_AMBER, COLOR_AMBER);
+
+      char bstTxt[20];
+      formatPressStr(bstTxt, sizeof(bstTxt),
+                     (float)g_granularCfg.boostWarnTenthsBar * 0.1f,
+                     st.unitsImperial);
+      drawMenuTile(10, 210, 286, 74, st.menuFocusIdx == VEH_IDX_BOOST_WARN,
+                   COLOR_WHITE, COLOR_CYAN_BG,
+                   isEs ? "AVISO TURBO MÁX" : "BOOST WARN", bstTxt, COLOR_CYAN,
+                   ng, MICON_GAUGE, COLOR_CYAN, COLOR_CYAN);
+
+      char tpmsTxt[20];
+      formatPressStr(tpmsTxt, sizeof(tpmsTxt),
+                     (float)g_granularCfg.tpmsMinTenthsBar * 0.1f,
+                     st.unitsImperial);
+      drawMenuTile(304, 210, 286, 74, st.menuFocusIdx == VEH_IDX_TPMS_WARN,
+                   COLOR_WHITE, COLOR_CYAN_BG,
+                   isEs ? "TPMS MÍN AVISO" : "TPMS MIN WARN", tpmsTxt,
+                   COLOR_CYAN, ng, MICON_GAUGE, COLOR_CYAN, COLOR_CYAN);
+
+      const bool coldOn = g_granularCfg.coldAlertsOn;
+      drawMenuTile(10, 290, 286, 74, st.menuFocusIdx == VEH_IDX_COLD_ALERTS,
+                   COLOR_WHITE, coldOn ? COLOR_CYAN_BG : COLOR_AMBER_BG,
+                   isEs ? "AVISOS MOTOR FRÍO" : "COLD ALERTS",
+                   coldOn ? "ON" : "OFF", coldOn ? COLOR_CYAN : COLOR_AMBER, ng,
+                   MICON_WARN, coldOn ? COLOR_CYAN : COLOR_AMBER, COLOR_CYAN);
+
+      const bool ncOn = g_granularCfg.nonCritPopupsOn;
+      drawMenuTile(304, 290, 286, 74, st.menuFocusIdx == VEH_IDX_NONCRIT_POP,
+                   COLOR_WHITE, ncOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                   isEs ? "POPUPS NO CRÍT." : "NON-CRIT POPUPS",
+                   ncOn ? "ON" : "OFF (PILL ONLY)",
+                   ncOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_WARN,
+                   ncOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD);
     }
     // Vehicle Bottom Bar (y=378..440): Page Prev | CAR 1 / CAR 2 / CAR 3 | Page
     // Next
@@ -12806,7 +13288,7 @@ void renderPaddockMenu(const HUDState &st) {
       const uint16_t navBg = hudCol(COLOR_CYAN_BG, ng);
       const uint16_t navCol = hudCol(COLOR_CYAN, ng);
       char prevTxt[16], nextTxt[16];
-      snprintf(prevTxt, sizeof(prevTxt), "< P%d/2", vehPage + 1);
+      snprintf(prevTxt, sizeof(prevTxt), "< P%d/4", vehPage + 1);
       snprintf(nextTxt, sizeof(nextTxt), isEs ? "SIG >" : "NEXT >");
       canvas.fillRoundRect(10, by, 118, bh, 8, navBg);
       canvas.drawRoundRect(10, by, 118, bh, 8, navCol);
@@ -12852,7 +13334,10 @@ void renderPaddockMenu(const HUDState &st) {
                     navBg, 1);
     }
   } else if (st.menuTab == TAB_HUD) {
-    const int hudPage = (st.menuFocusIdx >= 5) ? 1 : 0;
+    const int hudPage =
+        (st.menuFocusIdx < 5)
+            ? 0
+            : ((st.menuFocusIdx < 10) ? 1 : ((st.menuFocusIdx < 18) ? 2 : 3));
     if (hudPage == 0) {
       // Row 0: OLED Brightness Slider
       const uint8_t oledPct =
@@ -12946,7 +13431,7 @@ void renderPaddockMenu(const HUDState &st) {
                    COLOR_WHITE, ngBg, isEs ? "MODO NOCHE" : "NIGHT STAGE",
                    brightPresetLbl, ngCol, ng,
                    st.nightStageOn ? MICON_MOON : MICON_SUN, ngCol, ngCol);
-    } else {
+    } else if (hudPage == 1) {
       // Page 1: Side LED Style | Delta LED Style | Screen Sleep | Language |
       // Debug Strip
       const char *sideDis =
@@ -12982,10 +13467,17 @@ void renderPaddockMenu(const HUDState &st) {
       {
         const bool isOff = (st.screenSleepMode == SCR_SLEEP_OFF);
         const bool isDrv5k = (st.screenSleepMode == SCR_SLEEP_DRIVE_5K);
+        char slpOnLbl[20];
+        if (g_granularCfg.screenTimeoutSec < 60) {
+          snprintf(slpOnLbl, sizeof(slpOnLbl), "ON (%us)",
+                   (unsigned)g_granularCfg.screenTimeoutSec);
+        } else {
+          snprintf(slpOnLbl, sizeof(slpOnLbl), "ON (%u MIN)",
+                   (unsigned)(g_granularCfg.screenTimeoutSec / 60U));
+        }
         const char *slpVal =
             isOff ? "OFF"
-                  : (isDrv5k ? (isEs ? "NO >5 KPH" : "OFF >5 KPH")
-                             : (isEs ? "ON (2 MIN)" : "ON (2 MIN)"));
+                  : (isDrv5k ? (isEs ? "NO >5 KPH" : "OFF >5 KPH") : slpOnLbl);
         const uint16_t slpBg =
             isOff ? COLOR_AMBER_BG
                   : (isDrv5k ? COLOR_EMERALD_BG : COLOR_CYAN_BG);
@@ -13020,11 +13512,181 @@ void renderPaddockMenu(const HUDState &st) {
                    isEs ? "COLORES Y CONTROLES (1 PÁG)"
                         : "COLOR KEY & CONTROLS (1-PAGE)",
                    PAL_GREEN, ng, MICON_FLAG, PAL_GREEN, PAL_GREEN);
+    } else if (hudPage == 2) {
+      // Page 2: Delta Color Fill | Boot View | Lap Hold | Purple Delta |
+      // Screen Sleep Timeout | Shift Beep | Mic Clap | Auto Popups
+      drawMenuTile(
+          10, 50, 286, 74, st.menuFocusIdx == HUD_IDX_COLOR_FILL, COLOR_WHITE,
+          st.colorFillOn ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
+          isEs ? "FONDO CAJA DELTA" : "DELTA BOX FILL",
+          st.colorFillOn ? (isEs ? "RELLENO SÓLIDO" : "SOLID FILL")
+                         : (isEs ? "SOLO BORDE" : "BORDER ONLY"),
+          st.colorFillOn ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng, MICON_DELTA,
+          st.colorFillOn ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, COLOR_CYAN);
+
+      static const char *const kBootViewEn[5] = {"DELTA", "CRONO", "MAP-NOTES",
+                                                 "G-METER", "VITALS"};
+      static const char *const kBootViewEs[5] = {"DELTA", "CRONO", "MAPA-NOTAS",
+                                                 "MEDIDOR G", "MOTOR/VIT"};
+      const uint8_t bv = min((uint8_t)4, g_granularCfg.bootViewIdx);
+      drawMenuTile(304, 50, 286, 74, st.menuFocusIdx == HUD_IDX_BOOT_VIEW,
+                   COLOR_WHITE, COLOR_CYAN_BG,
+                   isEs ? "VISTA INICIAL" : "DEFAULT BOOT VIEW",
+                   (isEs ? kBootViewEs : kBootViewEn)[bv], COLOR_CYAN, ng,
+                   MICON_GAUGE, COLOR_CYAN, COLOR_CYAN);
+
+      char holdVal[16];
+      snprintf(holdVal, sizeof(holdVal), "%u s",
+               (unsigned)g_granularCfg.lapHoldDurSec);
+      drawMenuTile(10, 130, 286, 74, st.menuFocusIdx == HUD_IDX_LAP_HOLD,
+                   COLOR_WHITE, COLOR_CYAN_BG,
+                   isEs ? "PAUSA META VUELTA" : "LAP HOLD TIME", holdVal,
+                   COLOR_CYAN, ng, MICON_FLAG, COLOR_CYAN, COLOR_CYAN);
+
+      char purpVal[20];
+      if (g_granularCfg.purpleDeltaTenths == 0) {
+        snprintf(
+            purpVal, sizeof(purpVal), "AUTO (%.1fs)",
+            (double)hudPurpleDeltaThresholdSec(st, hudResolveStage(st).type));
+      } else {
+        snprintf(purpVal, sizeof(purpVal), "-%.1f s",
+                 (double)g_granularCfg.purpleDeltaTenths * 0.1);
+      }
+      const bool purpAuto = (g_granularCfg.purpleDeltaTenths == 0);
+      drawMenuTile(304, 130, 286, 74, st.menuFocusIdx == HUD_IDX_PURPLE_DELTA,
+                   COLOR_WHITE, purpAuto ? COLOR_EMERALD_BG : COLOR_PURPLE_BG,
+                   isEs ? "UMBRAL MORADO" : "PURPLE DELTA", purpVal,
+                   purpAuto ? COLOR_EMERALD_BRIGHT : COLOR_PURPLE, ng,
+                   MICON_DELTA, purpAuto ? COLOR_EMERALD_BRIGHT : COLOR_PURPLE,
+                   COLOR_PURPLE);
+
+      char tmoVal[16];
+      if (g_granularCfg.screenTimeoutSec < 60) {
+        snprintf(tmoVal, sizeof(tmoVal), "%u s",
+                 (unsigned)g_granularCfg.screenTimeoutSec);
+      } else {
+        snprintf(tmoVal, sizeof(tmoVal), "%u min",
+                 (unsigned)(g_granularCfg.screenTimeoutSec / 60U));
+      }
+      drawMenuTile(10, 210, 286, 74, st.menuFocusIdx == HUD_IDX_SCR_TIMEOUT,
+                   COLOR_WHITE, COLOR_CYAN_BG,
+                   isEs ? "TIEMPO REPOSO" : "SLEEP TIMEOUT", tmoVal, COLOR_CYAN,
+                   ng, MICON_MOON, COLOR_CYAN, COLOR_CYAN);
+
+      const char *shfBpDis =
+          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_SHIFT_BEEP);
+      const bool sbOn = g_granularCfg.shiftBeepOn;
+      drawMenuTile(304, 210, 286, 74, st.menuFocusIdx == HUD_IDX_SHIFT_BEEP,
+                   COLOR_WHITE, sbOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                   isEs ? "PITIDO CORTE RPM" : "REDLINE BEEP",
+                   sbOn ? "ON" : "OFF",
+                   sbOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng,
+                   sbOn ? MICON_AUDIO : MICON_AUDIO_MUTE,
+                   sbOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
+                   shfBpDis != nullptr, shfBpDis);
+
+      const char *clapDis =
+          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_MIC_CLAP);
+      char clapVal[20];
+      const bool clapOn = (g_granularCfg.micClapDbfs < 0);
+      if (!clapOn) {
+        snprintf(clapVal, sizeof(clapVal), "OFF");
+      } else {
+        snprintf(clapVal, sizeof(clapVal), "%d dBFS",
+                 (int)g_granularCfg.micClapDbfs);
+      }
+      drawMenuTile(10, 290, 286, 74, st.menuFocusIdx == HUD_IDX_MIC_CLAP,
+                   COLOR_WHITE, clapOn ? COLOR_PURPLE_BG : COLOR_AMBER_BG,
+                   isEs ? "UMBRAL PALMADA" : "MIC CLAP SYNC", clapVal,
+                   clapOn ? COLOR_PURPLE : COLOR_AMBER, ng,
+                   clapOn ? MICON_AUDIO : MICON_AUDIO_MUTE,
+                   clapOn ? COLOR_PURPLE : COLOR_AMBER, COLOR_PURPLE,
+                   clapDis != nullptr, clapDis);
+
+      const bool apOn = g_granularCfg.autoPopupsOn;
+      drawMenuTile(304, 290, 286, 74, st.menuFocusIdx == HUD_IDX_AUTO_POPUPS,
+                   COLOR_WHITE, apOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                   isEs ? "AUTO-POPUPS BOX" : "AUTO-POPUPS",
+                   apOn ? (isEs ? "ON (BOX/RELEVO)" : "ON (PIT/TILT)") : "OFF",
+                   apOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_DRIVERS,
+                   apOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD);
+    } else {
+      // Page 3: Delta LED Curve | Delta LEDs | Side G-Force LEDs |
+      // Chassis Aid LEDs | Hazard Perimeter LEDs | Delta Side Spill
+      const char *dCurveDis =
+          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_DELTA_CURVE);
+      const bool dLin = g_granularCfg.deltaLedLinear;
+      drawMenuTile(
+          10, 50, 286, 74, st.menuFocusIdx == HUD_IDX_DELTA_CURVE, COLOR_WHITE,
+          dLin ? COLOR_CYAN_BG : COLOR_EMERALD_BG,
+          isEs ? "CURVA LED DELTA" : "DELTA LED CURVE",
+          dLin ? (isEs ? "LINEAL" : "LINEAR") : "NON-LIN (1/5s)",
+          dLin ? COLOR_CYAN : COLOR_EMERALD_BRIGHT, ng, MICON_DELTA,
+          dLin ? COLOR_CYAN : COLOR_EMERALD_BRIGHT, COLOR_CYAN,
+          dCurveDis != nullptr, dCurveDis);
+
+      const char *lDltDis =
+          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_LED_DELTA);
+      const bool lDltOn = g_granularCfg.ledDeltaOn;
+      drawMenuTile(304, 50, 286, 74, st.menuFocusIdx == HUD_IDX_LED_DELTA,
+                   COLOR_WHITE, lDltOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                   isEs ? "LEDS DELTA" : "DELTA LEDS", lDltOn ? "ON" : "OFF",
+                   lDltOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_DELTA,
+                   lDltOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
+                   lDltDis != nullptr, lDltDis);
+
+      const char *lSideDis =
+          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_LED_SIDE_G);
+      const bool lSideOn = g_granularCfg.ledSideGOn;
+      drawMenuTile(
+          10, 130, 286, 74, st.menuFocusIdx == HUD_IDX_LED_SIDE_G, COLOR_WHITE,
+          lSideOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+          isEs ? "LEDS G LATERALES" : "SIDE G-FORCE LEDS",
+          lSideOn ? "ON" : "OFF",
+          lSideOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_IMU,
+          lSideOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
+          lSideDis != nullptr, lSideDis);
+
+      const char *lAidDis =
+          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_LED_CHASSIS);
+      const bool lAidOn = g_granularCfg.ledChassisAidOn;
+      drawMenuTile(304, 130, 286, 74, st.menuFocusIdx == HUD_IDX_LED_CHASSIS,
+                   COLOR_WHITE, lAidOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                   isEs ? "LEDS AYUDAS G" : "CHASSIS AID LEDS",
+                   lAidOn ? "ON" : "OFF",
+                   lAidOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_LEDS,
+                   lAidOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
+                   lAidDis != nullptr, lAidDis);
+
+      const char *lHazDis =
+          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_LED_HAZARD);
+      const bool lHazOn = g_granularCfg.ledHazardOn;
+      drawMenuTile(10, 210, 286, 74, st.menuFocusIdx == HUD_IDX_LED_HAZARD,
+                   COLOR_WHITE, lHazOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                   isEs ? "LEDS PELIGRO" : "HAZARD PERIM. LEDS",
+                   lHazOn ? "ON" : "OFF",
+                   lHazOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_WARN,
+                   lHazOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
+                   lHazDis != nullptr, lHazDis);
+
+      const char *lSpilDis =
+          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_LED_SPILL);
+      const bool lSpilOn = g_granularCfg.ledDeltaSpillOn;
+      drawMenuTile(304, 210, 286, 74, st.menuFocusIdx == HUD_IDX_LED_SPILL,
+                   COLOR_WHITE, lSpilOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                   isEs ? "EXT. DELTA LAT." : "DELTA SIDE SPILL",
+                   lSpilOn ? "ON" : "OFF",
+                   lSpilOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_LEDS,
+                   lSpilOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
+                   lSpilDis != nullptr, lSpilDis);
     }
-    drawMenuPageBar(hudPage, 2);
+    drawMenuPageBar(hudPage, 4);
   } else {
-    // TAB_SYSTEM (15 items: Page 0 = Hardware/Connections, Page 1 = Cal/Bench)
-    const int sysPage = (st.menuFocusIdx >= 7) ? 1 : 0;
+    // TAB_SYSTEM (24 items: Page 0..3)
+    const int sysPage =
+        (st.menuFocusIdx < 7)
+            ? 0
+            : ((st.menuFocusIdx < 15) ? 1 : ((st.menuFocusIdx < 20) ? 2 : 3));
     const StageDef dbgSt = hudResolveStage(st);
     const char *simNames[5] = {isEs ? "NORM (OK)" : "NORM (OK)",
                                isEs ? "LÍM. FRÍO" : "COLD LMT",
@@ -13139,7 +13801,7 @@ void renderPaddockMenu(const HUDState &st) {
                 lang),
           s_sleepConfirmArmed ? COLOR_WHITE : COLOR_RED, ng, MICON_POWER,
           s_sleepConfirmArmed ? COLOR_WHITE : COLOR_RED, COLOR_RED);
-    } else {
+    } else if (sysPage == 1) {
       const char *p1Titles[8] = {
           hudTr(STR_DBG_C, lang), hudTr(STR_DBG_D, lang),
           hudTr(STR_DBG_1, lang), hudTr(STR_DBG_6, lang),
@@ -13249,8 +13911,109 @@ void renderPaddockMenu(const HUDState &st) {
           }
         }
       }
+    } else if (sysPage == 2) {
+      // Page 2: HD107S Current Cap Slider | Ignition Auto-Sleep | SY6970 VREG |
+      // SY6970 BAT_COMP | SY6970 Max Fast-Charge
+      const uint8_t capPct =
+          constrain(g_granularCfg.ledHwCapPct, (uint8_t)30, (uint8_t)100);
+      char capTxt[20];
+      snprintf(capTxt, sizeof(capTxt), "%u%%", (unsigned)capPct);
+      const uint8_t capBarPct =
+          (uint8_t)constrain(((int)capPct - 30) * 100 / 70, 0, 100);
+      const uint16_t capCol =
+          (capPct > 75) ? COLOR_AMBER : COLOR_EMERALD_BRIGHT;
+      const uint16_t capBg = (capPct > 75) ? COLOR_AMBER_BG : COLOR_EMERALD_BG;
+      drawSetupSliderRow(50, st.menuFocusIdx == SYS_IDX_LED_HW_CAP,
+                         isEs ? "LÍMITE CORRIENTE LED" : "HD107S CURRENT CAP",
+                         capTxt, capBarPct, capCol, capBg, MICON_LEDS);
+
+      char ignVal[16];
+      const bool ignOn = (g_granularCfg.ignSleepDelaySec > 0);
+      if (!ignOn)
+        snprintf(ignVal, sizeof(ignVal), "OFF");
+      else
+        snprintf(ignVal, sizeof(ignVal), "%u s",
+                 (unsigned)g_granularCfg.ignSleepDelaySec);
+      drawMenuTile(10, 130, 286, 74, st.menuFocusIdx == SYS_IDX_IGN_SLEEP,
+                   COLOR_WHITE, ignOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                   isEs ? "REPOSO CONTACTO" : "IGN AUTO-SLEEP", ignVal,
+                   ignOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_POWER,
+                   ignOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD);
+
+      const bool vr410 = g_granularCfg.pmicVreg410;
+      drawMenuTile(304, 130, 286, 74, st.menuFocusIdx == SYS_IDX_PMIC_VREG,
+                   COLOR_WHITE, vr410 ? COLOR_CYAN_BG : COLOR_EMERALD_BG,
+                   isEs ? "VOLTAJE CARGA" : "SY6970 VREG",
+                   vr410 ? "4.10 V (LONG LIFE)" : "4.20 V (100%)",
+                   vr410 ? COLOR_CYAN : COLOR_EMERALD_BRIGHT, ng, MICON_PMU,
+                   vr410 ? COLOR_CYAN : COLOR_EMERALD_BRIGHT, COLOR_CYAN);
+
+      char compVal[16];
+      snprintf(compVal, sizeof(compVal), "%u mOhm",
+               (unsigned)g_granularCfg.pmicBatCompMohm);
+      drawMenuTile(10, 210, 286, 74, st.menuFocusIdx == SYS_IDX_PMIC_COMP,
+                   COLOR_WHITE, COLOR_CYAN_BG,
+                   isEs ? "COMP. IR SY6970" : "SY6970 BAT COMP", compVal,
+                   COLOR_CYAN, ng, MICON_PMU, COLOR_CYAN, COLOR_CYAN);
+
+      char chgMaVal[20];
+      snprintf(chgMaVal, sizeof(chgMaVal), "%u mA",
+               (unsigned)g_granularCfg.pmicMaxChgMa);
+      const bool highChg = (g_granularCfg.pmicMaxChgMa > 1024U);
+      drawMenuTile(304, 210, 286, 74, st.menuFocusIdx == SYS_IDX_PMIC_MAX_CHG,
+                   COLOR_WHITE, highChg ? COLOR_AMBER_BG : COLOR_EMERALD_BG,
+                   isEs ? "CARGA MÁX SY6970" : "SY6970 MAX CHG", chgMaVal,
+                   highChg ? COLOR_AMBER : COLOR_EMERALD_BRIGHT, ng, MICON_PMU,
+                   highChg ? COLOR_AMBER : COLOR_EMERALD_BRIGHT, COLOR_EMERALD);
+    } else {
+      // Page 3: GNSS Driving MINELEV | MINCNO | SBAS | EKF gnssLagMs
+      const char *elevDis =
+          hudSettingDisabledReason(st, TAB_SYSTEM, SYS_IDX_GNSS_ELEV);
+      char elevVal[16];
+      snprintf(elevVal, sizeof(elevVal), "%u deg",
+               (unsigned)g_granularCfg.gnssMinElevDeg);
+      drawMenuTile(10, 50, 286, 74, st.menuFocusIdx == SYS_IDX_GNSS_ELEV,
+                   COLOR_WHITE, COLOR_CYAN_BG,
+                   isEs ? "ELEV. MÍN GNSS" : "GNSS MIN ELEV", elevVal,
+                   COLOR_CYAN, ng, MICON_GNSS, COLOR_CYAN, COLOR_CYAN,
+                   elevDis != nullptr, elevDis);
+
+      const char *cnoDis =
+          hudSettingDisabledReason(st, TAB_SYSTEM, SYS_IDX_GNSS_CNO);
+      char cnoVal[20];
+      snprintf(cnoVal, sizeof(cnoVal), "%u dB-Hz",
+               (unsigned)g_granularCfg.gnssMinCnoDb);
+      drawMenuTile(304, 50, 286, 74, st.menuFocusIdx == SYS_IDX_GNSS_CNO,
+                   COLOR_WHITE, COLOR_CYAN_BG,
+                   isEs ? "C/N0 MÍN GNSS" : "GNSS MIN C/N0", cnoVal, COLOR_CYAN,
+                   ng, MICON_GNSS, COLOR_CYAN, COLOR_CYAN, cnoDis != nullptr,
+                   cnoDis);
+
+      const char *sbasDis =
+          hudSettingDisabledReason(st, TAB_SYSTEM, SYS_IDX_GNSS_SBAS);
+      const bool sbasOn = g_granularCfg.gnssSbasOn;
+      drawMenuTile(10, 130, 286, 74, st.menuFocusIdx == SYS_IDX_GNSS_SBAS,
+                   COLOR_WHITE, sbasOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                   "GNSS SBAS", sbasOn ? "ON (EGNOS/WAAS)" : "OFF",
+                   sbasOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_GNSS,
+                   sbasOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
+                   sbasDis != nullptr, sbasDis);
+
+      char lagVal[20];
+      const bool lagAuto = (g_granularCfg.ekfGnssLagMs == 0);
+      if (lagAuto) {
+        snprintf(lagVal, sizeof(lagVal), "AUTO (55-92ms)");
+      } else {
+        snprintf(lagVal, sizeof(lagVal), "%u ms",
+                 (unsigned)g_granularCfg.ekfGnssLagMs);
+      }
+      drawMenuTile(304, 130, 286, 74, st.menuFocusIdx == SYS_IDX_EKF_LAG,
+                   COLOR_WHITE, lagAuto ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
+                   "EKF GNSS LAG", lagVal,
+                   lagAuto ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng, MICON_IMU,
+                   lagAuto ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, COLOR_CYAN);
     }
-    drawMenuPageBar(sysPage, 2);
+    drawMenuPageBar(sysPage, 4);
   }
 }
 
@@ -13271,9 +14034,8 @@ static HudDisplayNote resolveActiveHudNote(const StageDef &st,
   RecceNote rn = {};
   RecceNote nxt = {};
   bool hasNext = false;
-  if (st.type == TYPE_RALLY &&
-      RecceEngine::instance().copyNotePair(hs.activePacenoteIdx, rn, hasNext,
-                                           nxt)) {
+  if (st.type == TYPE_RALLY && RecceEngine::instance().copyNotePair(
+                                   hs.activePacenoteIdx, rn, hasNext, nxt)) {
     auto fmtRecceGrade = [](const RecceNote &note, char *dst, size_t dstSz) {
       const bool isSqr = (strstr(note.mods, "SQUARE") != nullptr);
       if (strcmp(note.dir, "HP_L") == 0)
@@ -13602,7 +14364,8 @@ static void drawLedTestOverlay(const HUDState &hs) {
   const int barW = boxW - 40;
   const int barH = 6;
   canvas.fillRoundRect(barX, barY, barW, barH, 3, hudCol(COLOR_DARK_GRAY, ng));
-  const int fillW = (int)roundf((float)barW * constrain(info.totalPct, 0.0f, 1.0f));
+  const int fillW =
+      (int)roundf((float)barW * constrain(info.totalPct, 0.0f, 1.0f));
   if (fillW >= 3) {
     canvas.fillRoundRect(barX, barY, fillW, barH, 3, brdCol);
   }
@@ -15093,8 +15856,7 @@ static void renderPitStintLapsTable(const HUDState &st) {
   StintLapRecord visRows[VISIBLE_ROWS];
   portENTER_CRITICAL(&s_stintLapMux);
   snapCount = min<uint8_t>(s_stintLapCount, STINT_LAP_HISTORY_CAP);
-  snapMaxScroll =
-      (snapCount > VISIBLE_ROWS) ? (snapCount - VISIBLE_ROWS) : 0U;
+  snapMaxScroll = (snapCount > VISIBLE_ROWS) ? (snapCount - VISIBLE_ROWS) : 0U;
   snapScroll = min<uint8_t>(s_stintLapScroll, snapMaxScroll);
   if (s_stintLapHist && snapCount > 0) {
     for (uint8_t i = 0; i < snapCount; i++) {
@@ -15298,8 +16060,9 @@ static void renderPitStintLapsTable(const HUDState &st) {
   }
 }
 
-static uint8_t hudBuildFriendsCreatedDrivers(const HUDState &st,
-                                             uint8_t outIdx[MAX_DRIVER_PROFILES]);
+static uint8_t
+hudBuildFriendsCreatedDrivers(const HUDState &st,
+                              uint8_t outIdx[MAX_DRIVER_PROFILES]);
 
 static void renderPitOverlay(const HUDState &st) {
   canvas.fillScreen(COLOR_BG);
@@ -15595,8 +16358,7 @@ static void renderPitOverlay(const HUDState &st) {
           if (isP1) {
             snprintf(gapStr, sizeof(gapStr), "%s", tStr);
           } else {
-            const float diffS =
-                min(999.99f, max(0.0f, rd.bestLapSec - p1Sec));
+            const float diffS = min(999.99f, max(0.0f, rd.bestLapSec - p1Sec));
             snprintf(gapStr, sizeof(gapStr), "%.12s (+%.2fs)", tStr,
                      (double)diffS);
           }
@@ -15656,16 +16418,17 @@ static void renderPitOverlay(const HUDState &st) {
       canvas.drawRoundRect(10, 46, 580, 328, 12, cardBrd);
       canvas.drawRoundRect(11, 47, 578, 326, 11, cardBrd);
 
-      // Top metadata strip: [TAG] pill + 1/N index (left), active best/laps (right)
+      // Top metadata strip: [TAG] pill + 1/N index (left), active best/laps
+      // (right)
       const uint16_t tagBg = hudCol(COLOR_EMERALD, ng);
       canvas.fillRoundRect(24, 58, 72, 30, 6, tagBg);
       hudDrawAaText(canvas, FONT_UI_MD, curDrv.tag, 60,
-                    58 + (30 - (int)FONT_UI_MD.capHeight) / 2, COLOR_BG, tagBg, 1);
+                    58 + (30 - (int)FONT_UI_MD.capHeight) / 2, COLOR_BG, tagBg,
+                    1);
 
       char idxBuf[28];
-      snprintf(idxBuf, sizeof(idxBuf), "%s %u/%u",
-               isEs ? "PILOTO" : "DRIVER", (unsigned)(curPos + 1U),
-               (unsigned)createdCnt);
+      snprintf(idxBuf, sizeof(idxBuf), "%s %u/%u", isEs ? "PILOTO" : "DRIVER",
+               (unsigned)(curPos + 1U), (unsigned)createdCnt);
       hudDrawAaText(canvas, FONT_UI_MD, idxBuf, 108,
                     58 + (30 - (int)FONT_UI_MD.capHeight) / 2,
                     hudCol(COLOR_EMERALD_BRIGHT, ng), cardBg, 0);
@@ -15679,21 +16442,24 @@ static void renderPitOverlay(const HUDState &st) {
         snprintf(rStatBuf, sizeof(rStatBuf), "%s",
                  isEs ? "LISTO · TOCA CAMBIAR" : "READY · TAP SWITCH");
       }
-      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, rStatBuf, 270), rStatBuf,
-                    574, 58 + (30 - (int)FONT_UI_MD.capHeight) / 2,
-                    hudCol(curDrv.bestLapSec > 0.1f ? COLOR_WHITE : COLOR_GRAY,
-                           ng),
-                    cardBg, 2);
+      hudDrawAaText(
+          canvas, hudPickFitFont(FONT_UI_MD, rStatBuf, 270), rStatBuf, 574,
+          58 + (30 - (int)FONT_UI_MD.capHeight) / 2,
+          hudCol(curDrv.bestLapSec > 0.1f ? COLOR_WHITE : COLOR_GRAY, ng),
+          cardBg, 2);
 
       // Giant full-width active driver name occupying main card center
-      const int32_t baseNameW = max<int32_t>(1, hudTextWidth(FONT_UI_XL, curDrv.name));
+      const int32_t baseNameW =
+          max<int32_t>(1, hudTextWidth(FONT_UI_XL, curDrv.name));
       float nameScale = 536.0f / (float)baseNameW;
       nameScale = constrain(nameScale, 1.0f, 3.1f);
-      const float maxHScale = 152.0f / (float)max<uint8_t>(1, FONT_UI_XL.capHeight);
+      const float maxHScale =
+          152.0f / (float)max<uint8_t>(1, FONT_UI_XL.capHeight);
       if (nameScale > maxHScale)
         nameScale = maxHScale;
       if (nameScale >= 1.08f) {
-        const int32_t scaledH = (int32_t)lroundf((float)FONT_UI_XL.capHeight * nameScale);
+        const int32_t scaledH =
+            (int32_t)lroundf((float)FONT_UI_XL.capHeight * nameScale);
         const int32_t nameY = 194 - scaledH / 2;
         hudDrawAaTextScaled(canvas, FONT_UI_XL, curDrv.name, SCREEN_WIDTH / 2,
                             nameY, hudCol(COLOR_WHITE, ng), cardBg, 1,
@@ -15733,7 +16499,8 @@ static void renderPitOverlay(const HUDState &st) {
                       hudCol(COLOR_GRAY, ng), nxtBg, 1);
       }
 
-      // Footer bar (y=382..436): DELTA TARGET (left) + STANDINGS & UNLOCK HINT (right)
+      // Footer bar (y=382..436): DELTA TARGET (left) + STANDINGS & UNLOCK HINT
+      // (right)
       uint16_t dBg = hudCol(
           st.friendsChaseLeader ? COLOR_PURPLE_BG : COLOR_EMERALD_BG, ng);
       uint16_t dBrd =
@@ -15755,8 +16522,8 @@ static void renderPitOverlay(const HUDState &st) {
       canvas.drawRoundRect(306, 382, 282, 54, 8, hudCol(COLOR_AMBER, ng));
       const char *lbTxt = isEs ? "CLASIF. >" : "STANDINGS >";
       const HudAaFont &lf = hudPickFitFont(FONT_UI_MD, lbTxt, 260);
-      hudDrawAaText(canvas, lf, lbTxt, 447, 392, hudCol(COLOR_AMBER, ng),
-                    lbBg, 1);
+      hudDrawAaText(canvas, lf, lbTxt, 447, 392, hudCol(COLOR_AMBER, ng), lbBg,
+                    1);
       const char *subTxt =
           isEs ? "MANTÉN PANTALLA 10s DESBLOQ." : "HOLD SCREEN 10s UNLOCK";
       hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, subTxt, 264), subTxt,
@@ -16196,10 +16963,9 @@ static void renderPitOverlay(const HUDState &st) {
       const bool trkActArmed =
           (s_trackActionConfirmUntilMs != 0 &&
            (int32_t)(millis() - s_trackActionConfirmUntilMs) < 0);
-      uint16_t rbBg =
-          hudCol(trkActArmed ? COLOR_RED
-                             : (isCustActive ? COLOR_RED_BG : COLOR_PANEL),
-                 ng);
+      uint16_t rbBg = hudCol(
+          trkActArmed ? COLOR_RED : (isCustActive ? COLOR_RED_BG : COLOR_PANEL),
+          ng);
       uint16_t rbBrd = hudCol(trkActArmed ? COLOR_WHITE : COLOR_RED, ng);
       uint16_t rbFg = trkActArmed ? COLOR_WHITE : hudCol(COLOR_RED, ng);
       canvas.fillRoundRect(306, 382, 282, 56, 8, rbBg);
@@ -16579,9 +17345,6 @@ static void stepBootPowerPhaseLocked(float dt) {
   }
 }
 
-static constexpr float SCREEN_TIMEOUT_SEC = 120.0f;
-static constexpr float SCREEN_PREDIM_SEC = 110.0f;
-
 static inline bool noteUserActivityResetTimeoutLocked() {
   S.screenIdleSec = 0.0f;
   if (S.screenTimedOut) {
@@ -16604,16 +17367,18 @@ static void stepScreenTimeoutLocked(float dt, bool fingerDragging = false) {
       S.isLogging || S.recce.active || S.gpsDebugOpen || (s_imuCalStep > 0) ||
       S.ignSleepActive || S.alarmPopupVisible || (S.resultsTimerSec > 0.0f) ||
       (S.shiftTestTimerSec > 0.0f) || (S.ledTestTimerSec > 0.0f) ||
-      (S.thermalStressSec > 0.0f) ||
-      (S.ledPreviewTimerSec > 0.0f) || (s_touchCalStep > 0) || fingerDragging;
+      (S.thermalStressSec > 0.0f) || (S.ledPreviewTimerSec > 0.0f) ||
+      (s_touchCalStep > 0) || fingerDragging;
 
   if (keepAwake) {
     S.screenIdleSec = 0.0f;
     S.screenTimedOut = false;
     return;
   }
-  S.screenIdleSec = min(SCREEN_TIMEOUT_SEC, S.screenIdleSec + dt);
-  if (S.screenIdleSec >= SCREEN_TIMEOUT_SEC) {
+  const float tmoSec =
+      (float)constrain((int)g_granularCfg.screenTimeoutSec, 30, 300);
+  S.screenIdleSec = min(tmoSec, S.screenIdleSec + dt);
+  if (S.screenIdleSec >= tmoSec) {
     S.screenTimedOut = true;
   }
 }
@@ -16931,21 +17696,22 @@ static void renderView2TrackMap(const HUDState &hs, const StageDef &st, bool ng,
           (hs.gpsFixOk ? 0x04000000U : 0U) ^
           ((uint32_t)lroundf(fmtSpeed(hs.displaySpeedKph, hs.unitsImperial))
            << 1));
-  curV2MapPanelKey =
-      vpFnvMix(curV2MapPanelKey,
-               ((uint32_t)hs.track.curSecState[0]) |
-                   ((uint32_t)hs.track.curSecState[1] << 4) |
-                   ((uint32_t)hs.track.curSecState[2] << 8) |
-                   (hcMode ? ((uint32_t)s_hcElevCount << 16) : 0U));
+  curV2MapPanelKey = vpFnvMix(
+      curV2MapPanelKey, ((uint32_t)hs.track.curSecState[0]) |
+                            ((uint32_t)hs.track.curSecState[1] << 4) |
+                            ((uint32_t)hs.track.curSecState[2] << 8) |
+                            (hcMode ? ((uint32_t)s_hcElevCount << 16) : 0U));
   if (hcMode) {
     float hcGainSnap = 0.0f;
     portENTER_CRITICAL(&hudFastMux());
     hcGainSnap = s_hcClimbGainM;
     portEXIT_CRITICAL(&hudFastMux());
-    const int32_t altDm = isfinite(hs.gpsAltM) ? (int32_t)lroundf(hs.gpsAltM * 2.0f) : 0;
-    const int32_t gainDm = isfinite(hcGainSnap) ? (int32_t)lroundf(hcGainSnap * 2.0f) : 0;
-    curV2MapPanelKey = vpFnvMix(curV2MapPanelKey,
-                                (uint32_t)altDm ^ ((uint32_t)gainDm << 16));
+    const int32_t altDm =
+        isfinite(hs.gpsAltM) ? (int32_t)lroundf(hs.gpsAltM * 2.0f) : 0;
+    const int32_t gainDm =
+        isfinite(hcGainSnap) ? (int32_t)lroundf(hcGainSnap * 2.0f) : 0;
+    curV2MapPanelKey =
+        vpFnvMix(curV2MapPanelKey, (uint32_t)altDm ^ ((uint32_t)gainDm << 16));
   }
   const double mapCarLat =
       (hs.poseFusedOk && !hs.demoSimOn &&
@@ -18832,9 +19598,9 @@ static void computeLapTrackEdgeMetrics(const HUDState &hs,
     bool pitLockOk = true;
     const uint16_t nextShapeN =
         (s_dbgShape && liveShapeN > 0)
-            ? tsm.copyActiveTrackShape(
-                  s_dbgShape, TrackSessionManager::MAX_TRACK_SHAPE_PTS, nullptr,
-                  0, &lockOk)
+            ? tsm.copyActiveTrackShape(s_dbgShape,
+                                       TrackSessionManager::MAX_TRACK_SHAPE_PTS,
+                                       nullptr, 0, &lockOk)
             : 0;
     const uint16_t nextPitN =
         (lockOk && s_dbgPit && livePitN > 0)
@@ -18858,8 +19624,10 @@ static void computeLapTrackEdgeMetrics(const HUDState &hs,
         const float defHW = max(2.0f, trk.defaultHalfWidthM);
         for (uint16_t i = 0; i < s_dbgShapeN; i++) {
           const TrackShapePt &p = s_dbgShape[i];
-          s_dbgLocal[i].xM = (float)(((double)p.lon - s_dbgRefLon) * s_dbgKLonM);
-          s_dbgLocal[i].yM = (float)(((double)p.lat - s_dbgRefLat) * s_dbgKLatM);
+          s_dbgLocal[i].xM =
+              (float)(((double)p.lon - s_dbgRefLon) * s_dbgKLonM);
+          s_dbgLocal[i].yM =
+              (float)(((double)p.lat - s_dbgRefLat) * s_dbgKLatM);
           s_dbgLocal[i].hlM =
               (p.halfLeftDm > 0) ? ((float)p.halfLeftDm * 0.1f) : defHW;
           s_dbgLocal[i].hrM =
@@ -18888,10 +19656,10 @@ static void computeLapTrackEdgeMetrics(const HUDState &hs,
       validPos ? (float)((evalLon - s_dbgRefLon) * (double)s_dbgKLonM) : 0.0f;
   const float carY =
       validPos ? (float)((evalLat - s_dbgRefLat) * (double)s_dbgKLatM) : 0.0f;
-  const uint8_t curFlags = ((uint8_t)hs.trackLimitStrictness & 0x0FU) |
-                           (hs.trackReverseDir ? 0x10U : 0U) |
-                           (wantPitDist ? 0x20U : 0U) | (validPos ? 0x40U : 0U) |
-                           (hs.track.inPitLane ? 0x80U : 0U);
+  const uint8_t curFlags =
+      ((uint8_t)hs.trackLimitStrictness & 0x0FU) |
+      (hs.trackReverseDir ? 0x10U : 0U) | (wantPitDist ? 0x20U : 0U) |
+      (validPos ? 0x40U : 0U) | (hs.track.inPitLane ? 0x80U : 0U);
   const uint32_t nowMs = millis();
   if (s_dbgCacheValid && s_dbgCacheRev == liveRev &&
       s_dbgCacheFlags == curFlags &&
@@ -19033,8 +19801,8 @@ static void computeLapTrackEdgeMetrics(const HUDState &hs,
     const float hAccAllowM =
         hs.demoSimOn ? 0.0f : hud_pure::trackLimitHAccMarginM(hs.gnssRaw.hAccM);
     out.marginToPenaltyM = out.distToEdgeM + out.strictMarginM + hAccAllowM;
-    out.isOffTrack =
-        out.limitsEnabled && !hs.track.inPitLane && (out.marginToPenaltyM < 0.0f);
+    out.isOffTrack = out.limitsEnabled && !hs.track.inPitLane &&
+                     (out.marginToPenaltyM < 0.0f);
   }
 
   if (wantPitDist && s_dbgPitLocal && s_dbgPitN >= 2) {
@@ -23063,6 +23831,58 @@ static void hudSetEvRegenKwLocked(int newKw, bool toastOn = true) {
   }
 }
 
+static void hudSetEvMassKgLocked(int newKg, bool toastOn = true) {
+  uint16_t snapped = hud_granular::clampEvMassKg(newKg);
+  S.evMassKg = snapped;
+  S.evPeakDriveKw = 0.0f;
+  S.evPeakRegenKw = 0.0f;
+  computeEvPowerAndBraking(S.longG, S.speedKph, false);
+  s_saveSettingsReq = true;
+  if (toastOn) {
+    char msg[28];
+    snprintf(msg, sizeof(msg),
+             S.uiLang == LANG_ES ? "MASA EV: %u kg" : "EV MASS: %u kg",
+             (unsigned)snapped);
+    showHudToast(msg, hudCol(COLOR_EMERALD), 850);
+  }
+}
+
+static void hudSetCodriverLeadTenthsLocked(int newTenths, bool toastOn = true) {
+  int c = constrain(newTenths, 15, 45);
+  c = 15 + ((c - 15 + 1) / 2) * 2;
+  g_granularCfg.codriverLookaheadTenths = (uint8_t)constrain(c, 15, 45);
+  S.codriverTiming = hud_granular::legacyCodriverTimingBucket(
+      g_granularCfg.codriverLookaheadTenths);
+  s_saveGranularReq = true;
+  s_saveSettingsReq = true;
+  if (toastOn) {
+    char msg[28];
+    snprintf(msg, sizeof(msg),
+             S.uiLang == LANG_ES ? "COPILOTO: %.1fs" : "CO-DRIVER: %.1fs",
+             (double)g_granularCfg.codriverLookaheadTenths * 0.1);
+    showHudToast(msg, hudCol(COLOR_CYAN), 850);
+  }
+}
+
+static void hudSetLedHwCapPctLocked(int newPct, bool toastOn = true) {
+  int c = constrain(newPct, 30, 100);
+  c = ((c + 2) / 5) * 5;
+  g_granularCfg.ledHwCapPct = (uint8_t)constrain(c, 30, 100);
+  ledBus.setHardwareCurrentCapPct(g_granularCfg.ledHwCapPct);
+  S.ledPreviewTimerSec = 0.9f;
+  s_saveGranularReq = true;
+  if (toastOn) {
+    char msg[32];
+    snprintf(msg, sizeof(msg),
+             S.uiLang == LANG_ES ? "LÍM. LED HW: %u%%" : "LED HW CAP: %u%%",
+             (unsigned)g_granularCfg.ledHwCapPct);
+    showHudToast(
+        msg,
+        hudCol(g_granularCfg.ledHwCapPct > 75 ? COLOR_AMBER : COLOR_EMERALD),
+        850);
+  }
+}
+
 static void hudSetRedlineRpmLocked(int newRpm, bool toastOn = true) {
   uint16_t snapped =
       (uint16_t)constrain(((newRpm + 125) / 250) * 250, 4500, 11000);
@@ -23700,6 +24520,166 @@ void executeShortTap(uint8_t btnIdx) {
           s_mountPickerOpen = true;
           AudioEngine::instance().enqueueTone(1550, 18, 0.20f, 1, 0, false);
           return;
+        case VEH_IDX_OBD_EV_PROF: {
+          S.obdEvProfile =
+              (ObdEvProfileId)(((uint8_t)S.obdEvProfile + 1U) % 3U);
+          const char *pLbl =
+              (S.obdEvProfile == EV_PROF_HYUNDAI_EGMP)
+                  ? "OBD EV: HYUNDAI E-GMP"
+                  : ((S.obdEvProfile == EV_PROF_VW_MEB) ? "OBD EV: VW MEB"
+                                                        : "OBD EV: AUTO UDS");
+          showHudToast(pLbl, hudCol(COLOR_CYAN), 1000);
+          break;
+        }
+        case VEH_IDX_PIT_SPEED: {
+          g_granularCfg.pitSpeedOverrideKph =
+              hud_granular::cyclePitSpeedOverride(
+                  g_granularCfg.pitSpeedOverrideKph);
+          const TrackGateSpec trk =
+              TrackSessionManager::instance().getActiveTrack();
+          S.track.pitSpeedLimitKph = (g_granularCfg.pitSpeedOverrideKph > 0)
+                                         ? g_granularCfg.pitSpeedOverrideKph
+                                         : trk.pitSpeedKph;
+          s_saveGranularReq = true;
+          char msg[32];
+          if (g_granularCfg.pitSpeedOverrideKph == 0) {
+            snprintf(msg, sizeof(msg), "PIT: TRACK DB (%u)",
+                     (unsigned)S.track.pitSpeedLimitKph);
+          } else {
+            snprintf(
+                msg, sizeof(msg), "PIT LIMIT: %d %s",
+                (int)lroundf(fmtSpeed((float)g_granularCfg.pitSpeedOverrideKph,
+                                      S.unitsImperial)),
+                speedUnitStr(S.unitsImperial));
+          }
+          showHudToast(msg, hudCol(COLOR_CYAN), 1000);
+          return;
+        }
+        case VEH_IDX_EV_MASS: {
+          int nextKg = (int)hud_granular::clampEvMassKg(S.evMassKg) + 25;
+          if (nextKg > 3000)
+            nextKg = 800;
+          hudSetEvMassKgLocked(nextKg, true);
+          return;
+        }
+        case VEH_IDX_CODRIVER_LEAD:
+          hudCycleCodriverTimingLocked();
+          return;
+        case VEH_IDX_RECCE_SENS: {
+          g_granularCfg.recceCornerSens =
+              (uint8_t)((g_granularCfg.recceCornerSens + 1U) % 3U);
+          s_saveGranularReq = true;
+          const bool isEs = (S.uiLang == LANG_ES);
+          const char *msg =
+              (g_granularCfg.recceCornerSens == 0)
+                  ? (isEs ? "CURVAS RECCE: BAJA" : "RECCE SENS: LOW")
+                  : ((g_granularCfg.recceCornerSens == 2)
+                         ? (isEs ? "CURVAS RECCE: ALTA" : "RECCE SENS: HIGH")
+                         : (isEs ? "CURVAS RECCE: MEDIA" : "RECCE SENS: MED"));
+          showHudToast(msg, hudCol(COLOR_CYAN), 1000);
+          return;
+        }
+        case VEH_IDX_CHASSIS_AID: {
+          g_granularCfg.chassisAidPreset =
+              (uint8_t)((g_granularCfg.chassisAidPreset + 1U) % 4U);
+          s_saveGranularReq = true;
+          static const char *const kAidToast[4] = {
+              "AIDS G: STREET (0.92G)", "AIDS G: TRACK (1.10G)",
+              "AIDS G: SLICK (1.30G)", "AIDS G: OFF"};
+          showHudToast(kAidToast[g_granularCfg.chassisAidPreset],
+                       hudCol(g_granularCfg.chassisAidPreset == 3
+                                  ? COLOR_AMBER
+                                  : COLOR_EMERALD),
+                       1000);
+          return;
+        }
+        case VEH_IDX_DRAG_LAUNCH_G: {
+          g_granularCfg.dragLaunchGHund =
+              hud_granular::cycleDragLaunchGHund(g_granularCfg.dragLaunchGHund);
+          s_saveGranularReq = true;
+          char msg[28];
+          snprintf(msg, sizeof(msg), "DRAG LAUNCH: %.2f G",
+                   (double)g_granularCfg.dragLaunchGHund * 0.01);
+          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          return;
+        }
+        case VEH_IDX_DRAG_AUTO_ARM:
+          g_granularCfg.dragAutoArmOn = !g_granularCfg.dragAutoArmOn;
+          if (!g_granularCfg.dragAutoArmOn) {
+            S.drag.autoArmed = false;
+            S.drag.stillSec = 0.0f;
+          }
+          s_saveGranularReq = true;
+          showHudToast(
+              g_granularCfg.dragAutoArmOn ? "DRAG AUTO-ARM: ON"
+                                          : "DRAG AUTO-ARM: OFF",
+              hudCol(g_granularCfg.dragAutoArmOn ? COLOR_EMERALD : COLOR_AMBER),
+              950);
+          return;
+        case VEH_IDX_OIL_WARN: {
+          g_granularCfg.oilWarnC =
+              hud_granular::cycleOilWarnC(g_granularCfg.oilWarnC);
+          s_saveGranularReq = true;
+          char msg[28];
+          snprintf(msg, sizeof(msg), "OIL WARN: %d %s",
+                   fmtTempVal((float)g_granularCfg.oilWarnC, S.unitsImperial),
+                   tempUnitStr(S.unitsImperial));
+          showHudToast(msg, hudCol(COLOR_AMBER), 950);
+          return;
+        }
+        case VEH_IDX_ECT_WARN: {
+          g_granularCfg.ectWarnC =
+              hud_granular::cycleEctWarnC(g_granularCfg.ectWarnC);
+          s_saveGranularReq = true;
+          char msg[28];
+          snprintf(msg, sizeof(msg), "ECT WARN: %d %s",
+                   fmtTempVal((float)g_granularCfg.ectWarnC, S.unitsImperial),
+                   tempUnitStr(S.unitsImperial));
+          showHudToast(msg, hudCol(COLOR_AMBER), 950);
+          return;
+        }
+        case VEH_IDX_BOOST_WARN: {
+          g_granularCfg.boostWarnTenthsBar = hud_granular::cycleBoostWarnTenths(
+              g_granularCfg.boostWarnTenthsBar);
+          s_saveGranularReq = true;
+          char pStr[16], msg[32];
+          formatPressStr(pStr, sizeof(pStr),
+                         (float)g_granularCfg.boostWarnTenthsBar * 0.1f,
+                         S.unitsImperial);
+          snprintf(msg, sizeof(msg), "BOOST WARN: %s", pStr);
+          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          return;
+        }
+        case VEH_IDX_TPMS_WARN: {
+          g_granularCfg.tpmsMinTenthsBar =
+              hud_granular::cycleTpmsMinTenths(g_granularCfg.tpmsMinTenthsBar);
+          s_saveGranularReq = true;
+          char pStr[16], msg[32];
+          formatPressStr(pStr, sizeof(pStr),
+                         (float)g_granularCfg.tpmsMinTenthsBar * 0.1f,
+                         S.unitsImperial);
+          snprintf(msg, sizeof(msg), "TPMS MIN: %s", pStr);
+          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          return;
+        }
+        case VEH_IDX_COLD_ALERTS:
+          g_granularCfg.coldAlertsOn = !g_granularCfg.coldAlertsOn;
+          s_saveGranularReq = true;
+          showHudToast(
+              g_granularCfg.coldAlertsOn ? "COLD ALERTS: ON"
+                                         : "COLD ALERTS: OFF",
+              hudCol(g_granularCfg.coldAlertsOn ? COLOR_CYAN : COLOR_AMBER),
+              950);
+          return;
+        case VEH_IDX_NONCRIT_POP:
+          g_granularCfg.nonCritPopupsOn = !g_granularCfg.nonCritPopupsOn;
+          s_saveGranularReq = true;
+          showHudToast(g_granularCfg.nonCritPopupsOn ? "NON-CRIT POPUPS: ON"
+                                                     : "NON-CRIT POPUPS: OFF",
+                       hudCol(g_granularCfg.nonCritPopupsOn ? COLOR_EMERALD
+                                                            : COLOR_AMBER),
+                       950);
+          return;
         }
         s_saveSettingsReq = true;
       } else if (S.menuTab == TAB_HUD) {
@@ -23813,6 +24793,160 @@ void executeShortTap(uint8_t btnIdx) {
                                                          : "DEBUG OVERLAY OFF"),
                        hudCol(COLOR_CYAN), 950);
           break;
+        case HUD_IDX_COLOR_FILL:
+          S.colorFillOn = !S.colorFillOn;
+          showHudToast(S.colorFillOn
+                           ? (S.uiLang == LANG_ES ? "CAJA DELTA: RELLENO SÓLIDO"
+                                                  : "DELTA BOX: SOLID FILL")
+                           : (S.uiLang == LANG_ES ? "CAJA DELTA: SOLO BORDE"
+                                                  : "DELTA BOX: BORDER ONLY"),
+                       hudCol(S.colorFillOn ? COLOR_EMERALD : COLOR_CYAN), 950);
+          break;
+        case HUD_IDX_BOOT_VIEW: {
+          g_granularCfg.bootViewIdx =
+              (uint8_t)((g_granularCfg.bootViewIdx + 1U) % 5U);
+          s_saveGranularReq = true;
+          static const char *const kBvLbl[5] = {
+              "BOOT VIEW: DELTA", "BOOT VIEW: CRONO", "BOOT VIEW: MAP-NOTES",
+              "BOOT VIEW: G-METER", "BOOT VIEW: VITALS"};
+          showHudToast(kBvLbl[g_granularCfg.bootViewIdx], hudCol(COLOR_CYAN),
+                       950);
+          return;
+        }
+        case HUD_IDX_LAP_HOLD: {
+          g_granularCfg.lapHoldDurSec =
+              hud_granular::cycleLapHoldSec(g_granularCfg.lapHoldDurSec);
+          s_saveGranularReq = true;
+          char msg[28];
+          snprintf(msg, sizeof(msg), "LAP HOLD: %u s",
+                   (unsigned)g_granularCfg.lapHoldDurSec);
+          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          return;
+        }
+        case HUD_IDX_PURPLE_DELTA: {
+          g_granularCfg.purpleDeltaTenths =
+              hud_granular::cyclePurpleDeltaTenths(
+                  g_granularCfg.purpleDeltaTenths);
+          s_saveGranularReq = true;
+          char msg[28];
+          if (g_granularCfg.purpleDeltaTenths == 0)
+            snprintf(msg, sizeof(msg), "PURPLE DELTA: AUTO");
+          else
+            snprintf(msg, sizeof(msg), "PURPLE DELTA: -%.1f s",
+                     (double)g_granularCfg.purpleDeltaTenths * 0.1);
+          showHudToast(msg, hudCol(COLOR_PURPLE), 950);
+          return;
+        }
+        case HUD_IDX_SCR_TIMEOUT: {
+          g_granularCfg.screenTimeoutSec = hud_granular::cycleScreenTimeoutSec(
+              g_granularCfg.screenTimeoutSec);
+          S.screenIdleSec = 0.0f;
+          S.screenTimedOut = false;
+          s_saveGranularReq = true;
+          char msg[28];
+          if (g_granularCfg.screenTimeoutSec < 60)
+            snprintf(msg, sizeof(msg), "SLEEP TIMEOUT: %u s",
+                     (unsigned)g_granularCfg.screenTimeoutSec);
+          else
+            snprintf(msg, sizeof(msg), "SLEEP TIMEOUT: %u MIN",
+                     (unsigned)(g_granularCfg.screenTimeoutSec / 60U));
+          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          return;
+        }
+        case HUD_IDX_SHIFT_BEEP:
+          g_granularCfg.shiftBeepOn = !g_granularCfg.shiftBeepOn;
+          s_saveGranularReq = true;
+          showHudToast(
+              g_granularCfg.shiftBeepOn ? "REDLINE BEEP: ON"
+                                        : "REDLINE BEEP: OFF",
+              hudCol(g_granularCfg.shiftBeepOn ? COLOR_EMERALD : COLOR_AMBER),
+              950);
+          return;
+        case HUD_IDX_MIC_CLAP: {
+          g_granularCfg.micClapDbfs =
+              hud_granular::cycleMicClapDbfs(g_granularCfg.micClapDbfs);
+          s_saveGranularReq = true;
+          char msg[28];
+          if (g_granularCfg.micClapDbfs == 0)
+            snprintf(msg, sizeof(msg), "MIC CLAP SYNC: OFF");
+          else
+            snprintf(msg, sizeof(msg), "MIC CLAP: %d dBFS",
+                     (int)g_granularCfg.micClapDbfs);
+          showHudToast(msg,
+                       hudCol(g_granularCfg.micClapDbfs < 0 ? COLOR_PURPLE
+                                                            : COLOR_AMBER),
+                       950);
+          return;
+        }
+        case HUD_IDX_AUTO_POPUPS:
+          g_granularCfg.autoPopupsOn = !g_granularCfg.autoPopupsOn;
+          if (!g_granularCfg.autoPopupsOn) {
+            s_pitRecapOpen = false;
+            s_handoverPromptActive = false;
+            s_imuRemountTiltWarn = false;
+          }
+          s_saveGranularReq = true;
+          showHudToast(
+              g_granularCfg.autoPopupsOn ? "AUTO-POPUPS: ON"
+                                         : "AUTO-POPUPS: OFF",
+              hudCol(g_granularCfg.autoPopupsOn ? COLOR_EMERALD : COLOR_AMBER),
+              950);
+          return;
+        case HUD_IDX_DELTA_CURVE:
+          g_granularCfg.deltaLedLinear = !g_granularCfg.deltaLedLinear;
+          s_saveGranularReq = true;
+          showHudToast(g_granularCfg.deltaLedLinear
+                           ? "DELTA CURVE: LINEAR"
+                           : "DELTA CURVE: NON-LIN (1/5s)",
+                       hudCol(g_granularCfg.deltaLedLinear ? COLOR_CYAN
+                                                           : COLOR_EMERALD),
+                       950);
+          return;
+        case HUD_IDX_LED_DELTA:
+          g_granularCfg.ledDeltaOn = !g_granularCfg.ledDeltaOn;
+          s_saveGranularReq = true;
+          showHudToast(
+              g_granularCfg.ledDeltaOn ? "DELTA LEDS: ON" : "DELTA LEDS: OFF",
+              hudCol(g_granularCfg.ledDeltaOn ? COLOR_EMERALD : COLOR_AMBER),
+              950);
+          return;
+        case HUD_IDX_LED_SIDE_G:
+          g_granularCfg.ledSideGOn = !g_granularCfg.ledSideGOn;
+          s_saveGranularReq = true;
+          showHudToast(
+              g_granularCfg.ledSideGOn ? "SIDE G-LEDS: ON" : "SIDE G-LEDS: OFF",
+              hudCol(g_granularCfg.ledSideGOn ? COLOR_EMERALD : COLOR_AMBER),
+              950);
+          return;
+        case HUD_IDX_LED_CHASSIS:
+          g_granularCfg.ledChassisAidOn = !g_granularCfg.ledChassisAidOn;
+          s_saveGranularReq = true;
+          showHudToast(
+              g_granularCfg.ledChassisAidOn ? "CHASSIS AID LEDS: ON"
+                                            : "CHASSIS AID LEDS: OFF",
+              hudCol(g_granularCfg.ledChassisAidOn ? COLOR_EMERALD
+                                                   : COLOR_AMBER),
+              950);
+          return;
+        case HUD_IDX_LED_HAZARD:
+          g_granularCfg.ledHazardOn = !g_granularCfg.ledHazardOn;
+          s_saveGranularReq = true;
+          showHudToast(
+              g_granularCfg.ledHazardOn ? "HAZARD LEDS: ON"
+                                        : "HAZARD LEDS: OFF",
+              hudCol(g_granularCfg.ledHazardOn ? COLOR_EMERALD : COLOR_AMBER),
+              950);
+          return;
+        case HUD_IDX_LED_SPILL:
+          g_granularCfg.ledDeltaSpillOn = !g_granularCfg.ledDeltaSpillOn;
+          s_saveGranularReq = true;
+          showHudToast(
+              g_granularCfg.ledDeltaSpillOn ? "DELTA SIDE SPILL: ON"
+                                            : "DELTA SIDE SPILL: OFF",
+              hudCol(g_granularCfg.ledDeltaSpillOn ? COLOR_EMERALD
+                                                   : COLOR_AMBER),
+              950);
+          return;
         }
         s_saveSettingsReq = true;
       } else {
@@ -24031,6 +25165,113 @@ void executeShortTap(uint8_t btnIdx) {
           S.menuOpen = false;
 #endif
           break;
+        case SYS_IDX_LED_HW_CAP: {
+          int nextCap = (int)g_granularCfg.ledHwCapPct + 5;
+          if (nextCap > 100)
+            nextCap = 30;
+          hudSetLedHwCapPctLocked(nextCap, true);
+          break;
+        }
+        case SYS_IDX_IGN_SLEEP: {
+          g_granularCfg.ignSleepDelaySec =
+              hud_granular::cycleIgnSleepSec(g_granularCfg.ignSleepDelaySec);
+          if (g_granularCfg.ignSleepDelaySec == 0) {
+            S.ignSleepActive = false;
+            S.ignSleepRemSec = 0.0f;
+          }
+          s_saveGranularReq = true;
+          char msg[28];
+          if (g_granularCfg.ignSleepDelaySec == 0)
+            snprintf(msg, sizeof(msg), "IGN AUTO-SLEEP: OFF");
+          else
+            snprintf(msg, sizeof(msg), "IGN AUTO-SLEEP: %u s",
+                     (unsigned)g_granularCfg.ignSleepDelaySec);
+          showHudToast(msg,
+                       hudCol(g_granularCfg.ignSleepDelaySec > 0 ? COLOR_EMERALD
+                                                                 : COLOR_AMBER),
+                       950);
+          break;
+        }
+        case SYS_IDX_PMIC_VREG:
+          g_granularCfg.pmicVreg410 = !g_granularCfg.pmicVreg410;
+          s_pmicCfgDirty.store(true, std::memory_order_release);
+          s_saveGranularReq = true;
+          showHudToast(
+              g_granularCfg.pmicVreg410 ? "SY6970 VREG: 4.10V"
+                                        : "SY6970 VREG: 4.20V",
+              hudCol(g_granularCfg.pmicVreg410 ? COLOR_CYAN : COLOR_EMERALD),
+              950);
+          break;
+        case SYS_IDX_PMIC_COMP: {
+          g_granularCfg.pmicBatCompMohm =
+              hud_granular::cycleBatCompMohm(g_granularCfg.pmicBatCompMohm);
+          s_pmicCfgDirty.store(true, std::memory_order_release);
+          s_saveGranularReq = true;
+          char msg[28];
+          snprintf(msg, sizeof(msg), "SY6970 BAT COMP: %u mOhm",
+                   (unsigned)g_granularCfg.pmicBatCompMohm);
+          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          break;
+        }
+        case SYS_IDX_PMIC_MAX_CHG: {
+          g_granularCfg.pmicMaxChgMa =
+              hud_granular::cycleMaxChgMa(g_granularCfg.pmicMaxChgMa);
+          s_pmicCfgDirty.store(true, std::memory_order_release);
+          s_saveGranularReq = true;
+          char msg[28];
+          snprintf(msg, sizeof(msg), "SY6970 MAX CHG: %u mA",
+                   (unsigned)g_granularCfg.pmicMaxChgMa);
+          showHudToast(msg,
+                       hudCol(g_granularCfg.pmicMaxChgMa > 1024U
+                                  ? COLOR_AMBER
+                                  : COLOR_EMERALD),
+                       950);
+          break;
+        }
+        case SYS_IDX_GNSS_ELEV: {
+          g_granularCfg.gnssMinElevDeg =
+              hud_granular::cycleGnssElevDeg(g_granularCfg.gnssMinElevDeg);
+          s_gnssCfgDirty.store(true, std::memory_order_release);
+          s_saveGranularReq = true;
+          char msg[28];
+          snprintf(msg, sizeof(msg), "GNSS MIN ELEV: %u deg",
+                   (unsigned)g_granularCfg.gnssMinElevDeg);
+          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          break;
+        }
+        case SYS_IDX_GNSS_CNO: {
+          g_granularCfg.gnssMinCnoDb =
+              hud_granular::cycleGnssCnoDb(g_granularCfg.gnssMinCnoDb);
+          s_gnssCfgDirty.store(true, std::memory_order_release);
+          s_saveGranularReq = true;
+          char msg[28];
+          snprintf(msg, sizeof(msg), "GNSS MIN C/N0: %u dB-Hz",
+                   (unsigned)g_granularCfg.gnssMinCnoDb);
+          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          break;
+        }
+        case SYS_IDX_GNSS_SBAS:
+          g_granularCfg.gnssSbasOn = !g_granularCfg.gnssSbasOn;
+          s_gnssCfgDirty.store(true, std::memory_order_release);
+          s_saveGranularReq = true;
+          showHudToast(
+              g_granularCfg.gnssSbasOn ? "GNSS SBAS: ON" : "GNSS SBAS: OFF",
+              hudCol(g_granularCfg.gnssSbasOn ? COLOR_EMERALD : COLOR_AMBER),
+              950);
+          break;
+        case SYS_IDX_EKF_LAG: {
+          g_granularCfg.ekfGnssLagMs =
+              hud_granular::cycleEkfLagMs(g_granularCfg.ekfGnssLagMs);
+          s_saveGranularReq = true;
+          char msg[28];
+          if (g_granularCfg.ekfGnssLagMs == 0)
+            snprintf(msg, sizeof(msg), "EKF GNSS LAG: AUTO");
+          else
+            snprintf(msg, sizeof(msg), "EKF GNSS LAG: %u ms",
+                     (unsigned)g_granularCfg.ekfGnssLagMs);
+          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          break;
+        }
         }
       }
       return;
@@ -24278,8 +25519,9 @@ void executeLongHold(uint8_t btnIdx) {
   }
 }
 
-static uint8_t hudBuildFriendsCreatedDrivers(
-    const HUDState &st, uint8_t outIdx[MAX_DRIVER_PROFILES]) {
+static uint8_t
+hudBuildFriendsCreatedDrivers(const HUDState &st,
+                              uint8_t outIdx[MAX_DRIVER_PROFILES]) {
   bool createdFlags[MAX_DRIVER_PROFILES] = {};
   for (uint8_t i = 0; i < MAX_DRIVER_PROFILES; i++) {
     const DriverProfile &d = st.drivers[i];
@@ -24588,9 +25830,7 @@ bool hudImportDriversJsonFromBle(const char *json, size_t len) {
   return ok;
 }
 
-void hudFlushTelemetryLogNow() {
-  TelemetryLogger::instance().flushPending();
-}
+void hudFlushTelemetryLogNow() { TelemetryLogger::instance().flushPending(); }
 
 bool hudImportCustomTrackJsonFromBle(const char *fileName, const char *json,
                                      size_t len) {
@@ -25530,6 +26770,11 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
     }
     int col = (tx >= 300) ? 1 : 0;
     if (S.menuTab == TAB_VEHICLE) {
+      static const int8_t kVehPageFirst[4] = {0, 6, 14, 20};
+      const int curVehPage =
+          (S.menuFocusIdx < 6)
+              ? 0
+              : ((S.menuFocusIdx < 14) ? 1 : ((S.menuFocusIdx < 20) ? 2 : 3));
       if (ty >= 374) {
         if (tx >= 132 && tx < 244) {
           switchCarProfileLocked(0);
@@ -25538,7 +26783,9 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
         } else if (tx >= 356 && tx < 468) {
           switchCarProfileLocked(2);
         } else {
-          S.menuFocusIdx = (S.menuFocusIdx < 6) ? 6 : 0;
+          int nextP =
+              (tx < 132) ? ((curVehPage + 3) % 4) : ((curVehPage + 1) % 4);
+          S.menuFocusIdx = kVehPageFirst[nextP];
           AudioEngine::instance().enqueueTone(1550, 18, 0.20f, 1, 0, false);
         }
         return;
@@ -25612,7 +26859,7 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
         } else {
           S.menuFocusIdx = (col == 0) ? VEH_IDX_G_RANGE : VEH_IDX_DELTA_SCALE;
         }
-      } else {
+      } else if (curVehPage == 1) {
         if (row == 0) {
           S.menuFocusIdx = (col == 0) ? VEH_IDX_EV_PRESET : VEH_IDX_EV_REGEN_G;
         } else if (row == 1) {
@@ -25623,10 +26870,57 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
         } else {
           S.menuFocusIdx = (col == 0) ? VEH_IDX_UNITS : VEH_IDX_MOUNT_POS;
         }
+      } else if (curVehPage == 2) {
+        if (row == 0) {
+          S.menuFocusIdx = (col == 0) ? VEH_IDX_OBD_EV_PROF : VEH_IDX_PIT_SPEED;
+        } else if (row == 1) {
+          S.menuFocusIdx = VEH_IDX_EV_MASS;
+          if (handleDisabledSettingActionLocked(TAB_VEHICLE, VEH_IDX_EV_MASS)) {
+            return;
+          }
+          if (tx >= 252 && tx < 318) {
+            hudSetEvMassKgLocked((int)S.evMassKg - 25);
+          } else if (tx > 526 && tx <= 592) {
+            hudSetEvMassKgLocked((int)S.evMassKg + 25);
+          } else if (tx >= 318 && tx <= 526) {
+            float norm = constrain((float)(tx - 322) / 200.0f, 0.0f, 1.0f);
+            hudSetEvMassKgLocked((int)lroundf(800.0f + norm * 2200.0f));
+          } else {
+            executeShortTap(1);
+          }
+          return;
+        } else if (row == 2) {
+          S.menuFocusIdx = VEH_IDX_CODRIVER_LEAD;
+          if (tx >= 252 && tx < 318) {
+            hudSetCodriverLeadTenthsLocked(
+                (int)g_granularCfg.codriverLookaheadTenths - 2);
+          } else if (tx > 526 && tx <= 592) {
+            hudSetCodriverLeadTenthsLocked(
+                (int)g_granularCfg.codriverLookaheadTenths + 2);
+          } else if (tx >= 318 && tx <= 526) {
+            float norm = constrain((float)(tx - 322) / 200.0f, 0.0f, 1.0f);
+            hudSetCodriverLeadTenthsLocked((int)lroundf(15.0f + norm * 30.0f));
+          } else {
+            executeShortTap(1);
+          }
+          return;
+        } else {
+          S.menuFocusIdx =
+              (col == 0) ? VEH_IDX_RECCE_SENS : VEH_IDX_CHASSIS_AID;
+        }
+      } else {
+        S.menuFocusIdx = 20 + row * 2 + col;
       }
     } else if (S.menuTab == TAB_HUD) {
+      static const int8_t kHudPageFirst[4] = {0, 5, 10, 18};
+      const int curHudPage =
+          (S.menuFocusIdx < 5)
+              ? 0
+              : ((S.menuFocusIdx < 10) ? 1 : ((S.menuFocusIdx < 18) ? 2 : 3));
       if (ty >= 374) {
-        S.menuFocusIdx = (S.menuFocusIdx < 5) ? 5 : 0;
+        int nextP =
+            (tx < 200) ? ((curHudPage + 3) % 4) : ((curHudPage + 1) % 4);
+        S.menuFocusIdx = kHudPageFirst[nextP];
         AudioEngine::instance().enqueueTone(1550, 18, 0.20f, 1, 0, false);
         return;
       }
@@ -25681,7 +26975,7 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
           S.menuFocusIdx =
               (col == 0) ? HUD_IDX_AUDIO_MODE : HUD_IDX_NIGHT_STAGE;
         }
-      } else {
+      } else if (curHudPage == 1) {
         if (row == 0) {
           S.menuFocusIdx = (col == 0) ? HUD_IDX_SIDE_LED : HUD_IDX_DELTA_LED;
         } else if (row == 1) {
@@ -25700,22 +26994,65 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
           AudioEngine::instance().enqueueTone(1650, 20, 0.22f, 1, 0, false);
           return;
         }
+      } else if (curHudPage == 2) {
+        S.menuFocusIdx = 10 + row * 2 + col;
+      } else {
+        if (row >= 3)
+          return;
+        S.menuFocusIdx = 18 + row * 2 + col;
       }
     } else if (S.menuTab == TAB_SYSTEM) {
+      static const int8_t kSysPageFirst[4] = {0, 7, 15, 20};
+      const int curSysPage =
+          (S.menuFocusIdx < 7)
+              ? 0
+              : ((S.menuFocusIdx < 15) ? 1 : ((S.menuFocusIdx < 20) ? 2 : 3));
       if (ty >= 374) {
-        S.menuFocusIdx = (S.menuFocusIdx >= 7) ? 0 : 7;
+        int nextP =
+            (tx < 200) ? ((curSysPage + 3) % 4) : ((curSysPage + 1) % 4);
+        S.menuFocusIdx = kSysPageFirst[nextP];
         AudioEngine::instance().enqueueTone(1550, 18, 0.20f, 1, 0, false);
         return;
       }
       int row = constrain((ty - 50) / 80, 0, 3);
-      if (S.menuFocusIdx < 7) {
+      if (curSysPage == 0) {
         if (row == 3) {
           S.menuFocusIdx = SYS_IDX_SLEEP;
         } else {
           S.menuFocusIdx = row * 2 + col;
         }
-      } else {
+      } else if (curSysPage == 1) {
         S.menuFocusIdx = 7 + row * 2 + col;
+      } else if (curSysPage == 2) {
+        if (row == 0) {
+          S.menuFocusIdx = SYS_IDX_LED_HW_CAP;
+          if (tx >= 252 && tx < 318) {
+            hudSetLedHwCapPctLocked((int)g_granularCfg.ledHwCapPct - 5);
+          } else if (tx > 526 && tx <= 592) {
+            hudSetLedHwCapPctLocked((int)g_granularCfg.ledHwCapPct + 5);
+          } else if (tx >= 318 && tx <= 526) {
+            float norm = constrain((float)(tx - 322) / 200.0f, 0.0f, 1.0f);
+            hudSetLedHwCapPctLocked((int)lroundf(30.0f + norm * 70.0f));
+          } else {
+            executeShortTap(1);
+          }
+          return;
+        } else if (row == 1) {
+          S.menuFocusIdx = (col == 0) ? SYS_IDX_IGN_SLEEP : SYS_IDX_PMIC_VREG;
+        } else if (row == 2) {
+          S.menuFocusIdx =
+              (col == 0) ? SYS_IDX_PMIC_COMP : SYS_IDX_PMIC_MAX_CHG;
+        } else {
+          return;
+        }
+      } else {
+        if (row == 0) {
+          S.menuFocusIdx = (col == 0) ? SYS_IDX_GNSS_ELEV : SYS_IDX_GNSS_CNO;
+        } else if (row == 1) {
+          S.menuFocusIdx = (col == 0) ? SYS_IDX_GNSS_SBAS : SYS_IDX_EKF_LAG;
+        } else {
+          return;
+        }
       }
     } else {
       if (S.menuFocusIdx == STAGE_COUNT) {
@@ -26281,13 +27618,12 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
 }
 
 static inline bool isAnyModalOverlayOpenLocked(uint32_t nowMs) {
-  return S.menuOpen || S.bleOverlayOpen || S.recce.active ||
-         S.pitOverlayOpen || S.gpsDebugOpen || S.timeslipOpen ||
-         S.driverTagEditOpen || S.trackNameEditOpen || s_lapDebugOpen ||
-         s_mountPickerOpen || s_quickLegendOpen || s_pitRecapOpen ||
-         s_imuCalStep > 0 || s_touchCalStep > 0 || S.alarmPopupVisible ||
-         S.ignSleepActive || !S.faultBannerDismissed ||
-         isHudSevereAlertActive(nowMs);
+  return S.menuOpen || S.bleOverlayOpen || S.recce.active || S.pitOverlayOpen ||
+         S.gpsDebugOpen || S.timeslipOpen || S.driverTagEditOpen ||
+         S.trackNameEditOpen || s_lapDebugOpen || s_mountPickerOpen ||
+         s_quickLegendOpen || s_pitRecapOpen || s_imuCalStep > 0 ||
+         s_touchCalStep > 0 || S.alarmPopupVisible || S.ignSleepActive ||
+         !S.faultBannerDismissed || isHudSevereAlertActive(nowMs);
 }
 
 static void handleTouchSwipeLocked(int16_t dx, int16_t dy, int16_t startX,
@@ -27438,6 +28774,28 @@ void pollTouchInput() {
               hudSetShiftStartPctLocked((int)lroundf(70.0f + norm * 24.0f),
                                         false);
           }
+        } else if (S.menuOpen && S.menuTab == TAB_VEHICLE &&
+                   S.menuFocusIdx >= 14 && S.menuFocusIdx < 20 && tx >= 318 &&
+                   tx <= 526) {
+          float norm = constrain((float)(tx - 322) / 200.0f, 0.0f, 1.0f);
+          if (ty >= 128 && ty < 208 &&
+              !hudSettingDisabledReason(S, TAB_VEHICLE, VEH_IDX_EV_MASS)) {
+            activeSetupSlider = 5;
+            S.menuFocusIdx = VEH_IDX_EV_MASS;
+            hudSetEvMassKgLocked((int)lroundf(800.0f + norm * 2200.0f), false);
+          } else if (ty >= 208 && ty < 288) {
+            activeSetupSlider = 6;
+            S.menuFocusIdx = VEH_IDX_CODRIVER_LEAD;
+            hudSetCodriverLeadTenthsLocked((int)lroundf(15.0f + norm * 30.0f),
+                                           false);
+          }
+        } else if (S.menuOpen && S.menuTab == TAB_SYSTEM &&
+                   S.menuFocusIdx >= 15 && S.menuFocusIdx < 20 && tx >= 318 &&
+                   tx <= 526 && ty >= 50 && ty < 128) {
+          float norm = constrain((float)(tx - 322) / 200.0f, 0.0f, 1.0f);
+          activeSetupSlider = 7;
+          S.menuFocusIdx = SYS_IDX_LED_HW_CAP;
+          hudSetLedHwCapPctLocked((int)lroundf(30.0f + norm * 70.0f), false);
         }
         const bool canArmSatHold =
             (!isAnyModalOverlayOpenLocked(now) &&
@@ -27549,6 +28907,22 @@ void pollTouchInput() {
               if (S.shiftStartPct != tgt)
                 hudSetShiftStartPctLocked(tgt, false);
             }
+          } else if (activeSetupSlider == 5) {
+            uint16_t tgt = hud_granular::clampEvMassKg(
+                (int)lroundf(800.0f + norm * 2200.0f));
+            if (S.evMassKg != tgt)
+              hudSetEvMassKgLocked(tgt, false);
+          } else if (activeSetupSlider == 6) {
+            int rawT = constrain((int)lroundf(15.0f + norm * 30.0f), 15, 45);
+            uint8_t tgt =
+                (uint8_t)constrain(15 + ((rawT - 15 + 1) / 2) * 2, 15, 45);
+            if (g_granularCfg.codriverLookaheadTenths != tgt)
+              hudSetCodriverLeadTenthsLocked(tgt, false);
+          } else if (activeSetupSlider == 7) {
+            int rawC = constrain((int)lroundf(30.0f + norm * 70.0f), 30, 100);
+            uint8_t tgt = (uint8_t)constrain(((rawC + 2) / 5) * 5, 30, 100);
+            if (g_granularCfg.ledHwCapPct != tgt)
+              hudSetLedHwCapPctLocked(tgt, false);
           }
         }
         xSemaphoreGive(xDataMutex);
@@ -27764,10 +29138,9 @@ void pollTouchInput() {
       bool canTouchHold = false;
       if (xDataMutex &&
           xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
-        canTouchHold =
-            (!isAnyModalOverlayOpenLocked(now) &&
-             S.runState != STATE_STAGING_COUNTDOWN &&
-             S.powerPhase == PHASE_RUN);
+        canTouchHold = (!isAnyModalOverlayOpenLocked(now) &&
+                        S.runState != STATE_STAGING_COUNTDOWN &&
+                        S.powerPhase == PHASE_RUN);
         if (canTouchHold) {
           S.activeHoldBtn = 1;
           S.activeHoldElapsedMs = heldMs;
@@ -28263,13 +29636,13 @@ void setup() {
       (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
       (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
-Serial.printf("[LED] DATA=GPIO%d CLK=GPIO%d ready=%d initErr=%d txErr=%d tx=%lu\n",
-              PIN_LED_DATA, PIN_LED_CLK,
-              ledBus.isReady(), ledBus.lastInitErr(),
-              ledBus.lastTxErr(), (unsigned long)ledBus.txCount());
-Serial.println("[LED] Diag cmds: 'X STAT', 'X LED_PIN_TEST', 'X LED_BITBANG', 'X LED_WALK', 'X LED_WALK 0', 'X LED_OFF'");
-
-    }
+  Serial.printf(
+      "[LED] DATA=GPIO%d CLK=GPIO%d ready=%d initErr=%d txErr=%d tx=%lu\n",
+      PIN_LED_DATA, PIN_LED_CLK, ledBus.isReady(), ledBus.lastInitErr(),
+      ledBus.lastTxErr(), (unsigned long)ledBus.txCount());
+  Serial.println("[LED] Diag cmds: 'X STAT', 'X LED_PIN_TEST', 'X "
+                 "LED_BITBANG', 'X LED_WALK', 'X LED_WALK 0', 'X LED_OFF'");
+}
 
 // ============================================================================
 // CORE 1 MAIN UI, TOUCH & LED LOOP (~60Hz)
@@ -28413,7 +29786,42 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
       ((uint32_t)RecceEngine::instance().savedCount() << 17) |
       ((uint32_t)s.screenSleepMode << 24) |
       ((uint32_t)s.trackLimitStrictness << 26) |
-      (s.pitLaneDetectOn ? (1U << 29) : 0U));
+      (s.pitLaneDetectOn ? (1U << 29) : 0U) |
+      (s.colorFillOn ? (1U << 30) : 0U));
+  mix(((uint32_t)g_granularCfg.pitSpeedOverrideKph) |
+      ((uint32_t)g_granularCfg.lapHoldDurSec << 8) |
+      ((uint32_t)g_granularCfg.purpleDeltaTenths << 16) |
+      ((uint32_t)g_granularCfg.codriverLookaheadTenths << 24));
+  mix(((uint32_t)g_granularCfg.recceCornerSens) |
+      ((uint32_t)g_granularCfg.dragLaunchGHund << 4) |
+      (g_granularCfg.dragAutoArmOn ? (1U << 11) : 0U) |
+      ((uint32_t)g_granularCfg.chassisAidPreset << 12) |
+      ((uint32_t)g_granularCfg.oilWarnC << 16) |
+      ((uint32_t)g_granularCfg.ectWarnC << 24));
+  mix(((uint32_t)g_granularCfg.boostWarnTenthsBar) |
+      ((uint32_t)g_granularCfg.tpmsMinTenthsBar << 8) |
+      (g_granularCfg.coldAlertsOn ? (1U << 16) : 0U) |
+      (g_granularCfg.nonCritPopupsOn ? (1U << 17) : 0U) |
+      (g_granularCfg.shiftBeepOn ? (1U << 18) : 0U) |
+      (g_granularCfg.autoPopupsOn ? (1U << 19) : 0U) |
+      (g_granularCfg.pmicVreg410 ? (1U << 20) : 0U) |
+      (g_granularCfg.gnssSbasOn ? (1U << 21) : 0U) |
+      ((uint32_t)g_granularCfg.bootViewIdx << 22) |
+      ((uint32_t)(uint8_t)g_granularCfg.micClapDbfs << 25));
+  mix(((uint32_t)g_granularCfg.ignSleepDelaySec) |
+      ((uint32_t)g_granularCfg.ledHwCapPct << 8) |
+      ((uint32_t)g_granularCfg.pmicBatCompMohm << 16) |
+      ((uint32_t)g_granularCfg.ekfGnssLagMs << 24));
+  mix(((uint32_t)g_granularCfg.screenTimeoutSec) |
+      ((uint32_t)g_granularCfg.pmicMaxChgMa << 12) |
+      ((uint32_t)g_granularCfg.gnssMinElevDeg << 24) |
+      ((uint32_t)g_granularCfg.gnssMinCnoDb << 28));
+  mix((g_granularCfg.deltaLedLinear ? (1U << 0) : 0U) |
+      (g_granularCfg.ledDeltaOn ? (1U << 1) : 0U) |
+      (g_granularCfg.ledSideGOn ? (1U << 2) : 0U) |
+      (g_granularCfg.ledChassisAidOn ? (1U << 3) : 0U) |
+      (g_granularCfg.ledHazardOn ? (1U << 4) : 0U) |
+      (g_granularCfg.ledDeltaSpillOn ? (1U << 5) : 0U));
   mix((uint32_t)lroundf(s.track.overallBestLapSec * 100.0f));
   mixStr(s.activeTrackName, sizeof(s.activeTrackName));
   mixStr(s.drivers[s.activeDriverIdx % MAX_DRIVER_PROFILES].tag, 4);
@@ -28637,8 +30045,7 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
   }
   const uint32_t holdKey =
       (s.activeHoldBtn >= 0)
-          ? (0x484F0000UL |
-             ((uint32_t)(uint8_t)(s.activeHoldBtn + 1) << 24) |
+          ? (0x484F0000UL | ((uint32_t)(uint8_t)(s.activeHoldBtn + 1) << 24) |
              ((uint32_t)(s.activeHoldElapsedMs / 35UL) & 0xFFFFUL))
           : 0x484F0000UL;
   mix(holdKey);
@@ -28770,7 +30177,8 @@ __attribute__((noinline)) static bool testTrackFusionAndTimingSelfTest() {
   if (!poseOk)
     return false;
 
-  // 3. Pit-exit upstream of S/F + adaptive lateral gate margin
+  // 3. Pit-exit upstream of S/F, overlapping pit-exit/hairpin surface
+  //    hysteresis, anti-teleport gate clamp (>18 m), & extraHalfWidthM cap
   const hud_pure::TrackSurfaceClass onMain =
       hud_pure::classifyTrackSurface(true, 1.8f, -3.5f, true, 9.0f, 7.0f, true);
   if (hud_pure::evaluateStartFinishCrossing(
@@ -28779,14 +30187,32 @@ __attribute__((noinline)) static bool testTrackFusionAndTimingSelfTest() {
           true) != hud_pure::SF_START_OR_FINISH) {
     return false;
   }
+  const hud_pure::TrackSurfaceClass ovFly = hud_pure::classifyTrackSurface(
+      true, 4.5f, 0.6f, true, 3.5f, 8.0f, true, false);
+  const hud_pure::TrackSurfaceClass ovPit = hud_pure::classifyTrackSurface(
+      true, 4.5f, 0.6f, true, 3.5f, 8.0f, true, true);
+  if (!ovFly.onMainTrack || ovFly.inPitCorridor || !ovPit.inPitCorridor ||
+      ovPit.onMainTrack) {
+    return false;
+  }
   const hud_pure::GateLine2D narrowSf =
       hud_pure::makePerpGateFromPoint(43.4795, -3.7955, 0.0f, 5.0f);
   float cT = 0.0f, cF = 0.0f;
   const double east7m = -3.7955 + 7.0 / lonSc;
+  const double east74m = -3.7955 + 7.4 / lonSc;
+  const double east82m = -3.7955 + 8.2 / lonSc;
   if (hud_pure::checkGateCrossing2D(43.47945, east7m, 1.0f, 43.47955, east7m,
                                     1.05f, narrowSf, cT, cF, 0.0f) ||
       !hud_pure::checkGateCrossing2D(43.47945, east7m, 1.0f, 43.47955, east7m,
-                                     1.05f, narrowSf, cT, cF, 3.5f)) {
+                                     1.05f, narrowSf, cT, cF, 3.5f) ||
+      !hud_pure::checkGateCrossing2D(43.47942, -3.7955, 1.0f, 43.47958, -3.7955,
+                                     1.10f, narrowSf, cT, cF, 0.0f) ||
+      hud_pure::checkGateCrossing2D(43.479415, -3.7955, 1.0f, 43.479585,
+                                    -3.7955, 1.10f, narrowSf, cT, cF, 0.0f) ||
+      !hud_pure::checkGateCrossing2D(43.47948, east74m, 1.0f, 43.47952, east74m,
+                                     1.10f, narrowSf, cT, cF, 10.0f) ||
+      hud_pure::checkGateCrossing2D(43.47948, east82m, 1.0f, 43.47952, east82m,
+                                    1.10f, narrowSf, cT, cF, 10.0f)) {
     return false;
   }
 
@@ -28796,11 +30222,10 @@ __attribute__((noinline)) static bool testTrackFusionAndTimingSelfTest() {
     trfBuf = (uint8_t *)calloc(1, 256);
   if (!trfBuf)
     return false;
-  const RefTracePt srcPts[4] = {
-      {0.0f, 0.0f, 95.0f, 43.4795, -3.7955},
-      {400.0f, 14.5f, 128.0f, 43.4810, -3.7960},
-      {900.0f, 33.2f, 84.0f, 43.4800, -3.7990},
-      {1450.0f, 54.8f, 112.0f, 43.4795, -3.7955}};
+  const RefTracePt srcPts[4] = {{0.0f, 0.0f, 95.0f, 43.4795, -3.7955},
+                                {400.0f, 14.5f, 128.0f, 43.4810, -3.7960},
+                                {900.0f, 33.2f, 84.0f, 43.4800, -3.7990},
+                                {1450.0f, 54.8f, 112.0f, 43.4795, -3.7955}};
   const size_t encN = hud_pure::encodePersistedTrackRef(
       srcPts, 4, 1450.0f, 54.8f, false, trfBuf, 256);
   RefTracePt decPts[6] = {};
@@ -28816,7 +30241,71 @@ __attribute__((noinline)) static bool testTrackFusionAndTimingSelfTest() {
                                                decCnt, decLen, decSec);
   }
   free(trfBuf);
-  return trfOk;
+  if (!trfOk)
+    return false;
+
+  // 5. GNSS adequacy progress & hysteresis check
+  const auto aOff = hud_pure::evalGnssAdequacyProgress(false, false, 0, 0, 9.9f,
+                                                       99.0f, false);
+  const auto aSearch =
+      hud_pure::evalGnssAdequacyProgress(true, false, 5, 0, 9.9f, 50.0f, false);
+  const auto aOk =
+      hud_pure::evalGnssAdequacyProgress(true, true, 12, 8, 1.4f, 1.8f, false);
+  const auto aHold =
+      hud_pure::evalGnssAdequacyProgress(true, true, 8, 5, 2.5f, 4.5f, true);
+  const auto aDrop =
+      hud_pure::evalGnssAdequacyProgress(true, true, 8, 5, 3.0f, 4.5f, true);
+  if (!(aOff.progress == 0.0f && !aOff.adequate && !aSearch.adequate &&
+        aSearch.progress >= 0.08f && aOk.adequate && aOk.progress == 1.0f &&
+        aHold.adequate && !aDrop.adequate)) {
+    return false;
+  }
+
+  // 6. Week-rollover-safe UBX iTOW + nano delta & interpolated GNSS lap timing
+  if (hud_pure::ubxITowNanoDeltaNs(10100U, 100012000L, 10200U, 200015000L) !=
+      100003000LL) {
+    return false;
+  }
+  if (hud_pure::ubxITowNanoDeltaNs(10900U, 900010000L, 11000U, -200000L) !=
+      99790000LL) {
+    return false;
+  }
+  if (hud_pure::ubxITowNanoDeltaNs(604799950U, 950120000L, 50U, 50220000L) !=
+      100100000LL) {
+    return false;
+  }
+  if (hud_pure::ubxITowNanoDeltaNs(50U, 50220000L, 604799950U, 950120000L) !=
+      -100100000LL) {
+    return false;
+  }
+  hud_pure::UbxMonotonicClock clk;
+  double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0, t4 = 0.0, t5 = 0.0, t6 = 0.0,
+         t7 = 0.0;
+  clk.stepEpoch(604790000U, 0L, t0);
+  clk.stepEpoch(604790100U, 100000000L, t1); // lapStart @ frac=0.4 -> 0.04s
+  clk.stepEpoch(604799950U, 950000000L, t2);
+  clk.stepEpoch(50U, 50000000L, t3);         // S1 @ frac=0.5 (rollover!) -> 10.00s
+  clk.stepEpoch(10000U, 0L, t4);
+  clk.stepEpoch(10100U, 100000000L, t5);     // S2 @ frac=0.25 -> 20.025s
+  clk.stepEpoch(20000U, 0L, t6);
+  clk.stepEpoch(20100U, 100000000L, t7);     // S/F @ frac=0.6 -> 30.06s
+  const hud_pure::GateLine2D gSf =
+      hud_pure::makePerpGateFromPoint(43.4795, -3.7955, 0.0f, 10.0f);
+  float gT = 0.0f, gF = 0.0f;
+  if (!hud_pure::checkGateCrossing2D(43.47946, -3.7955, 0.0f, 43.47956, -3.7955,
+                                     0.1f, gSf, gT, gF, 0.0f)) {
+    return false;
+  }
+  const double lapStart = hud_pure::interpEpochTimeDouble(t0, t1, gF);
+  const double s1Cross = hud_pure::interpEpochTimeDouble(t2, t3, 0.5f);
+  const double s2Cross = hud_pure::interpEpochTimeDouble(t4, t5, 0.25f);
+  const double sfCross = hud_pure::interpEpochTimeDouble(t6, t7, 0.6f);
+  const double lapDur = sfCross - lapStart;
+  const double s1Dur = s1Cross - lapStart;
+  const double s2Dur = s2Cross - s1Cross;
+  const double s3Dur = sfCross - s2Cross;
+  return (fabs(lapDur - 30.02) < 1e-4) &&
+         (fabs((s1Dur + s2Dur + s3Dur) - lapDur) < 1e-6);
 }
 
 __attribute__((noinline)) static bool runPureMathSelfTest() {
@@ -29423,7 +30912,7 @@ __attribute__((noinline)) static void handleSerialStressCmd() {
     bool hc = s_hillClimbMode, demo = false, logOpen = false, menuO = false,
          pitO = false, gpsDbg = false, vbus = false;
     uint32_t logRows = 0, fsUsedKb = 0, fsTotKb = 0;
-    float battV = 0.0f;
+    float battV = 0.0f, pcbC = 25.0f, battC = 25.0f, coreC = 25.0f;
     uint16_t wdt = 0, bo = 0, pan = 0, hw = 0;
     if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
       runSt = (uint8_t)S.runState;
@@ -29436,6 +30925,9 @@ __attribute__((noinline)) static void handleSerialStressCmd() {
       logRows = TelemetryLogger::instance().loggedRows();
       battV = S.battV;
       battPct = S.battPct;
+      pcbC = isfinite(S.pcbTempC) ? S.pcbTempC : 0.0f;
+      battC = isfinite(S.battTempC) ? S.battTempC : 0.0f;
+      coreC = isfinite(S.amoledTempC) ? S.amoledTempC : 0.0f;
       vbus = S.vbusPresent;
       fsUsedKb = S.fsUsedKb;
       fsTotKb = S.fsTotalKb;
@@ -29456,7 +30948,9 @@ __attribute__((noinline)) static void handleSerialStressCmd() {
         "\"stage\":%u,\"freeType\":%u,\"hc\":%d,\"demo\":%d,\"logOpen\":%d,"
         "\"logRows\":%lu,\"logRate\":%u,\"logErr\":%u,\"sStg\":%u,\"uStg\":%u,"
         "\"txUs\":%lu,\"cmpUs\":%lu,\"teHz\":%.1f,"
-        "\"battV\":%.2f,\"battPct\":%u,\"vbus\":%d,\"trkCnt\":%u,"
+        "\"battV\":%.2f,\"battPct\":%u,\"vbus\":%d,"
+        "\"pcbC\":%.1f,\"battC\":%.1f,\"coreC\":%.1f,"
+        "\"trkCnt\":%u,"
         "\"recceN\":%u,\"fsUsedKb\":%lu,\"fsTotKb\":%lu,\"menuOpen\":%d,"
         "\"pitOpen\":%d,\"gpsDbg\":%d,\"ledDriver\":\"%s\","
         "\"ledOk\":%d,\"ledInitErr\":%d,\"ledTxErr\":%d,\"ledTxCnt\":%lu}\n",
@@ -29476,13 +30970,76 @@ __attribute__((noinline)) static void handleSerialStressCmd() {
         (unsigned)HudUsbDrive::instance().rebuildStage(),
         (unsigned long)disp.lastTxUs(), (unsigned long)disp.lastCmpUs(),
         (double)disp.teHz(), (double)battV, (unsigned)battPct, vbus ? 1 : 0,
+        (double)pcbC, (double)battC, (double)coreC,
         (unsigned)TrackSessionManager::instance().trackCount(),
         (unsigned)RecceEngine::instance().getNoteCount(),
         (unsigned long)fsUsedKb, (unsigned long)fsTotKb, menuO ? 1 : 0,
         pitO ? 1 : 0, gpsDbg ? 1 : 0,
-        HUD_LED_DRIVER_HD107S ? "HD107S" : "WS2812B",
-        ledBus.isReady() ? 1 : 0, ledBus.lastInitErr(), ledBus.lastTxErr(),
+        HUD_LED_DRIVER_HD107S ? "HD107S" : "WS2812B", ledBus.isReady() ? 1 : 0,
+        ledBus.lastInitErr(), ledBus.lastTxErr(),
         (unsigned long)ledBus.txCount());
+  } else if (strcasecmp(cmd, "CFG_DUMP") == 0) {
+    GranularCfg gc{};
+    uint16_t evMass = 1650;
+    uint8_t evProf = 0, pitSpd = 60;
+    bool colFill = true;
+    if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      gc = g_granularCfg;
+      evMass = S.evMassKg;
+      evProf = (uint8_t)S.obdEvProfile;
+      colFill = S.colorFillOn;
+      pitSpd = S.track.pitSpeedLimitKph;
+      xSemaphoreGive(xDataMutex);
+    }
+    Serial.printf(
+        "[CFG_DUMP] {\"evMassKg\":%u,\"obdEvProf\":%u,\"colorFill\":%d,"
+        "\"pitSpdOvr\":%u,\"pitSpdEff\":%u,\"lapHoldS\":%u,\"purpDltT\":%u,"
+        "\"cdLeadT\":%u,\"recSens\":%u,\"dragGH\":%u,\"dragArm\":%d,"
+        "\"aidPres\":%u,\"oilWrnC\":%u,\"ectWrnC\":%u,\"bstWrnT\":%u,"
+        "\"tpmsMinT\":%u,\"coldAlr\":%d,\"ncPop\":%d,\"ignSlpS\":%u,"
+        "\"scrTmoS\":%u,\"clapDb\":%d,\"shfBeep\":%d,\"autoPop\":%d,"
+        "\"bootVw\":%u,\"ledCapPct\":%u,\"vreg410\":%d,\"batCompMohm\":%u,"
+        "\"maxChgMa\":%u,\"gElev\":%u,\"gCno\":%u,\"gSbas\":%d,\"ekfLagMs\":%u,"
+        "\"dltLin\":%d,\"ledDlt\":%d,\"ledSideG\":%d,\"ledAid\":%d,"
+        "\"ledHaz\":%d,\"ledSpil\":%d}"
+        "\n",
+        (unsigned)evMass, (unsigned)evProf, colFill ? 1 : 0,
+        (unsigned)gc.pitSpeedOverrideKph, (unsigned)pitSpd,
+        (unsigned)gc.lapHoldDurSec, (unsigned)gc.purpleDeltaTenths,
+        (unsigned)gc.codriverLookaheadTenths, (unsigned)gc.recceCornerSens,
+        (unsigned)gc.dragLaunchGHund, gc.dragAutoArmOn ? 1 : 0,
+        (unsigned)gc.chassisAidPreset, (unsigned)gc.oilWarnC,
+        (unsigned)gc.ectWarnC, (unsigned)gc.boostWarnTenthsBar,
+        (unsigned)gc.tpmsMinTenthsBar, gc.coldAlertsOn ? 1 : 0,
+        gc.nonCritPopupsOn ? 1 : 0, (unsigned)gc.ignSleepDelaySec,
+        (unsigned)gc.screenTimeoutSec, (int)gc.micClapDbfs,
+        gc.shiftBeepOn ? 1 : 0, gc.autoPopupsOn ? 1 : 0,
+        (unsigned)gc.bootViewIdx, (unsigned)gc.ledHwCapPct,
+        gc.pmicVreg410 ? 1 : 0, (unsigned)gc.pmicBatCompMohm,
+        (unsigned)gc.pmicMaxChgMa, (unsigned)gc.gnssMinElevDeg,
+        (unsigned)gc.gnssMinCnoDb, gc.gnssSbasOn ? 1 : 0,
+        (unsigned)gc.ekfGnssLagMs, gc.deltaLedLinear ? 1 : 0,
+        gc.ledDeltaOn ? 1 : 0, gc.ledSideGOn ? 1 : 0,
+        gc.ledChassisAidOn ? 1 : 0, gc.ledHazardOn ? 1 : 0,
+        gc.ledDeltaSpillOn ? 1 : 0);
+  } else if (strcasecmp(cmd, "CFG_RESET") == 0) {
+    GranularCfg def{};
+    if (xDataMutex &&
+        xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      g_granularCfg = def;
+      S.codriverTiming = hud_granular::legacyCodriverTimingBucket(
+          g_granularCfg.codriverLookaheadTenths);
+      const TrackGateSpec trk =
+          TrackSessionManager::instance().getActiveTrack();
+      S.track.pitSpeedLimitKph = trk.pitSpeedKph;
+      ledBus.setHardwareCurrentCapPct(g_granularCfg.ledHwCapPct);
+      xSemaphoreGive(xDataMutex);
+    }
+    hud_granular::resetCfgNvs(def);
+    s_pmicCfgDirty.store(true, std::memory_order_release);
+    s_gnssCfgDirty.store(true, std::memory_order_release);
+    s_saveSettingsReq = true;
+    Serial.println("[CFG_RESET] OK");
   } else if (strcasecmp(cmd, "LED_WALK") == 0 ||
              strcasecmp(cmd, "LED_WALK 1") == 0) {
     s_ledWalkDiag = true;
@@ -29499,8 +31056,9 @@ __attribute__((noinline)) static void handleSerialStressCmd() {
     // 5-second unmistakable scope signature:
     //   PIN_LED_DATA (GPIO2) = 500 Hz square wave (1ms H / 1ms L)
     //   PIN_LED_CLK (GPIO48) = 250 Hz square wave (2ms H / 2ms L), phase-locked
-    Serial.printf("[LED_PIN_TEST] START 5s: DATA=GPIO%d (500Hz) CLK=GPIO%d (250Hz)\n",
-                  PIN_LED_DATA, PIN_LED_CLK);
+    Serial.printf(
+        "[LED_PIN_TEST] START 5s: DATA=GPIO%d (500Hz) CLK=GPIO%d (250Hz)\n",
+        PIN_LED_DATA, PIN_LED_CLK);
     ledBus.releaseBusForDiag();
     const uint32_t t0 = millis();
     uint32_t step = 0;
@@ -29518,9 +31076,11 @@ __attribute__((noinline)) static void handleSerialStressCmd() {
     Serial.printf("[LED_PIN_TEST] DONE reinit=%d err=%d\n", ok ? 1 : 0,
                   ledBus.lastInitErr());
   } else if (strcasecmp(cmd, "LED_BITBANG") == 0) {
-    // Ultra-slow 50 kHz software SPI walk across all 23 LEDs (isolates SPI2 vs PCB)
-    Serial.printf("[LED_BITBANG] START 50kHz walk 0..%u on DATA=GPIO%d CLK=GPIO%d\n",
-                  (unsigned)(TOTAL_LEDS - 1), PIN_LED_DATA, PIN_LED_CLK);
+    // Ultra-slow 50 kHz software SPI walk across all 23 LEDs (isolates SPI2 vs
+    // PCB)
+    Serial.printf(
+        "[LED_BITBANG] START 50kHz walk 0..%u on DATA=GPIO%d CLK=GPIO%d\n",
+        (unsigned)(TOTAL_LEDS - 1), PIN_LED_DATA, PIN_LED_CLK);
     ledBus.releaseBusForDiag();
     ledBus.bitbangSingleRed(-1);
     delay(150);
@@ -29541,29 +31101,35 @@ __attribute__((noinline)) static void handleSerialStressCmd() {
     Serial.println("[LED_OFF] OK");
 #endif
   } else if (strcasecmp(cmd, "THERMAL_STRESS") == 0) {
-    if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (xDataMutex &&
+        xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
       thermalStressEnsureBurnTasks();
       S.thermalStressSec = 300.0f; // hard auto-stop after 5 min
       S.menuOpen = false;
       xSemaphoreGive(xDataMutex);
-      Serial.println("[THERMAL] STRESS started: 300s max, LEDs+OLED 100%, CPU burn. THERMAL_STOP to abort");
+      Serial.println("[THERMAL] STRESS started: 300s max, LEDs+OLED 100%, CPU "
+                     "burn. THERMAL_STOP to abort");
     }
   } else if (strcasecmp(cmd, "THERMAL_STOP") == 0) {
-    if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (xDataMutex &&
+        xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
       S.thermalStressSec = 0.0f;
       xSemaphoreGive(xDataMutex);
       Serial.println("[THERMAL] STRESS stopped");
     }
   } else if (strcasecmp(cmd, "LED_DEMO") == 0) {
-    if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (xDataMutex &&
+        xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
       S.ledTestTimerSec = 20.0f;
       S.menuOpen = false;
       xSemaphoreGive(xDataMutex);
       Serial.println("[LED_DEMO] 20s 12-stage showcase started");
     }
   } else if (strcasecmp(cmd, "DEMO_TRACK") == 0) {
-    if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-      if (S.runState == STATE_RUNNING || S.runState == STATE_STAGING_COUNTDOWN) {
+    if (xDataMutex &&
+        xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      if (S.runState == STATE_RUNNING ||
+          S.runState == STATE_STAGING_COUNTDOWN) {
         stopActiveStageRunLocked(nullptr);
       }
       S.powerPhase = PHASE_RUN;
@@ -29595,8 +31161,10 @@ __attribute__((noinline)) static void handleSerialStressCmd() {
       Serial.println("[STRESS_ERR] DEMO_TRACK busy");
     }
   } else if (strcasecmp(cmd, "DEMO_DRAG") == 0) {
-    if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-      if (S.runState == STATE_RUNNING || S.runState == STATE_STAGING_COUNTDOWN) {
+    if (xDataMutex &&
+        xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      if (S.runState == STATE_RUNNING ||
+          S.runState == STATE_STAGING_COUNTDOWN) {
         stopActiveStageRunLocked(nullptr);
       }
       S.powerPhase = PHASE_RUN;
@@ -29625,8 +31193,10 @@ __attribute__((noinline)) static void handleSerialStressCmd() {
   } else if (strcasecmp(cmd, "DEMO_RALLY") == 0 ||
              strcasecmp(cmd, "DEMO_HC") == 0) {
     const bool wantHc = (strcasecmp(cmd, "DEMO_HC") == 0);
-    if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-      if (S.runState == STATE_RUNNING || S.runState == STATE_STAGING_COUNTDOWN) {
+    if (xDataMutex &&
+        xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      if (S.runState == STATE_RUNNING ||
+          S.runState == STATE_STAGING_COUNTDOWN) {
         stopActiveStageRunLocked(nullptr);
       }
       S.powerPhase = PHASE_RUN;
@@ -29696,8 +31266,10 @@ __attribute__((noinline)) static void handleSerialStressCmd() {
       Serial.println("[STRESS_ERR] UI_CYCLE busy");
     }
   } else if (strcasecmp(cmd, "STOP") == 0) {
-    if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-      if (S.runState == STATE_RUNNING || S.runState == STATE_STAGING_COUNTDOWN) {
+    if (xDataMutex &&
+        xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      if (S.runState == STATE_RUNNING ||
+          S.runState == STATE_STAGING_COUNTDOWN) {
         stopActiveStageRunLocked(nullptr);
       }
       S.demoSimOn = false;
@@ -30163,8 +31735,8 @@ void loop() {
       // Driver Handover Reminder: on boot (first PHASE_RUN) or >120s stopped in
       // pits
       const StageDef uxSt = hudResolveStage(S);
-      if (S.powerPhase == PHASE_RUN && uxSt.type == TYPE_TRACK &&
-          !S.friendsModeLocked) {
+      if (g_granularCfg.autoPopupsOn && S.powerPhase == PHASE_RUN &&
+          uxSt.type == TYPE_TRACK && !S.friendsModeLocked) {
         if (!s_handoverBootPrimed) {
           s_handoverBootPrimed = true;
           s_handoverPromptActive = true;
@@ -30187,15 +31759,15 @@ void loop() {
 
       // Automatic Pit-In Stint Summary Card (10s at <2 km/h after >=1 timed
       // lap)
-      if (S.powerPhase == PHASE_RUN && uxSt.type == TYPE_TRACK &&
-          !S.friendsModeLocked && s_pitRecapLaps > 0) {
+      if (g_granularCfg.autoPopupsOn && S.powerPhase == PHASE_RUN &&
+          uxSt.type == TYPE_TRACK && !S.friendsModeLocked &&
+          s_pitRecapLaps > 0) {
         if (S.speedKph >= 8.0f) {
           s_pitRecapOpen = false;
           s_pitRecapDismissed = false;
           s_pitRecapStillSec = 0.0f;
         } else if (S.speedKph < 2.0f && !s_pitRecapOpen &&
-                   !s_pitRecapDismissed &&
-                   !isAnyModalOverlayOpenLocked(now)) {
+                   !s_pitRecapDismissed && !isAnyModalOverlayOpenLocked(now)) {
           s_pitRecapStillSec += dtSec;
           if (s_pitRecapStillSec >= 10.0f) {
             s_pitRecapOpen = true;
@@ -30203,8 +31775,8 @@ void loop() {
           }
         }
       } else if (s_pitRecapOpen &&
-                 (S.speedKph >= 8.0f || uxSt.type != TYPE_TRACK ||
-                  S.friendsModeLocked)) {
+                 (!g_granularCfg.autoPopupsOn || S.speedKph >= 8.0f ||
+                  uxSt.type != TYPE_TRACK || S.friendsModeLocked)) {
         s_pitRecapOpen = false;
       }
     }
@@ -30249,15 +31821,25 @@ void loop() {
     runStandaloneLedBenchDiag();
   }
 #endif
-  if (haveSnap &&
-      s_renderSnap.runState != STATE_RUNNING &&
-      s_renderSnap.runState != STATE_STAGING_COUNTDOWN &&
-      s_saveSettingsReq.exchange(false, std::memory_order_acq_rel)) {
-    saveSettingsNvs();
+  if (haveSnap && s_renderSnap.runState != STATE_RUNNING &&
+      s_renderSnap.runState != STATE_STAGING_COUNTDOWN) {
+    if (s_saveGranularReq.exchange(false, std::memory_order_acq_rel)) {
+      GranularCfg snapCfg{};
+      if (xDataMutex &&
+          xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        snapCfg = g_granularCfg;
+        xSemaphoreGive(xDataMutex);
+      } else {
+        snapCfg = g_granularCfg;
+      }
+      hud_granular::saveCfgNvs(snapCfg);
+    }
+    if (s_saveSettingsReq.exchange(false, std::memory_order_acq_rel)) {
+      saveSettingsNvs();
+    }
   }
-  if (!hCore1FsBgTask &&
-      s_backupCfgFsReq.load(std::memory_order_acquire) && S.littleFsOk &&
-      S.powerPhase != PHASE_SLEEP &&
+  if (!hCore1FsBgTask && s_backupCfgFsReq.load(std::memory_order_acquire) &&
+      S.littleFsOk && S.powerPhase != PHASE_SLEEP &&
       (!haveSnap || s_renderSnap.runState == STATE_IDLE)) {
     s_backupCfgFsReq.store(false, std::memory_order_release);
     (void)saveCalibrationBackupToLittleFs(true);
@@ -30269,8 +31851,11 @@ void loop() {
         constrain(s_renderSnap.scrBrightPct, (uint8_t)5, (uint8_t)100);
     uint8_t brtVal = (uint8_t)constrain(
         (int)lroundf((float)oledPct * 255.0f / 100.0f), 13, 255);
+    const float preDimSec = max(
+        20.0f,
+        (float)constrain((int)g_granularCfg.screenTimeoutSec, 30, 300) - 10.0f);
     if (!s_renderSnap.screenTimedOut &&
-        s_renderSnap.screenIdleSec >= SCREEN_PREDIM_SEC) {
+        s_renderSnap.screenIdleSec >= preDimSec) {
       brtVal = (uint8_t)max(13, (int)brtVal / 3);
     }
     if (s_renderSnap.thermalStressSec > 0.0f)
@@ -30291,7 +31876,8 @@ void loop() {
         hasVisualKey = false;
       }
       // Standby heartbeat while screen is off: blink top-center LED (logical 4)
-      // for 250 ms every 5000 ms (soft low-power cyan, zero SPI traffic between edges).
+      // for 250 ms every 5000 ms (soft low-power cyan, zero SPI traffic between
+      // edges).
       const bool sleepPulseOn = ((frameStartMs % 5000UL) < 250UL);
       for (int i = 0; i < TOTAL_LEDS; i++) {
         leds[i] = HudRgb(0, 0, 0);

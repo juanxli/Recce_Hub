@@ -437,8 +437,7 @@ inline GateLine2D makePerpGateFromPoint(double lat, double lon,
 inline bool checkGateCrossing2D(double prevLat, double prevLon, float prevT,
                                 double curLat, double curLon, float curT,
                                 const GateLine2D &gate, float &outCrossT,
-                                float &outFrac,
-                                float extraHalfWidthM = 0.0f) {
+                                float &outFrac, float extraHalfWidthM = 0.0f) {
   if (!gate.valid || !std::isfinite(prevLat) || !std::isfinite(prevLon) ||
       !std::isfinite(curLat) || !std::isfinite(curLon) ||
       !std::isfinite(prevT) || !std::isfinite(curT) ||
@@ -465,7 +464,9 @@ inline bool checkGateCrossing2D(double prevLat, double prevLon, float prevT,
   float rx = p1x - p0x;
   float ry = p1y - p0y;
   float rlen = hypotf(rx, ry);
-  if (!std::isfinite(rlen) || rlen < 0.05f)
+  // Reject stationary jitter (<5 cm) AND multipath/EKF teleport snaps (>18 m).
+  // Even at 300 km/h (83.3 m/s) @ 10 Hz, a genuine step is only 8.3 m.
+  if (!std::isfinite(rlen) || rlen < 0.05f || rlen > 18.0f)
     return false;
 
   float sx = bx - ax;
@@ -482,7 +483,7 @@ inline bool checkGateCrossing2D(double prevLat, double prevLon, float prevT,
   const float slen = hypotf(sx, sy);
   const float extraFrac =
       (std::isfinite(extraHalfWidthM) && extraHalfWidthM > 0.0f && slen > 0.5f)
-          ? fminf(0.65f, extraHalfWidthM / slen)
+          ? fminf(0.25f, extraHalfWidthM / slen)
           : 0.0f;
   const float vPad = 0.02f + extraFrac;
 
@@ -498,7 +499,8 @@ inline bool checkGateCrossing2D(double prevLat, double prevLon, float prevT,
     float hy = (float)cos(hRad);
     float dot = (rx * hx + ry * hy) / rlen;
     // Strict forward crossing cone: within +/-60 deg of gate heading
-    // (cos(60 deg) = 0.50). Rejects backwards and perpendicular paddock crossings.
+    // (cos(60 deg) = 0.50). Rejects backwards and perpendicular paddock
+    // crossings.
     if (!std::isfinite(dot) || dot < 0.50f)
       return false;
   }
@@ -597,23 +599,27 @@ struct TrackSurfaceClass {
   bool farOffTrack = false;
 };
 
-inline TrackSurfaceClass classifyTrackSurface(bool hasShape,
-                                              float mainCenterDistM,
-                                              float mainExcessM,
-                                              bool hasPitPath, float pitDistM,
-                                              float pitWidthM,
-                                              bool pitDetectEnabled) {
+inline TrackSurfaceClass
+classifyTrackSurface(bool hasShape, float mainCenterDistM, float mainExcessM,
+                     bool hasPitPath, float pitDistM, float pitWidthM,
+                     bool pitDetectEnabled, bool wasInPit = false) {
   TrackSurfaceClass r = {};
   r.hasShape = hasShape;
   r.hasPitPath = hasPitPath;
   r.mainCenterDistM = mainCenterDistM;
   r.mainExcessM = mainExcessM;
   r.pitDistM = pitDistM;
-  r.pitHalfWidthM = fmaxf(3.5f, pitWidthM * 0.5f + 2.0f);
+  r.pitHalfWidthM = fmaxf(3.0f, pitWidthM * 0.5f + 1.0f);
   if (pitDetectEnabled && hasPitPath && std::isfinite(pitDistM) &&
       pitDistM >= 0.0f && pitDistM <= r.pitHalfWidthM) {
-    if (!hasShape || (pitDistM + 1.0f < mainCenterDistM) ||
-        mainExcessM > 1.2f) {
+    // When on track (!wasInPit), require being past the main track edge AND
+    // closer to the pit centerline so jitter or overlapping pit exits cannot
+    // steal classification from a flying lap.
+    const bool offMainForPit =
+        !hasShape || (mainExcessM > (wasInPit ? 0.2f : 1.2f));
+    const bool closerToPit =
+        !hasShape || (pitDistM + (wasInPit ? 0.5f : 1.5f) < mainCenterDistM);
+    if (offMainForPit && closerToPit) {
       r.inPitCorridor = true;
     }
   }
@@ -629,10 +635,13 @@ inline TrackSurfaceClass classifyTrackSurface(bool hasShape,
 }
 
 enum SfCrossingDecision : uint8_t {
-  SF_REJECT = 0,          // Ignore crossing (backwards, off-track, pit-only, too slow)
-  SF_START_OR_FINISH = 1, // Normal main-track S/F crossing (OUTLAP->VALID or lap end)
-  SF_PIT_INLAP_FINISH = 2,// Crossed S/F inside pit lane at end of a driven INLAP
-  SF_SHORTCUT_INVALID = 3 // Crossed S/F forward on-track after shortcutting circuit
+  SF_REJECT = 0, // Ignore crossing (backwards, off-track, pit-only, too slow)
+  SF_START_OR_FINISH =
+      1, // Normal main-track S/F crossing (OUTLAP->VALID or lap end)
+  SF_PIT_INLAP_FINISH =
+      2, // Crossed S/F inside pit lane at end of a driven INLAP
+  SF_SHORTCUT_INVALID =
+      3 // Crossed S/F forward on-track after shortcutting circuit
 };
 
 inline SfCrossingDecision evaluateStartFinishCrossing(
@@ -653,9 +662,8 @@ inline SfCrossingDecision evaluateStartFinishCrossing(
     return SF_REJECT;
   }
 
-  const float safeLenM = (std::isfinite(trackLenM) && trackLenM > 100.0f)
-                             ? trackLenM
-                             : 1500.0f;
+  const float safeLenM =
+      (std::isfinite(trackLenM) && trackLenM > 100.0f) ? trackLenM : 1500.0f;
   const float minTimedDistM = fmaxf(120.0f, 0.55f * safeLenM);
   const float minTimedSec = fmaxf(8.0f, safeLenM / 95.0f);
 
@@ -678,10 +686,9 @@ inline SfCrossingDecision evaluateStartFinishCrossing(
   //    adjacent service roads, while allowing pit-exit merges located just
   //    upstream of S/F to start Timed Lap 1 immediately).
   if (surf.hasShape) {
-    const float uncertPad =
-        (std::isfinite(posUncertM) && posUncertM > 0.0f)
-            ? fminf(2.5f, posUncertM * 0.6f)
-            : 0.0f;
+    const float uncertPad = (std::isfinite(posUncertM) && posUncertM > 0.0f)
+                                ? fminf(2.5f, posUncertM * 0.6f)
+                                : 0.0f;
     const float maxExcessM = (recentPitExit ? 6.5f : 5.0f) + uncertPad;
     if (surf.mainExcessM > maxExcessM) {
       return SF_REJECT;
@@ -1225,9 +1232,13 @@ inline void sanitizeFileSlug(const char *in, char *out, size_t outSz,
     if (isalnum(c)) {
       out[oi++] = (char)toupper(c);
       prevUnderscore = false;
-    } else if (!prevUnderscore && oi + 1 < limit) {
-      out[oi++] = '_';
-      prevUnderscore = true;
+    } else if (!prevUnderscore) {
+      if (oi + 1 < limit) {
+        out[oi++] = '_';
+        prevUnderscore = true;
+      } else {
+        break;
+      }
     }
   }
   while (oi > 0 && out[oi - 1] == '_')
@@ -1420,8 +1431,8 @@ inline uint8_t stepCreatedDriver(const uint8_t *createdIndices,
   }
   if (pos < 0)
     return createdIndices[0];
-  int next = (pos + (int)createdCount + (step >= 0 ? 1 : -1)) %
-             (int)createdCount;
+  int next =
+      (pos + (int)createdCount + (step >= 0 ? 1 : -1)) % (int)createdCount;
   return createdIndices[next];
 }
 
@@ -1676,8 +1687,8 @@ struct ImuGravityFilter {
     if (aNorm > 1e-5f) {
       float invA0 = 1.0f / aNorm;
       float axu = axG * invA0, ayu = ayG * invA0, azu = azG * invA0;
-      aCrossG = hypot3(ayu * gz - azu * gy, azu * gx - axu * gz,
-                       axu * gy - ayu * gx);
+      aCrossG =
+          hypot3(ayu * gz - azu * gy, azu * gx - axu * gz, axu * gy - ayu * gx);
     }
     float tau = 0.0f;
     if (aNorm >= 0.50f && aNorm <= 1.80f) {
@@ -2148,6 +2159,57 @@ static inline bool evaluateGnssFixHysteresis(bool prevFixOk, bool rawFixOk,
   return (hdop <= 3.8f) && (hAccM <= 12.0f);
 }
 
+struct GnssAdequacyState {
+  float progress;
+  bool adequate;
+  uint8_t litLeds;
+};
+
+static inline GnssAdequacyState
+evalGnssAdequacyProgress(bool ubloxOnline, bool gpsFixOk, uint8_t satsTracked,
+                         uint8_t satsUsed, float hdop, float hAccM,
+                         bool prevAdequate, uint8_t maxLeds = 9U) {
+  auto clampf = [](float v, float lo, float hi) -> float {
+    if (v < lo)
+      return lo;
+    if (v > hi)
+      return hi;
+    return v;
+  };
+  if (!ubloxOnline || maxLeds == 0U)
+    return {0.0f, false, 0U};
+
+  const bool hdopValid = std::isfinite(hdop) && hdop > 0.0f;
+  const bool hAccValid = std::isfinite(hAccM) && hAccM > 0.0f;
+  const bool adequate = prevAdequate
+                            ? (gpsFixOk && satsUsed >= 5U && hdopValid &&
+                               hdop <= 2.6f && hAccValid && hAccM <= 5.0f)
+                            : (gpsFixOk && satsUsed >= 6U && hdopValid &&
+                               hdop <= 2.2f && hAccValid && hAccM <= 4.0f);
+  if (adequate)
+    return {1.0f, true, maxLeds};
+
+  float progress = 0.0f;
+  if (!gpsFixOk || satsUsed < 4U) {
+    const float trkFrac = clampf((float)satsTracked / 10.0f, 0.0f, 1.0f);
+    const float usedFrac = clampf((float)satsUsed / 4.0f, 0.0f, 1.0f);
+    progress = clampf(0.08f + 0.20f * trkFrac + 0.17f * usedFrac, 0.08f, 0.45f);
+  } else {
+    const float satScore = clampf(((float)satsUsed - 3.0f) / 5.0f, 0.0f, 1.0f);
+    const float safeHdop = hdopValid ? hdop : 9.9f;
+    const float safeHAcc = hAccValid ? hAccM : 20.0f;
+    const float hdopScore = clampf((4.5f - safeHdop) / 2.5f, 0.0f, 1.0f);
+    const float accScore = clampf((10.0f - safeHAcc) / 6.5f, 0.0f, 1.0f);
+    progress = clampf(0.45f + 0.50f * (0.40f * satScore + 0.35f * hdopScore +
+                                       0.25f * accScore),
+                      0.45f, 0.95f);
+  }
+
+  const uint8_t litLeds = (uint8_t)clampf(
+      floorf(progress * (float)maxLeds + 0.5f), 1.0f, (float)maxLeds);
+  return {progress, false, litLeds};
+}
+
 // ============================================================================
 // DRAGY-STYLE VALIDATION, 1-FOOT ROLLOUT, IMU LAUNCH & INSTA360 DIRECT-LINK
 // ============================================================================
@@ -2209,6 +2271,97 @@ static inline int64_t utcToEpochMs(uint16_t year, uint8_t month, uint8_t day,
                         1000000LL;
   return (days * 86400LL + secOfDay) * 1000LL + subMs;
 }
+
+// Week-rollover-safe UBX-NAV-PVT (iTOW [ms] + nano [ns]) delta helpers.
+// In UBX-NAV-PVT, iTOW is rounded integer ms while nano (-1e9..+1e9) is the
+// full UTC fraction of second. Subtracting (iTOW % 1000)*1e6 avoids
+// double-counting milliseconds across 10 Hz / 18 Hz / 25 Hz epochs and 1 Hz wraps.
+static constexpr int64_t kGpsWeekMs = 604800000LL;
+static constexpr int64_t kGpsHalfWeekMs = 302400000LL;
+
+static inline int64_t ubxSubMsResidualNs(uint32_t iTowMs, int32_t nano) {
+  if (nano < -1000000000L || nano > 1000000000L)
+    return 0;
+  const int64_t itowSubSecNs = (int64_t)(iTowMs % 1000U) * 1000000LL;
+  int64_t diffNs = (int64_t)nano - itowSubSecNs;
+  if (diffNs > 500000000LL)
+    diffNs -= 1000000000LL;
+  else if (diffNs < -500000000LL)
+    diffNs += 1000000000LL;
+  if (diffNs >= -1000000LL && diffNs <= 1000000LL)
+    return diffNs;
+  if (nano >= -500000L && nano <= 500000L)
+    return (int64_t)nano;
+  return 0;
+}
+
+static inline int64_t ubxITowNanoDeltaNs(uint32_t prevITowMs, int32_t prevNano,
+                                         uint32_t curITowMs, int32_t curNano) {
+  int64_t dMs = (int64_t)curITowMs - (int64_t)prevITowMs;
+  if (dMs < -kGpsHalfWeekMs)
+    dMs += kGpsWeekMs;
+  else if (dMs > kGpsHalfWeekMs)
+    dMs -= kGpsWeekMs;
+  const int64_t prevRemNs = ubxSubMsResidualNs(prevITowMs, prevNano);
+  const int64_t curRemNs = ubxSubMsResidualNs(curITowMs, curNano);
+  return dMs * 1000000LL + (curRemNs - prevRemNs);
+}
+
+static inline double ubxITowNanoDeltaSec(uint32_t prevITowMs, int32_t prevNano,
+                                         uint32_t curITowMs, int32_t curNano) {
+  return (double)ubxITowNanoDeltaNs(prevITowMs, prevNano, curITowMs, curNano) *
+         1e-9;
+}
+
+static inline double interpEpochTimeDouble(double prevEpochSec,
+                                           double curEpochSec, float frac) {
+  if (!std::isfinite(prevEpochSec))
+    return std::isfinite(curEpochSec) ? curEpochSec : 0.0;
+  if (!std::isfinite(curEpochSec))
+    return prevEpochSec;
+  const float f = std::isfinite(frac)
+                      ? ((frac < 0.0f) ? 0.0f : ((frac > 1.0f) ? 1.0f : frac))
+                      : 0.0f;
+  return prevEpochSec + (double)f * (curEpochSec - prevEpochSec);
+}
+
+struct UbxMonotonicClock {
+  bool initialized = false;
+  uint32_t lastITowMs = 0;
+  int32_t lastNano = 0;
+  int64_t monoNs = 0;
+
+  void reset() {
+    initialized = false;
+    lastITowMs = 0;
+    lastNano = 0;
+    monoNs = 0;
+  }
+
+  double stepEpoch(uint32_t iTowMs, int32_t nano, double &outMonoSec) {
+    if (!initialized) {
+      initialized = true;
+      lastITowMs = iTowMs;
+      lastNano = nano;
+      monoNs = 0;
+      outMonoSec = 0.0;
+      return 0.0;
+    }
+    const int64_t dNs = ubxITowNanoDeltaNs(lastITowMs, lastNano, iTowMs, nano);
+    lastITowMs = iTowMs;
+    lastNano = nano;
+    if (dNs > 0 && dNs <= 3600000000000LL) {
+      monoNs += dNs;
+      outMonoSec = (double)monoNs * 1e-9;
+      return (double)dNs * 1e-9;
+    }
+    outMonoSec = (double)monoNs * 1e-9;
+    return 0.0;
+  }
+
+  double monoSec() const { return (double)monoNs * 1e-9; }
+  int64_t monoUs() const { return monoNs / 1000LL; }
+};
 
 static inline bool pbWriteVarint(uint8_t *buf, size_t cap, size_t &pos,
                                  uint64_t val) {
@@ -2391,8 +2544,13 @@ struct VelocityFusionFilter {
 
   void updateStationaryZupt(float gnssSpdKph, float imuDynG, float yawRateDps,
                             float dtSec, float longG = 0.0f) {
+    const bool wasLatched = (stationarySec >= 0.40f);
     if (!std::isfinite(longG) || fabsf(longG) >= 0.08f) {
       stationarySec = 0.0f;
+      if (wasLatched) {
+        p00 = fmaxf(p00, 1.0f);
+        consecutiveRejects = 0;
+      }
       return;
     }
     const float dt = clampf(dtSec, 0.0005f, 0.05f);
@@ -2404,6 +2562,10 @@ struct VelocityFusionFilter {
       }
     } else {
       stationarySec = 0.0f;
+      if (wasLatched) {
+        p00 = fmaxf(p00, 1.0f);
+        consecutiveRejects = 0;
+      }
     }
   }
 
@@ -2643,6 +2805,8 @@ struct TrackPoseFusion2D {
     float posE = 0.0f;
     float posN = 0.0f;
     float headingDeg = 0.0f;
+    float turnDps = 0.0f;
+    float latG = 0.0f;
   };
 
   bool initialized = false;
@@ -2670,7 +2834,8 @@ struct TrackPoseFusion2D {
   float lastCompassTurnDps = 0.0f;
   float lastKinematicLatG = 0.0f;
 
-  // Multi-epoch yaw-sign calibration window (survives 10-25 Hz epoch boundaries)
+  // Multi-epoch yaw-sign calibration window (survives 10-25 Hz epoch
+  // boundaries)
   float calStartHeadDeg = 0.0f;
   bool hasCalStartHead = false;
   float calAccumRawYawDeg = 0.0f;
@@ -2787,6 +2952,8 @@ struct TrackPoseFusion2D {
     e.posE = posE;
     e.posN = posN;
     e.headingDeg = headingDeg;
+    e.turnDps = lastCompassTurnDps;
+    e.latG = lastKinematicLatG;
     histHead = (uint8_t)((histHead + 1U) % HIST_CAP);
     if (histCount < HIST_CAP)
       histCount++;
@@ -2838,8 +3005,8 @@ struct TrackPoseFusion2D {
       if (speedMps < 0.25f && fabsf(rawYawRateDps) < 2.2f &&
           fabsf(lastKinematicLatG) < 0.06f) {
         const float aZro = 1.0f - expf(-dt / 1.8f);
-        gyroBiasDps = clampf(
-            gyroBiasDps + (rawYawRateDps - gyroBiasDps) * aZro, -3.0f, 3.0f);
+        gyroBiasDps = clampf(gyroBiasDps + (rawYawRateDps - gyroBiasDps) * aZro,
+                             -3.0f, 3.0f);
       }
 
       // 200 Hz centripetal latG vs yaw-rate polarity cross-check:
@@ -2893,7 +3060,8 @@ struct TrackPoseFusion2D {
       headVarDeg2 =
           clampf(headVarDeg2 + (qHeadDps * qHeadDps) * dt, 0.5f, 32400.0f);
       const float headStdRad = sqrtf(headVarDeg2) * (float)kDegToRad;
-      const float qSpdMps = imuOnline ? (0.35f + 0.03f * spd) : (1.5f + 0.12f * spd);
+      const float qSpdMps =
+          imuOnline ? (0.35f + 0.03f * spd) : (1.5f + 0.12f * spd);
       const float stepCrossErr = ds * fminf(1.0f, headStdRad);
       posVarM2 = clampf(posVarM2 + (qSpdMps * qSpdMps) * dt +
                             stepCrossErr * stepCrossErr,
@@ -2909,16 +3077,20 @@ struct TrackPoseFusion2D {
   }
 
   void lookupPoseAtLag(float lagSec, float &outE, float &outN,
-                       float &outHeadDeg) const {
+                       float &outHeadDeg, float *outTurnDps = nullptr,
+                       float *outLatG = nullptr) const {
     outE = posE;
     outN = posN;
     outHeadDeg = headingDeg;
+    if (outTurnDps)
+      *outTurnDps = lastCompassTurnDps;
+    if (outLatG)
+      *outLatG = lastKinematicLatG;
     if (histCount == 0 || lagSec <= 0.001f)
       return;
     const float targetT = clockSec - lagSec;
     // Walk backward from newest to oldest in ring buffer
-    const uint8_t newestIdx =
-        (uint8_t)((histHead + HIST_CAP - 1U) % HIST_CAP);
+    const uint8_t newestIdx = (uint8_t)((histHead + HIST_CAP - 1U) % HIST_CAP);
     uint8_t newerIdx = newestIdx;
     for (uint8_t step = 1; step < histCount; step++) {
       const uint8_t olderIdx =
@@ -2936,6 +3108,13 @@ struct TrackPoseFusion2D {
         const float dH =
             wrap180(hist[newerIdx].headingDeg - hist[olderIdx].headingDeg);
         outHeadDeg = wrap360(hist[olderIdx].headingDeg + frac * dH);
+        if (outTurnDps)
+          *outTurnDps =
+              hist[olderIdx].turnDps +
+              frac * (hist[newerIdx].turnDps - hist[olderIdx].turnDps);
+        if (outLatG)
+          *outLatG = hist[olderIdx].latG +
+                     frac * (hist[newerIdx].latG - hist[olderIdx].latG);
         return;
       }
       newerIdx = olderIdx;
@@ -2946,6 +3125,10 @@ struct TrackPoseFusion2D {
     outE = hist[oldestIdx].posE;
     outN = hist[oldestIdx].posN;
     outHeadDeg = hist[oldestIdx].headingDeg;
+    if (outTurnDps)
+      *outTurnDps = hist[oldestIdx].turnDps;
+    if (outLatG)
+      *outLatG = hist[oldestIdx].latG;
   }
 
   // Called on every valid 10-25 Hz GNSS PVT epoch with latency compensation,
@@ -2959,8 +3142,7 @@ struct TrackPoseFusion2D {
       return false;
     const float safeHAcc =
         (std::isfinite(hAccM) && hAccM > 0.05f) ? hAccM : 2.0f;
-    const float safeHdop =
-        (std::isfinite(hdop) && hdop > 0.1f) ? hdop : 1.5f;
+    const float safeHdop = (std::isfinite(hdop) && hdop > 0.1f) ? hdop : 1.5f;
     const float cleanHead =
         std::isfinite(measHeadDeg) ? wrap360(measHeadDeg) : headingDeg;
 
@@ -3031,8 +3213,10 @@ struct TrackPoseFusion2D {
             // Immediately realign heading if initial yawSign guess was flipped
             const float fixH = wrap180(cleanHead - headingDeg);
             headingDeg = wrap360(headingDeg + fixH);
+            lastCompassTurnDps = -lastCompassTurnDps;
             for (uint8_t i = 0; i < histCount; i++) {
               hist[i].headingDeg = wrap360(hist[i].headingDeg + fixH);
+              hist[i].turnDps = -hist[i].turnDps;
             }
           }
           calStartHeadDeg = cleanHead;
@@ -3056,7 +3240,9 @@ struct TrackPoseFusion2D {
     const float effLag =
         (measSpeedMps >= 2.5f) ? clampf(gnssLagSec, 0.0f, 0.25f) : 0.0f;
     float predE = posE, predN = posN, predH = headingDeg;
-    lookupPoseAtLag(effLag, predE, predN, predH);
+    float predTurnDps = lastCompassTurnDps;
+    float predLatG = lastKinematicLatG;
+    lookupPoseAtLag(effLag, predE, predN, predH, &predTurnDps, &predLatG);
 
     const float errE = measE - predE;
     const float errN = measN - predN;
@@ -3072,16 +3258,15 @@ struct TrackPoseFusion2D {
     const float eAlong = errE * tE + errN * tN;
     const float eCross = errE * nE + errN * nN;
 
-    const float absTurn = fabsf(lastCompassTurnDps);
-    const bool isTurning =
-        (absTurn >= 7.0f) || (fabsf(lastKinematicLatG) >= 0.22f);
+    const float absTurn = fabsf(predTurnDps);
+    const bool isTurning = (absTurn >= 7.0f) || (fabsf(predLatG) >= 0.22f);
     // Outward tangent drift: right turn (+turnDps) drifts left (-eCross),
     // left turn (-turnDps) drifts right (+eCross) => turnDps * eCross < 0.
     const bool isOutwardDrift =
-        (absTurn >= 8.0f) && ((lastCompassTurnDps * eCross) < 0.0f);
+        (absTurn >= 8.0f) && ((predTurnDps * eCross) < 0.0f);
     const float errH = wrap180(cleanHead - predH);
     const bool gnssHeadLagging =
-        (absTurn >= 8.0f) && ((lastCompassTurnDps * errH) < -3.5f);
+        (absTurn >= 8.0f) && ((predTurnDps * errH) < -3.5f);
 
     const bool degradedGnss = (safeHdop > 2.4f || safeHAcc > 3.5f);
     const uint8_t maxRejects = degradedGnss ? 45U : 3U;
@@ -3162,20 +3347,17 @@ struct TrackPoseFusion2D {
     float sigAlong = baseSigmaM;
     float sigCross = baseSigmaM * 0.85f;
     if (isTurning) {
-      sigAlong =
-          baseSigmaM * (1.0f + 0.022f * fmaxf(0.0f, absTurn - 7.0f));
+      sigAlong = baseSigmaM * (1.0f + 0.022f * fmaxf(0.0f, absTurn - 7.0f));
       if (isOutwardDrift &&
           (gnssHeadLagging || safeHdop > 1.55f || absTurn >= 18.0f)) {
         const float lagMult = gnssHeadLagging ? 2.1f : 1.0f;
         sigCross = baseSigmaM * (1.75f + 0.065f * absTurn) * lagMult;
       } else {
-        sigCross =
-            baseSigmaM * (1.0f + 0.014f * fmaxf(0.0f, absTurn - 10.0f));
+        sigCross = baseSigmaM * (1.0f + 0.014f * fmaxf(0.0f, absTurn - 10.0f));
       }
     }
 
-    const float effP =
-        fmaxf(posVarM2, isTurning ? 0.36f : 0.60f);
+    const float effP = fmaxf(posVarM2, isTurning ? 0.36f : 0.60f);
     const float kAlong =
         clampf(effP / (effP + sigAlong * sigAlong), 0.015f, 0.65f);
     const float kCross =
@@ -3191,15 +3373,13 @@ struct TrackPoseFusion2D {
       hist[i].posE += dE;
       hist[i].posN += dN;
     }
-    posVarM2 =
-        clampf((1.0f - 0.5f * (kAlong + kCross)) * effP, 0.18f, 400.0f);
+    posVarM2 = clampf((1.0f - 0.5f * (kAlong + kCross)) * effP, 0.18f, 400.0f);
 
     if (measSpeedMps >= 3.5f && safeHAcc <= 4.5f && safeHdop <= 2.8f) {
       float kHead = 0.0f;
       if (!isTurning) {
-        kHead = clampf(
-            0.38f / (1.0f + 0.45f * fmaxf(0.0f, safeHdop - 1.0f)), 0.12f,
-            0.42f);
+        kHead = clampf(0.38f / (1.0f + 0.45f * fmaxf(0.0f, safeHdop - 1.0f)),
+                       0.12f, 0.42f);
         if (fabsf(errH) > 40.0f && safeHdop <= 2.2f) {
           kHead = 0.65f;
         } else if (yawSignLocked && safeHdop <= 1.8f && safeHAcc <= 2.5f &&
@@ -3214,9 +3394,8 @@ struct TrackPoseFusion2D {
         // the entry straight during a corner!
         kHead = 0.015f;
       } else {
-        kHead = clampf(
-            0.075f / (1.0f + 0.50f * fmaxf(0.0f, safeHdop - 1.1f)), 0.02f,
-            0.08f);
+        kHead = clampf(0.075f / (1.0f + 0.50f * fmaxf(0.0f, safeHdop - 1.1f)),
+                       0.02f, 0.08f);
       }
       const float dH = kHead * errH;
       headingDeg = wrap360(headingDeg + dH);
@@ -3357,19 +3536,24 @@ static inline size_t buildUbxMgaIniTimeUtc(uint16_t year, uint8_t month,
 static constexpr float STAGE_GHOST_STEP_M = 25.0f;
 static constexpr uint16_t MAX_STAGE_GHOST_BINS = 800; // 20 km @ 25 m resolution
 
-static inline float codriverLeadMeters(float speedMps, uint8_t timingMode) {
+static inline float codriverLeadMetersSec(float speedMps, float leadSec) {
   const float v = (speedMps > 8.0f) ? speedMps : 8.0f;
-  float leadSec = 2.8f; // NORMAL
-  if (timingMode == 0)
-    leadSec = 3.5f; // EARLY
-  else if (timingMode >= 2)
-    leadSec = 2.1f; // LATE
-  float m = v * leadSec;
+  const float s = clampf(leadSec, 1.5f, 4.5f);
+  float m = v * s;
   if (m < 55.0f)
     m = 55.0f;
   if (m > 280.0f)
     m = 280.0f;
   return m;
+}
+
+static inline float codriverLeadMeters(float speedMps, uint8_t timingMode) {
+  float leadSec = 2.8f; // NORMAL
+  if (timingMode == 0)
+    leadSec = 3.5f; // EARLY
+  else if (timingMode >= 2)
+    leadSec = 2.1f; // LATE
+  return codriverLeadMetersSec(speedMps, leadSec);
 }
 
 static inline bool syncStageDistToGpsNote(float curDistM, double curLat,
@@ -3602,14 +3786,14 @@ static constexpr uint16_t MAX_PERSISTED_REF_PTS = 320U;
 
 #pragma pack(push, 1)
 struct PersistedTrackRefHdr {
-  char magic[4];     // "TRF1"
-  uint8_t version;   // 1
-  uint8_t reverseDir;// 0 = forward, 1 = reverse
-  uint16_t count;    // 2..MAX_PERSISTED_REF_PTS
-  float lapLenM;     // > 10m
-  float lapTimeSec;  // > 2s
-  uint32_t crc32;    // CRC32 over bytes [0..15] + payload records
-  uint32_t reserved; // 0
+  char magic[4];      // "TRF1"
+  uint8_t version;    // 1
+  uint8_t reverseDir; // 0 = forward, 1 = reverse
+  uint16_t count;     // 2..MAX_PERSISTED_REF_PTS
+  float lapLenM;      // > 10m
+  float lapTimeSec;   // > 2s
+  uint32_t crc32;     // CRC32 over bytes [0..15] + payload records
+  uint32_t reserved;  // 0
 };
 
 struct PersistedTrackRefRec {
@@ -3664,8 +3848,7 @@ inline size_t downsampleRefTrace(const RefTracePt *src, size_t srcCount,
 
   const float dStart = src[0].distM;
   const float dEnd = src[srcCount - 1U].distM;
-  if (!std::isfinite(dStart) || !std::isfinite(dEnd) ||
-      dEnd <= dStart + 1.0f) {
+  if (!std::isfinite(dStart) || !std::isfinite(dEnd) || dEnd <= dStart + 1.0f) {
     return 0U;
   }
 
@@ -3709,11 +3892,10 @@ inline size_t encodePersistedTrackRef(const RefTracePt *pts, size_t count,
       !std::isfinite(lapTimeSec) || lapLenM < 10.0f || lapTimeSec < 2.0f) {
     return 0U;
   }
-  const size_t maxRecs =
-      (outCap > sizeof(PersistedTrackRefHdr))
-          ? ((outCap - sizeof(PersistedTrackRefHdr)) /
-             sizeof(PersistedTrackRefRec))
-          : 0U;
+  const size_t maxRecs = (outCap > sizeof(PersistedTrackRefHdr))
+                             ? ((outCap - sizeof(PersistedTrackRefHdr)) /
+                                sizeof(PersistedTrackRefRec))
+                             : 0U;
   const size_t cap = (maxRecs > MAX_PERSISTED_REF_PTS)
                          ? (size_t)MAX_PERSISTED_REF_PTS
                          : maxRecs;
@@ -3778,8 +3960,8 @@ inline size_t encodePersistedTrackRef(const RefTracePt *pts, size_t count,
       }
       if (pick == 0U || pick >= count - 1U)
         continue;
-      if (!std::isfinite(pts[pick].distM) || !std::isfinite(pts[pick].timeSec) ||
-          pts[pick].timeSec < 0.0f)
+      if (!std::isfinite(pts[pick].distM) ||
+          !std::isfinite(pts[pick].timeSec) || pts[pick].timeSec < 0.0f)
         continue;
       if (pts[pick].distM <= lastWrittenDist + 0.05f)
         continue;
@@ -3817,14 +3999,14 @@ inline size_t encodePersistedTrackRef(const RefTracePt *pts, size_t count,
 }
 
 inline bool decodePersistedTrackRef(const uint8_t *buf, size_t len,
-                                    bool expectedReverseDir,
-                                    RefTracePt *outPts, size_t maxPts,
-                                    size_t &outCount, float &outLapLenM,
-                                    float &outLapTimeSec) {
+                                    bool expectedReverseDir, RefTracePt *outPts,
+                                    size_t maxPts, size_t &outCount,
+                                    float &outLapLenM, float &outLapTimeSec) {
   outCount = 0U;
   outLapLenM = 0.0f;
   outLapTimeSec = 0.0f;
-  if (!buf || !outPts || len < sizeof(PersistedTrackRefHdr) + 2U * sizeof(PersistedTrackRefRec) ||
+  if (!buf || !outPts ||
+      len < sizeof(PersistedTrackRefHdr) + 2U * sizeof(PersistedTrackRefRec) ||
       maxPts < 2U) {
     return false;
   }
@@ -3840,14 +4022,13 @@ inline bool decodePersistedTrackRef(const uint8_t *buf, size_t len,
       (size_t)hdr.count > maxPts) {
     return false;
   }
-  const size_t expectedLen =
-      sizeof(PersistedTrackRefHdr) +
-      (size_t)hdr.count * sizeof(PersistedTrackRefRec);
+  const size_t expectedLen = sizeof(PersistedTrackRefHdr) +
+                             (size_t)hdr.count * sizeof(PersistedTrackRefRec);
   if (len != expectedLen)
     return false;
   if (!std::isfinite(hdr.lapLenM) || !std::isfinite(hdr.lapTimeSec) ||
-      hdr.lapLenM < 10.0f || hdr.lapLenM > 100000.0f ||
-      hdr.lapTimeSec < 2.0f || hdr.lapTimeSec > 7200.0f) {
+      hdr.lapLenM < 10.0f || hdr.lapLenM > 100000.0f || hdr.lapTimeSec < 2.0f ||
+      hdr.lapTimeSec > 7200.0f) {
     return false;
   }
 
@@ -3873,8 +4054,10 @@ inline bool decodePersistedTrackRef(const uint8_t *buf, size_t len,
     outPts[i].distM = r.distM;
     outPts[i].timeSec = r.timeSec;
     outPts[i].speedKph = r.speedKph;
-    outPts[i].lat = (r.latE7 != 0 || r.lonE7 != 0) ? ((double)r.latE7 * 1e-7) : 0.0;
-    outPts[i].lon = (r.latE7 != 0 || r.lonE7 != 0) ? ((double)r.lonE7 * 1e-7) : 0.0;
+    outPts[i].lat =
+        (r.latE7 != 0 || r.lonE7 != 0) ? ((double)r.latE7 * 1e-7) : 0.0;
+    outPts[i].lon =
+        (r.latE7 != 0 || r.lonE7 != 0) ? ((double)r.lonE7 * 1e-7) : 0.0;
   }
   outCount = (size_t)hdr.count;
   outLapLenM = hdr.lapLenM;

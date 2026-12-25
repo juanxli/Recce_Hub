@@ -74,12 +74,18 @@ public:
   }
 
   void setBrightness(uint8_t b) { brightness_ = b; }
-  // Thermal-stress only: lifts the 65% cap (and HD107S mA limiter). Never set
-  // in normal modes.
+  void setHardwareCurrentCapPct(uint8_t pct) {
+    uint8_t c = (uint8_t)constrain((int)pct, 30, 100);
+    if (c != capPct_) {
+      capPct_ = c;
+      hasLastSent_ = false;
+    }
+  }
+  uint8_t hardwareCurrentCapPct() const { return capPct_; }
   void setUncapped(bool v) {
     if (v != uncapped_) {
       uncapped_ = v;
-      hasLastSent_ = false; // force re-send with new scaling
+      hasLastSent_ = false;
     }
   }
 
@@ -137,14 +143,13 @@ public:
     if (!waitLatch())
       return;
 
+    const uint8_t hwCap255 =
+        (uint8_t)constrain(((int)capPct_ * 255 + 50) / 100, 76, 255);
     const uint8_t effBrt =
         (brightness_ > 0U)
             ? (uint8_t)max<uint16_t>(
-                  1U,
-                  ((uint16_t)brightness_ *
-                       (uncapped_ ? 255U : (uint16_t)kMaxHardwareBrightness) +
-                   127U) /
-                      255U)
+                  1U, ((uint16_t)brightness_ * (uint16_t)hwCap255 + 127U) /
+                          255U)
             : 0U;
     const uint16_t scale = (effBrt > 0U) ? ((uint16_t)effBrt + 1U) : 0U;
     uint32_t idx = 0;
@@ -194,6 +199,7 @@ private:
   HudRgb *leds_ = nullptr;
   uint16_t count_ = TOTAL_LEDS;
   uint8_t brightness_ = 255;
+  uint8_t capPct_ = 65;
   bool uncapped_ = false;
   bool initialized_ = false;
   bool txInFlight_ = false;
@@ -289,12 +295,18 @@ public:
   }
 
   void setBrightness(uint8_t b) { brightness_ = b; }
-  // Thermal-stress only: lifts the 65% cap (and HD107S mA limiter). Never set
-  // in normal modes.
+  void setHardwareCurrentCapPct(uint8_t pct) {
+    uint8_t c = (uint8_t)constrain((int)pct, 30, 100);
+    if (c != capPct_) {
+      capPct_ = c;
+      hasLastSent_ = false;
+    }
+  }
+  uint8_t hardwareCurrentCapPct() const { return capPct_; }
   void setUncapped(bool v) {
     if (v != uncapped_) {
       uncapped_ = v;
-      hasLastSent_ = false; // force re-send with new scaling
+      hasLastSent_ = false;
     }
   }
 
@@ -348,17 +360,18 @@ public:
       return;
     }
 
-    // Split 8-bit master brightness (capped at 65% + 350mA thermal budget)
-    // across HD107S's 5-bit global current register (1..20) plus fine 8-bit RGB
-    // scaling.
+    // Split 8-bit master brightness (capped by configurable capPct_ 30..100%)
+    // across HD107S's 5-bit global current register plus fine 8-bit RGB scaling.
+    const uint8_t hwCap255 =
+        (uint8_t)constrain(((int)capPct_ * 255 + 50) / 100, 76, 255);
+    const uint8_t maxGlobal5 =
+        (uint8_t)constrain(((int)capPct_ * 31 + 50) / 100, 9, 31);
+    const uint32_t maxFrameMa = ((uint32_t)capPct_ * 540U) / 100U;
     uint8_t effBrt =
         (brightness_ > 0U)
             ? (uint8_t)max<uint16_t>(
-                  1U,
-                  ((uint16_t)brightness_ *
-                       (uncapped_ ? 255U : (uint16_t)kMaxHardwareBrightness) +
-                   127U) /
-                      255U)
+                  1U, ((uint16_t)brightness_ * (uint16_t)hwCap255 + 127U) /
+                          255U)
             : 0U;
     if (effBrt > 0U) {
       uint32_t sumCh = 0;
@@ -369,10 +382,9 @@ public:
       if (sumCh > 0U) {
         constexpr uint32_t kQuiescentMa = 18U; // ~0.8 mA/IC * 23 LEDs
         const uint32_t ledMa = (sumCh * (uint32_t)effBrt * 16U) / 65025U;
-        if (!uncapped_ && ledMa + kQuiescentMa > kMaxFrameMa && ledMa > 0U) {
-          const uint32_t budgetMa = (kMaxFrameMa > kQuiescentMa)
-                                        ? (kMaxFrameMa - kQuiescentMa)
-                                        : 100U;
+        if (ledMa + kQuiescentMa > maxFrameMa && ledMa > 0U) {
+          const uint32_t budgetMa =
+              (maxFrameMa > kQuiescentMa) ? (maxFrameMa - kQuiescentMa) : 100U;
           effBrt =
               (uint8_t)max<uint32_t>(1U, ((uint32_t)effBrt * budgetMa) / ledMa);
         }
@@ -382,7 +394,7 @@ public:
     uint16_t fineScale = 0;
     if (effBrt > 0U) {
       global5 = (uint8_t)max<uint16_t>(
-          1U, min<uint16_t>(uncapped_ ? 31U : 20U,
+          1U, min<uint16_t>((uint16_t)maxGlobal5,
                             ((uint16_t)effBrt * 31U + 127U) / 255U));
       if (global5 >= 2U) {
         // Use HD107S analog constant-current DAC (pure DC on 0/255 channels,
@@ -502,6 +514,7 @@ private:
   uint8_t dataPin_ = PIN_LED_DATA;
   uint8_t clkPin_ = PIN_LED_CLK;
   uint8_t brightness_ = 255;
+  uint8_t capPct_ = 65;
   bool uncapped_ = false;
   bool initialized_ = false;
   bool busInit_ = false;

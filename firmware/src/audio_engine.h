@@ -1299,17 +1299,21 @@ private:
       S.micDbFs = db;
       portEXIT_CRITICAL(&hudFastMux());
 
+      const int8_t clapCfgDb = g_granularCfg.micClapDbfs;
+      const bool clapEn = (clapCfgDb < 0);
+      const float clapThreshDb =
+          clapEn ? (float)clapCfgDb : INMP441_CLAP_THRESH_DBFS;
       if (db < -22.0f) {
         if (micQuietFrames_ < 1000)
           micQuietFrames_++;
-      } else if (db < INMP441_CLAP_THRESH_DBFS) {
+      } else if (clapEn && db < clapThreshDb) {
         if (micQuietFrames_ > 0)
           micQuietFrames_--;
       }
 
       uint32_t now = millis();
-      if (!floatingOrUnplugged && S.powerPhase != PHASE_SLEEP &&
-          micQuietFrames_ >= 10 && db >= INMP441_CLAP_THRESH_DBFS &&
+      if (clapEn && !floatingOrUnplugged && S.powerPhase != PHASE_SLEEP &&
+          micQuietFrames_ >= 10 && db >= clapThreshDb &&
           (now - micLastCooldownMs_) >= 650) {
         micQuietFrames_ = 0;
         micLastCooldownMs_ = now;

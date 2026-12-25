@@ -975,9 +975,11 @@ public:
     // Menger Curvature on ~12m chord triplets (P1 @ -24m, P2 @ -12m, P3 @ 0m)
     float signedK = 0.0f;
     if (findMengerCurvature(signedK)) {
+      const float kScale =
+          hud_granular::recceCornerCurvatureScale(g_granularCfg.recceCornerSens);
       float radiusM =
           (fabsf(signedK) > 1e-5f) ? (1.0f / fabsf(signedK)) : 9999.0f;
-      bool cornerActive = (radiusM < 280.0f);
+      bool cornerActive = (radiusM < (280.0f / kScale));
       int8_t dirSign =
           (signedK >= 0.0f)
               ? 1
@@ -1005,7 +1007,8 @@ public:
         if (speedKph < cornerMinKph_)
           cornerMinKph_ = speedKph;
 
-        bool signFlip = (dirSign != cornerSign_ && radiusM < 200.0f);
+        bool signFlip =
+            (dirSign != cornerSign_ && radiusM < (200.0f / kScale));
         if (!cornerActive || signFlip) {
           finalizeCorner(distM);
           if (signFlip) {
@@ -2459,12 +2462,15 @@ public:
                    : (hasFn
                           ? (isEs ? "META FIJADA" : "FINISH FLAG LOCKED")
                           : (isEs ? "FIJAR META AQUÍ" : "SET FINISH AT GPS")));
-      const char *cdTxt =
+      const float cdSec =
+          (float)constrain((int)g_granularCfg.codriverLookaheadTenths, 15, 45) *
+          0.1f;
+      const char *cdTag =
           (st.codriverTiming == 0)
-              ? (isEs ? "TEMPRANO 3.5s" : "EARLY 3.5s")
-              : ((st.codriverTiming >= 2) ? (isEs ? "TARDE 2.1s" : "LATE 2.1s")
-                                          : "NORMAL 2.8s");
-      snprintf(sub6, sizeof(sub6), "%s", cdTxt);
+              ? (isEs ? "TEMP." : "EARLY")
+              : ((st.codriverTiming >= 2) ? (isEs ? "TARDE" : "LATE")
+                                          : "NORM");
+      snprintf(sub6, sizeof(sub6), "%.1fs (%s)", (double)cdSec, cdTag);
       snprintf(
           sub7, sizeof(sub7), "%s",
           clearArmed
@@ -3685,9 +3691,11 @@ public:
 
     // 5. Hysteresis segmentation + merge consecutive same-sign bends (< 22 m
     // gap)
-    static constexpr float K_ENTER = 1.0f / 280.0f;
-    static constexpr float K_EXIT = 1.0f / 420.0f;
-    static constexpr float K_FLIP = 1.0f / 240.0f;
+    const float kSensScale =
+        hud_granular::recceCornerCurvatureScale(g_granularCfg.recceCornerSens);
+    const float K_ENTER = (1.0f / 280.0f) * kSensScale;
+    const float K_EXIT = (1.0f / 420.0f) * kSensScale;
+    const float K_FLIP = (1.0f / 240.0f) * kSensScale;
     static constexpr size_t MAX_SEGS = 512;
     Seg *segs = (Seg *)allocBuf(MAX_SEGS * sizeof(Seg));
     if (!segs) {
