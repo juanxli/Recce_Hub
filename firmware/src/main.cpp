@@ -1325,7 +1325,7 @@ static void initSy6970Safe(bool tmpPresent) {
     const uint16_t userCapMa =
         constrain(g_granularCfg.pmicMaxChgMa, (uint16_t)512U, (uint16_t)2048U);
     uint16_t initMa =
-        min<uint16_t>(userCapMa, tmpPresent ? BMS_MAX_CHARGE_MA : 2048U);
+        min<uint16_t>(userCapMa, tmpPresent ? BMS_MAX_CHARGE_MA : 1024U);
     enforceSy6970InputLimit3250Locked();
     setSy6970FastChargeMa(initMa);
     amoled.SY.enableCharge();
@@ -1398,7 +1398,7 @@ static ThermalChargePlan calcThermalChargeTargetMa(bool tmpPresent, float battC,
   if (safePcbC < 3.0f)
     return {min<uint16_t>(userCapMa, 512U), true, false};
   if (safePcbC < 42.0f && safeCoreC < 52.0f)
-    return {userCapMa, false, false};
+    return {min<uint16_t>(userCapMa, 1024U), false, false};
   return {min<uint16_t>(userCapMa, 768U), true, false};
 }
 
@@ -3373,6 +3373,17 @@ void enterDeepSleep() {
   esp_task_wdt_deinit();
 
   saveSettingsNvs();
+  if (s_saveGranularReq.exchange(false, std::memory_order_acq_rel)) {
+    GranularCfg snapCfg{};
+    if (xDataMutex &&
+        xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      snapCfg = g_granularCfg;
+      xSemaphoreGive(xDataMutex);
+    } else {
+      snapCfg = g_granularCfg;
+    }
+    hud_granular::saveCfgNvs(snapCfg);
+  }
   s_backupCfgFsReq.store(false, std::memory_order_release);
   (void)saveCalibrationBackupToLittleFs(false);
   saveBattNvs();
@@ -7517,7 +7528,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
                S.runState == STATE_IDLE && !S.recce.active && !wantDrag25 &&
                !wantMovingDyn);
 
-          if (s_gnssCfgDirty.exchange(false, std::memory_order_acq_rel)) {
+          if (S.runState == STATE_IDLE && S.speedKph < 2.0f &&
+              s_gnssCfgDirty.exchange(false, std::memory_order_acq_rel)) {
             if (!curGnssAcq1Mode) {
               (void)configureUbloxM10Constellations(
                   80, curGnss18HzMode || curGnssDrag25Mode, VAL_LAYER_RAM);
@@ -20565,6 +20577,17 @@ static void enterFirmwareUpdateBootloader() {
 
   TelemetryLogger::instance().closeFile();
   TrackSessionManager::instance().flushSyncBeforeSleep();
+  if (s_saveGranularReq.exchange(false, std::memory_order_acq_rel)) {
+    GranularCfg snapCfg{};
+    if (xDataMutex &&
+        xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      snapCfg = g_granularCfg;
+      xSemaphoreGive(xDataMutex);
+    } else {
+      snapCfg = g_granularCfg;
+    }
+    hud_granular::saveCfgNvs(snapCfg);
+  }
   if (s_saveSettingsReq.exchange(false, std::memory_order_acq_rel)) {
     saveSettingsNvs();
   }
@@ -25233,10 +25256,17 @@ void executeShortTap(uint8_t btnIdx) {
               hud_granular::cycleGnssElevDeg(g_granularCfg.gnssMinElevDeg);
           s_gnssCfgDirty.store(true, std::memory_order_release);
           s_saveGranularReq = true;
+          const bool gnssDeferred =
+              !(S.runState == STATE_IDLE && S.speedKph < 2.0f);
           char msg[28];
-          snprintf(msg, sizeof(msg), "GNSS MIN ELEV: %u deg",
-                   (unsigned)g_granularCfg.gnssMinElevDeg);
-          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          if (gnssDeferred) {
+            snprintf(msg, sizeof(msg), "APPLIES WHEN STOPPED");
+          } else {
+            snprintf(msg, sizeof(msg), "GNSS MIN ELEV: %u deg",
+                     (unsigned)g_granularCfg.gnssMinElevDeg);
+          }
+          showHudToast(msg, hudCol(gnssDeferred ? COLOR_AMBER : COLOR_CYAN),
+                       950);
           break;
         }
         case SYS_IDX_GNSS_CNO: {
@@ -25244,21 +25274,37 @@ void executeShortTap(uint8_t btnIdx) {
               hud_granular::cycleGnssCnoDb(g_granularCfg.gnssMinCnoDb);
           s_gnssCfgDirty.store(true, std::memory_order_release);
           s_saveGranularReq = true;
+          const bool gnssDeferred =
+              !(S.runState == STATE_IDLE && S.speedKph < 2.0f);
           char msg[28];
-          snprintf(msg, sizeof(msg), "GNSS MIN C/N0: %u dB-Hz",
-                   (unsigned)g_granularCfg.gnssMinCnoDb);
-          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          if (gnssDeferred) {
+            snprintf(msg, sizeof(msg), "APPLIES WHEN STOPPED");
+          } else {
+            snprintf(msg, sizeof(msg), "GNSS MIN C/N0: %u dB-Hz",
+                     (unsigned)g_granularCfg.gnssMinCnoDb);
+          }
+          showHudToast(msg, hudCol(gnssDeferred ? COLOR_AMBER : COLOR_CYAN),
+                       950);
           break;
         }
-        case SYS_IDX_GNSS_SBAS:
+        case SYS_IDX_GNSS_SBAS: {
           g_granularCfg.gnssSbasOn = !g_granularCfg.gnssSbasOn;
           s_gnssCfgDirty.store(true, std::memory_order_release);
           s_saveGranularReq = true;
+          const bool gnssDeferred =
+              !(S.runState == STATE_IDLE && S.speedKph < 2.0f);
           showHudToast(
-              g_granularCfg.gnssSbasOn ? "GNSS SBAS: ON" : "GNSS SBAS: OFF",
-              hudCol(g_granularCfg.gnssSbasOn ? COLOR_EMERALD : COLOR_AMBER),
+              gnssDeferred
+                  ? "APPLIES WHEN STOPPED"
+                  : (g_granularCfg.gnssSbasOn ? "GNSS SBAS: ON"
+                                              : "GNSS SBAS: OFF"),
+              hudCol(gnssDeferred
+                         ? COLOR_AMBER
+                         : (g_granularCfg.gnssSbasOn ? COLOR_EMERALD
+                                                     : COLOR_AMBER)),
               950);
           break;
+        }
         case SYS_IDX_EKF_LAG: {
           g_granularCfg.ekfGnssLagMs =
               hud_granular::cycleEkfLagMs(g_granularCfg.ekfGnssLagMs);
@@ -31821,8 +31867,9 @@ void loop() {
     runStandaloneLedBenchDiag();
   }
 #endif
-  if (haveSnap && s_renderSnap.runState != STATE_RUNNING &&
-      s_renderSnap.runState != STATE_STAGING_COUNTDOWN) {
+  if (haveSnap && s_renderSnap.runState != STATE_STAGING_COUNTDOWN &&
+      (s_renderSnap.runState != STATE_RUNNING ||
+       s_renderSnap.speedKph < 5.0f)) {
     if (s_saveGranularReq.exchange(false, std::memory_order_acq_rel)) {
       GranularCfg snapCfg{};
       if (xDataMutex &&
@@ -31834,6 +31881,9 @@ void loop() {
       }
       hud_granular::saveCfgNvs(snapCfg);
     }
+  }
+  if (haveSnap && s_renderSnap.runState != STATE_RUNNING &&
+      s_renderSnap.runState != STATE_STAGING_COUNTDOWN) {
     if (s_saveSettingsReq.exchange(false, std::memory_order_acq_rel)) {
       saveSettingsNvs();
     }

@@ -2304,6 +2304,7 @@ private:
   float onTrackSec_ = 0.0f;
   float onTrackDistM_ = 0.0f;
   float pitCorridorSec_ = 0.0f;
+  float pitCorridorRecentSec_ = 0.0f;
   float pitExitClearSec_ = 0.0f;
   bool pitExitArmedForSf_ = false;
   float pitExitArmedDistM_ = 0.0f;
@@ -2362,17 +2363,26 @@ private:
     if (!S.pitLaneDetectOn) {
       S.track.inPitLane = false;
       pitCorridorSec_ = 0.0f;
+      pitCorridorRecentSec_ = 0.0f;
       pitExitClearSec_ = 0.0f;
       pitExitArmedForSf_ = false;
       pitExitArmedDistM_ = 0.0f;
     } else {
-      const bool pitQualityOk = trackLimSettled &&
-                                (hAccM <= 0.0f || hAccM <= 3.5f) &&
-                                (hdop <= 0.0f || hdop <= 2.4f);
+      if (surf.inPitCorridor) {
+        pitCorridorRecentSec_ = 10.0f;
+      } else if (pitCorridorRecentSec_ > 0.0f) {
+        pitCorridorRecentSec_ = max(0.0f, pitCorridorRecentSec_ - segDt);
+      }
       const float pitLimKph = (S.track.pitSpeedLimitKph > 0)
                                   ? (float)S.track.pitSpeedLimitKph
                                   : 60.0f;
       const float pitEntryMaxKph = max(85.0f, pitLimKph + 25.0f);
+      const bool pitLowSpeed = (speedKph <= pitLimKph + 15.0f);
+      const float maxPitHAccM = pitLowSpeed ? 5.0f : 3.5f;
+      const float maxPitHdop = pitLowSpeed ? 4.5f : 2.4f;
+      const bool pitQualityOk = trackLimSettled &&
+                                (hAccM <= 0.0f || hAccM <= maxPitHAccM) &&
+                                (hdop <= 0.0f || hdop <= maxPitHdop);
 
       bool pitGateHandled = false;
       if (pitGateCooldownSec_ <= 0.0f &&
@@ -2413,7 +2423,10 @@ private:
           showHudToast(S.uiLang == LANG_ES ? "ENTRADA BOX · INLAP"
                                            : "PIT IN · INLAP",
                        COLOR_CYAN, 1600);
-        } else if (S.track.inPitLane && effPitOut.valid &&
+        } else if ((S.track.inPitLane ||
+                    (pitCorridorRecentSec_ > 0.0f &&
+                     speedKph <= pitEntryMaxKph)) &&
+                   effPitOut.valid &&
                    hud_pure::checkGateCrossing2D(
                        prevLat, prevLon, prevT, curLat, curLon, curT, effPitOut,
                        pitCrossT, pitFrac, 2.0f)) {
@@ -2421,6 +2434,7 @@ private:
           S.track.inPitLane = false;
           pitGateCooldownSec_ = 4.0f;
           pitCorridorSec_ = 0.0f;
+          pitCorridorRecentSec_ = 0.0f;
           pitExitClearSec_ = 0.0f;
           pitExitArmedForSf_ = true;
           pitExitArmedDistM_ = 0.0f;
