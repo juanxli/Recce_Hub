@@ -314,98 +314,107 @@ enum MenuTab : uint8_t {
 };
 static constexpr uint8_t MENU_TAB_COUNT = 4;
 
-// TAB_VEHICLE (28 items: Page 0 = 0..5, Page 1 = 6..13, Page 2 = 14..19, Page 3
-// = 20..27)
-static constexpr uint8_t VEH_ITEM_COUNT = 28;
+// TAB_STAGES ("DRIVE"): 0..STAGE_COUNT-1 = stages, STAGE_COUNT = Track Map,
+// DRV_IDX_FIRST..DRV_ITEM_COUNT-1 = scrollable Track/Pit & Rally/Drag rules
+static constexpr uint8_t DRV_IDX_FIRST = 4; // STAGE_COUNT (3) + 1
+static constexpr uint8_t DRV_IDX_STINT = 4;
+static constexpr uint8_t DRV_IDX_TRACK_LIMITS = 5;
+static constexpr uint8_t DRV_IDX_PIT_LANE = 6;
+static constexpr uint8_t DRV_IDX_PIT_SPEED = 7;
+static constexpr uint8_t DRV_IDX_FRIENDS = 8;
+static constexpr uint8_t DRV_IDX_AUTO_POPUPS = 9;
+static constexpr uint8_t DRV_IDX_CODRIVER_LEAD = 10; // slider: 1.5..4.5 s
+static constexpr uint8_t DRV_IDX_RECCE_SENS = 11;
+static constexpr uint8_t DRV_IDX_FLYING_START = 12;
+static constexpr uint8_t DRV_IDX_DRAG_TREE = 13;
+static constexpr uint8_t DRV_IDX_DRAG_ROLLOUT = 14;
+static constexpr uint8_t DRV_IDX_DRAG_LAUNCH_G = 15;
+static constexpr uint8_t DRV_IDX_DRAG_AUTO_ARM = 16;
+static constexpr uint8_t DRV_ITEM_COUNT = 17;
+
+// TAB_VEHICLE ("CAR"): Vertically scrollable Powertrain | Chassis | Alerts
+static constexpr uint8_t VEH_ITEM_COUNT = 20;
 static constexpr uint8_t VEH_IDX_DATA_SRC = 0;
 static constexpr uint8_t VEH_IDX_MODE = 1;
 static constexpr uint8_t VEH_IDX_DRV_KW_RPM =
     2; // slider: EV Max Drive kW or ICE Redline RPM
 static constexpr uint8_t VEH_IDX_REG_KW_SHF =
     3; // slider: EV Max Regen kW or ICE Shift Start %
-static constexpr uint8_t VEH_IDX_G_RANGE = 4; // G-Meter Range (1.0..3.0 G)
-static constexpr uint8_t VEH_IDX_DELTA_SCALE =
-    5; // Delta Scale (AUTO / 0.5..5.0s)
-static constexpr uint8_t VEH_IDX_EV_PRESET = 6;  // EV Preset (or CUSTOM)
-static constexpr uint8_t VEH_IDX_EV_REGEN_G = 7; // EV Max Regen G (0.15..0.50G)
-static constexpr uint8_t VEH_IDX_TREE_STINT = 8; // Drag Tree / Track Stint
-static constexpr uint8_t VEH_IDX_TRACK_LIMITS = 9;
-static constexpr uint8_t VEH_IDX_PIT_LANE = 10;
-static constexpr uint8_t VEH_IDX_FRIENDS = 11;
-static constexpr uint8_t VEH_IDX_UNITS = 12;
-static constexpr uint8_t VEH_IDX_MOUNT_POS = 13;
-static constexpr uint8_t VEH_IDX_OBD_EV_PROF = 14;
-static constexpr uint8_t VEH_IDX_PIT_SPEED = 15;
-static constexpr uint8_t VEH_IDX_EV_MASS = 16; // slider: 800..3000 kg (25 kg)
-static constexpr uint8_t VEH_IDX_CODRIVER_LEAD =
-    17; // slider: 1.5..4.5 s (0.2 s)
-static constexpr uint8_t VEH_IDX_RECCE_SENS = 18;
-static constexpr uint8_t VEH_IDX_CHASSIS_AID = 19;
-static constexpr uint8_t VEH_IDX_DRAG_LAUNCH_G = 20;
-static constexpr uint8_t VEH_IDX_DRAG_AUTO_ARM = 21;
-static constexpr uint8_t VEH_IDX_OIL_WARN = 22;
-static constexpr uint8_t VEH_IDX_ECT_WARN = 23;
-static constexpr uint8_t VEH_IDX_BOOST_WARN = 24;
-static constexpr uint8_t VEH_IDX_TPMS_WARN = 25;
-static constexpr uint8_t VEH_IDX_COLD_ALERTS = 26;
-static constexpr uint8_t VEH_IDX_NONCRIT_POP = 27;
+static constexpr uint8_t VEH_IDX_SHIFT_LIGHTS = 4; // ICE shift lights toggle
+static constexpr uint8_t VEH_IDX_SHIFT_BEEP = 5;   // ICE redline beep toggle
+static constexpr uint8_t VEH_IDX_EV_PRESET = 6;    // EV Preset (or CUSTOM)
+static constexpr uint8_t VEH_IDX_OBD_EV_PROF = 7;  // EV OBD CAN profile
+static constexpr uint8_t VEH_IDX_MOUNT_POS = 8;
+static constexpr uint8_t VEH_IDX_IMU_CAL = 9;      // IMU 3-Pose Cal shortcut
+static constexpr uint8_t VEH_IDX_G_RANGE = 10;     // G-Meter Range (1.0..3.0 G)
+static constexpr uint8_t VEH_IDX_CHASSIS_AID = 11; // Chassis Aid G preset
+static constexpr uint8_t VEH_IDX_EV_MASS = 12;     // slider: 800..3000 kg
+static constexpr uint8_t VEH_IDX_EV_REGEN_G = 13;  // EV Max Regen G (0.15..0.50G)
+static constexpr uint8_t VEH_IDX_OIL_WARN = 14;
+static constexpr uint8_t VEH_IDX_ECT_WARN = 15;
+static constexpr uint8_t VEH_IDX_BOOST_WARN = 16;
+static constexpr uint8_t VEH_IDX_TPMS_WARN = 17;
+static constexpr uint8_t VEH_IDX_COLD_ALERTS = 18;
+static constexpr uint8_t VEH_IDX_NONCRIT_POP = 19;
 
-// TAB_HUD (24 items: Page 0 = 0..4, Page 1 = 5..9, Page 2 = 10..17, Page 3
-// = 18..23)
-static constexpr uint8_t HUD_ITEM_COUNT = 24;
+// TAB_HUD ("HUD"): Vertically scrollable Display | LEDs | Audio | Delta
+static constexpr uint8_t HUD_ITEM_COUNT = 26;
 static constexpr uint8_t HUD_IDX_OLED_BRT = 0; // slider
-static constexpr uint8_t HUD_IDX_LED_BRT = 1;  // slider
-static constexpr uint8_t HUD_IDX_VOLUME = 2;   // slider
-static constexpr uint8_t HUD_IDX_AUDIO_MODE = 3;
-static constexpr uint8_t HUD_IDX_NIGHT_STAGE = 4;
-static constexpr uint8_t HUD_IDX_SIDE_LED = 5;
-static constexpr uint8_t HUD_IDX_DELTA_LED = 6;
-static constexpr uint8_t HUD_IDX_SCR_SLEEP = 7;
-static constexpr uint8_t HUD_IDX_LANG = 8;
-static constexpr uint8_t HUD_IDX_DEBUG_BAR = 9;
-static constexpr uint8_t HUD_IDX_COLOR_FILL = 10;
-static constexpr uint8_t HUD_IDX_BOOT_VIEW = 11;
-static constexpr uint8_t HUD_IDX_LAP_HOLD = 12;
-static constexpr uint8_t HUD_IDX_PURPLE_DELTA = 13;
-static constexpr uint8_t HUD_IDX_SCR_TIMEOUT = 14;
-static constexpr uint8_t HUD_IDX_SHIFT_BEEP = 15;
-static constexpr uint8_t HUD_IDX_MIC_CLAP = 16;
-static constexpr uint8_t HUD_IDX_AUTO_POPUPS = 17;
-static constexpr uint8_t HUD_IDX_DELTA_CURVE = 18;
-static constexpr uint8_t HUD_IDX_LED_DELTA = 19;
-static constexpr uint8_t HUD_IDX_LED_SIDE_G = 20;
-static constexpr uint8_t HUD_IDX_LED_CHASSIS = 21;
-static constexpr uint8_t HUD_IDX_LED_HAZARD = 22;
-static constexpr uint8_t HUD_IDX_LED_SPILL = 23;
+static constexpr uint8_t HUD_IDX_NIGHT_STAGE = 1;
+static constexpr uint8_t HUD_IDX_BOOT_VIEW = 2;
+static constexpr uint8_t HUD_IDX_SCR_SLEEP = 3;
+static constexpr uint8_t HUD_IDX_SCR_TIMEOUT = 4;
+static constexpr uint8_t HUD_IDX_UNITS = 5;
+static constexpr uint8_t HUD_IDX_LANG = 6;
+static constexpr uint8_t HUD_IDX_LED_BRT = 7; // slider
+static constexpr uint8_t HUD_IDX_SIDE_LED = 8;
+static constexpr uint8_t HUD_IDX_DELTA_LED = 9;
+static constexpr uint8_t HUD_IDX_LED_DELTA = 10;
+static constexpr uint8_t HUD_IDX_LED_SIDE_G = 11;
+static constexpr uint8_t HUD_IDX_LED_CHASSIS = 12;
+static constexpr uint8_t HUD_IDX_LED_HAZARD = 13;
+static constexpr uint8_t HUD_IDX_VOLUME = 14; // slider
+static constexpr uint8_t HUD_IDX_AUDIO_MODE = 15;
+static constexpr uint8_t HUD_IDX_SHIFT_BEEP = 16;
+static constexpr uint8_t HUD_IDX_MIC_CLAP = 17;
+static constexpr uint8_t HUD_IDX_AUDIO_TEST = 18; // with live Mic VU bar
+static constexpr uint8_t HUD_IDX_DELTA_SCALE = 19;
+static constexpr uint8_t HUD_IDX_PURPLE_DELTA = 20;
+static constexpr uint8_t HUD_IDX_COLOR_FILL = 21;
+static constexpr uint8_t HUD_IDX_LAP_HOLD = 22;
+static constexpr uint8_t HUD_IDX_DELTA_CURVE = 23;
+static constexpr uint8_t HUD_IDX_LED_SPILL = 24;
+static constexpr uint8_t HUD_IDX_QUICK_LEGEND = 25;
 
-// TAB_SYSTEM (24 items: Page 0 = 0..6, Page 1 = 7..14, Page 2 = 15..19, Page 3
-// = 20..23)
-static constexpr uint8_t SYS_ITEM_COUNT = 24;
+// TAB_SYSTEM ("SYSTEM"): Vertically scrollable Connect | GNSS | Power | Diag
+static constexpr uint8_t SYS_ITEM_COUNT = 27;
 static constexpr uint8_t SYS_IDX_BLE = 0;
-static constexpr uint8_t SYS_IDX_GNSS_RATE = 1;
-static constexpr uint8_t SYS_IDX_GNSS_DBG = 2;
-static constexpr uint8_t SYS_IDX_IMU_CAL = 3;
-static constexpr uint8_t SYS_IDX_BATT_CHG = 4;
-static constexpr uint8_t SYS_IDX_CLEAR_FAULTS = 5;
-static constexpr uint8_t SYS_IDX_SLEEP =
-    6; // full-width red tile on Page 0 Row 3
-static constexpr uint8_t SYS_IDX_TOUCH_CAL = 7;
-static constexpr uint8_t SYS_IDX_TOUCH_RST = 8;
-static constexpr uint8_t SYS_IDX_DEMO_SIM = 9;
-static constexpr uint8_t SYS_IDX_VEH_SIM = 10;
-static constexpr uint8_t SYS_IDX_AIDS_SIM = 11;
-static constexpr uint8_t SYS_IDX_AUDIO_TEST = 12; // with live Mic VU bar
-static constexpr uint8_t SYS_IDX_SWEEP_TEST = 13;
-static constexpr uint8_t SYS_IDX_LED_TEST = 14;
-static constexpr uint8_t SYS_IDX_LED_HW_CAP = 15; // slider: 30..100%
-static constexpr uint8_t SYS_IDX_IGN_SLEEP = 16;
-static constexpr uint8_t SYS_IDX_PMIC_VREG = 17;
-static constexpr uint8_t SYS_IDX_PMIC_COMP = 18;
-static constexpr uint8_t SYS_IDX_PMIC_MAX_CHG = 19;
-static constexpr uint8_t SYS_IDX_GNSS_ELEV = 20;
-static constexpr uint8_t SYS_IDX_GNSS_CNO = 21;
-static constexpr uint8_t SYS_IDX_GNSS_SBAS = 22;
-static constexpr uint8_t SYS_IDX_EKF_LAG = 23;
+static constexpr uint8_t SYS_IDX_GNSS_DBG = 1;
+static constexpr uint8_t SYS_IDX_IMU_CAL = 2;
+static constexpr uint8_t SYS_IDX_CLEAR_FAULTS = 3;
+static constexpr uint8_t SYS_IDX_TOUCH_CAL = 4;
+static constexpr uint8_t SYS_IDX_TOUCH_RST = 5;
+static constexpr uint8_t SYS_IDX_SLEEP = 6; // full-width red tile
+static constexpr uint8_t SYS_IDX_GNSS_RATE = 7;
+static constexpr uint8_t SYS_IDX_GNSS_SBAS = 8;
+static constexpr uint8_t SYS_IDX_GNSS_ELEV = 9;
+static constexpr uint8_t SYS_IDX_GNSS_CNO = 10;
+static constexpr uint8_t SYS_IDX_EKF_LAG = 11;
+static constexpr uint8_t SYS_IDX_LED_HW_CAP = 12; // slider: 30..100%
+static constexpr uint8_t SYS_IDX_BATT_CHG = 13;
+static constexpr uint8_t SYS_IDX_IGN_SLEEP = 14;
+static constexpr uint8_t SYS_IDX_PMIC_MAX_CHG = 15;
+static constexpr uint8_t SYS_IDX_PMIC_VREG = 16;
+static constexpr uint8_t SYS_IDX_PMIC_COMP = 17;
+static constexpr uint8_t SYS_IDX_DEMO_SIM = 18;
+static constexpr uint8_t SYS_IDX_VEH_SIM = 19;
+static constexpr uint8_t SYS_IDX_AIDS_SIM = 20;
+static constexpr uint8_t SYS_IDX_SWEEP_TEST = 21;
+static constexpr uint8_t SYS_IDX_LED_TEST = 22;
+static constexpr uint8_t SYS_IDX_AUDIO_TEST = 23; // with live Mic VU bar
+static constexpr uint8_t SYS_IDX_DEBUG_BAR = 24;
+static constexpr uint8_t SYS_IDX_LAP_DEBUG = 25;
+static constexpr uint8_t SYS_IDX_SHOW_MODE = 26; // full-width Track Show Tour
 enum ScreenSleepMode : uint8_t {
   SCR_SLEEP_ON = 0,
   SCR_SLEEP_DRIVE_5K = 1,
@@ -463,6 +472,7 @@ struct CompletedLapSummary {
   float maxLonG = 0.0f;
   float avgHdop = 0.0f;
   LapFlag flag = LAP_VALID;
+  char syncCode[12] = "";
 };
 
 struct CompletedStageSummary {
@@ -865,6 +875,7 @@ struct TrackProState {
                             0}; // 0: pending, 1: green, 2: purple, 3: amber
   float bestSec[3] = {0.0f, 0.0f, 0.0f};
   float bestLapSec = 0.0f;
+  float prevLastLapSec = 0.0f;
   float overallBestLapSec = 0.0f;
   float overallBestSec[3] = {0.0f, 0.0f, 0.0f};
   char overallBestTag[4] = "---";
@@ -905,6 +916,18 @@ struct TrackProState {
   float edgeNearDistM =
       0.0f; // >=0 meters inside nearest edge; <0 off-track by |val|
   float edgeHalfSpanM = 6.5f; // half-width of closer side for bar scaling
+  // Casual Friends Track-Battle live state (Projected Rank, Auto-Rival, Overtake)
+  uint8_t activeRivalIdx = 255;
+  char activeRivalTag[4] = "---";
+  uint8_t projRankPos = 0;
+  uint8_t curRankPos = 0;
+  uint8_t totalRankedDrivers = 0;
+  int8_t projRankDelta = 0;
+  float overtakeBannerSec = 0.0f;
+  uint8_t overtakeNewPos = 0;
+  uint8_t overtakeGain = 0;
+  char overtakeBeatenTag[4] = "";
+  float overtakeMarginSec = 0.0f;
 };
 
 enum RecceTab : uint8_t {
@@ -1076,6 +1099,7 @@ struct HUDState {
   float friendsAutoMoveSec = 0.0f;
   float friendsAutoStopSec = 0.0f;
   bool friendsChaseLeader = false;
+  uint8_t deltaTargetMode = 0; // 0=OWN PB, 1=AUTO RIVAL, 2=VS P1
   uint8_t friendsOverlayTab = 0;
   uint16_t friendsStintLaps = 0;
   float friendsStintBestSec = 0.0f;
@@ -1254,6 +1278,11 @@ struct HUDState {
   bool farFromTrackDismissed = false;
   float distToTrackKm = 0.0f;
   char farFromTrackTrackKey[24] = "";
+  bool autoDetectTrackReady = false;
+  char autoDetectTrackId[20] = "";
+  char autoDetectTrackName[24] = "";
+  float autoDetectTrackDistKm = 0.0f;
+  char autoDetectDismissedId[20] = "";
   float hdop = 9.99f;
   double gpsLat = 0.0;
   double gpsLon = 0.0;
@@ -1710,3 +1739,25 @@ void hudRequestObdDtcClear();
 void hudToggleStageFlagFromRecce(bool isFinish);
 void hudCycleCodriverTimingLocked();
 void hudOnLapCompleted(const CompletedLapSummary &lap);
+void hudTriggerLapSyncMarker(uint16_t lapNum, uint32_t crossMs,
+                             char *outCode = nullptr, size_t outCap = 0);
+void hudUpdateFsUsageCacheFromBytes(size_t totalBytes, size_t usedBytes);
+void hudRefreshLittleFsUsageCache();
+
+enum HudXferKind : uint8_t {
+  XFER_UI_NONE = 0,
+  XFER_UI_USB_RX = 1,
+  XFER_UI_USB_TX = 2,
+  XFER_UI_BLE_RX = 3,
+  XFER_UI_BLE_TX = 4,
+};
+void hudSetTransferUiProgress(uint8_t kind, const char *fileName,
+                              uint32_t bytesDone, uint32_t bytesTotal,
+                              bool saving = false,
+                              const char *detail = nullptr);
+void hudFinishTransferUi(bool ok, const char *detail = nullptr,
+                         uint32_t holdMs = 750UL);
+
+#ifndef BUILD_TAG
+#define BUILD_TAG __DATE__
+#endif

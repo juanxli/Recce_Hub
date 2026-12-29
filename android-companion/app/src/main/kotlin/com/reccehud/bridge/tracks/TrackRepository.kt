@@ -15,6 +15,8 @@ data class TrackGatePoint(
 data class TrackDefinition(
   val id: String,
   val name: String,
+  val group: String = "",
+  val layout: String = "",
   val series: List<String> = emptyList(),
   val lengthKm: Double = 0.0,
   val targetLapSec: Double = 0.0,
@@ -37,6 +39,8 @@ data class TrackDefinition(
     append('{')
     append("\"id\":").append(MiniJson.quote(id))
     append(",\"name\":").append(MiniJson.quote(name))
+    if (group.isNotBlank()) append(",\"group\":").append(MiniJson.quote(group))
+    if (layout.isNotBlank()) append(",\"layout\":").append(MiniJson.quote(layout))
     append(",\"reverse\":").append(reverse)
     append(",\"type\":").append(MiniJson.quote(if (isStage) "stage" else "track"))
     append(",\"custom\":").append(isCustom)
@@ -76,8 +80,8 @@ data class TrackDefinition(
         append(",\"pit_path\":[")
         pitPath.forEachIndexed { idx, (lat, lon) ->
           if (idx > 0) append(',')
-          append('[').append(String.format(Locale.US, "%.5f", lat))
-          append(',').append(String.format(Locale.US, "%.5f", lon)).append(']')
+          append('[').append(String.format(Locale.US, "%.6f", lat))
+          append(',').append(String.format(Locale.US, "%.6f", lon)).append(']')
         }
         append(']')
       }
@@ -302,6 +306,8 @@ object TrackRepository {
   private fun parseTrackMap(obj: Map<*, *>, forceCustom: Boolean = false): TrackDefinition? {
     val id = obj.str("id").orEmpty().trim()
     val name = obj.str("name").orEmpty().ifEmpty { id }.trim()
+    val group = obj.str("group").orEmpty().trim()
+    val layout = obj.str("layout").orEmpty().trim()
     if (id.isEmpty() && name.isEmpty()) return null
 
     val seriesList = when (val rawSeries = obj["series"]) {
@@ -330,6 +336,8 @@ object TrackRepository {
     return TrackDefinition(
       id = id.ifEmpty { name.uppercase(Locale.US).replace(Regex("[^A-Z0-9]+"), "_").take(18) },
       name = name.ifEmpty { id },
+      group = group,
+      layout = layout,
       series = if (isCustom && seriesList.none { it.equals("CUSTOM", ignoreCase = true) }) {
         listOf("CUSTOM") + seriesList
       } else {
@@ -700,8 +708,8 @@ object TrackRepository {
       append(",\"path\":[")
       pts.forEachIndexed { idx, (lat, lon) ->
         if (idx > 0) append(',')
-        append('[').append(String.format(Locale.US, "%.5f", lat))
-        append(',').append(String.format(Locale.US, "%.5f", lon))
+        append('[').append(String.format(Locale.US, "%.6f", lat))
+        append(',').append(String.format(Locale.US, "%.6f", lon))
         if (hasRich) {
           var bestW = track.pathWidths.first()
           var bestD = Double.MAX_VALUE
@@ -737,5 +745,238 @@ object TrackRepository {
       }
     }
     return track.copy(path = emptyList(), pathWidths = emptyList()).toMapJson(false)
+  }
+
+  fun firmwareFileNameFor(track: TrackDefinition): String {
+    // Keep filename slug <= 18 chars so every variant has a unique path on both older (20-char cap)
+    // and newer (28-char cap) HUD firmware, while newer firmware also deduplicates by track id.
+    val slug = track.id.lowercase(Locale.US)
+      .replace(Regex("[^a-z0-9_-]"), "_")
+      .take(18)
+      .ifEmpty { "custom_track" }
+    return "$slug.json"
+  }
+
+  private data class PolySnap(
+    val distM: Double,
+    val lat: Double,
+    val lon: Double,
+    val wL: Double,
+    val wR: Double,
+  )
+
+  private fun signedAreaM2(pts: List<Pair<Double, Double>>): Double {
+    if (pts.size < 3) return 0.0
+    val refLat = pts[0].first
+    val refLon = pts[0].second
+    val cosL = kotlin.math.cos(Math.toRadians(refLat)).coerceAtLeast(0.1)
+    var area = 0.0
+    for (i in pts.indices) {
+      val a = pts[i]
+      val b = pts[(i + 1) % pts.size]
+      val ax = (a.second - refLon) * 111320.0 * cosL
+      val ay = (a.first - refLat) * 110540.0
+      val bx = (b.second - refLon) * 111320.0 * cosL
+      val by = (b.first - refLat) * 110540.0
+      area += ax * by - bx * ay
+    }
+    return area * 0.5
+  }
+
+  private fun angleDiffDeg(a: Double, b: Double): Double {
+    var d = ((a - b) % 360.0 + 540.0) % 360.0 - 180.0
+    if (d < 0.0) d = -d
+    return d
+  }
+
+  private fun snapToPoly(
+    lat: Double,
+    lon: Double,
+    pts: List<Pair<Double, Double>>,
+    widths: List<Pair<Double, Double>>,
+    defHalfW: Double,
+    closed: Boolean,
+  ): PolySnap {
+    if (pts.size < 2) return PolySnap(1e9, lat, lon, defHalfW, defHalfW)
+    val cosL = kotlin.math.cos(Math.toRadians(lat)).coerceAtLeast(0.1)
+    val segCnt = if (closed) pts.size else pts.size - 1
+    val hasW = widths.size == pts.size
+    var best = PolySnap(1e9, lat, lon, defHalfW, defHalfW)
+    for (i in 0 until segCnt) {
+      val j = (i + 1) % pts.size
+      val ax = (pts[i].second - lon) * 111320.0 * cosL
+      val ay = (pts[i].first - lat) * 110540.0
+      val bx = (pts[j].second - lon) * 111320.0 * cosL
+      val by = (pts[j].first - lat) * 110540.0
+      val dx = bx - ax
+      val dy = by - ay
+      val l2 = dx * dx + dy * dy
+      val t = if (l2 < 1e-4) 0.0 else (-(ax * dx + ay * dy) / l2).coerceIn(0.0, 1.0)
+      val px = ax + t * dx
+      val py = ay + t * dy
+      val d = kotlin.math.hypot(px, py)
+      if (d < best.distM) {
+        val wlA = if (hasW) widths[i].first else defHalfW
+        val wrA = if (hasW) widths[i].second else defHalfW
+        val wlB = if (hasW) widths[j].first else defHalfW
+        val wrB = if (hasW) widths[j].second else defHalfW
+        best = PolySnap(
+          distM = d,
+          lat = pts[i].first + t * (pts[j].first - pts[i].first),
+          lon = pts[i].second + t * (pts[j].second - pts[i].second),
+          wL = wlA * (1.0 - t) + wlB * t,
+          wR = wrA * (1.0 - t) + wrB * t,
+        )
+      }
+    }
+    return best
+  }
+
+  private fun round1(v: Double): Double = Math.round(v * 10.0) / 10.0
+  private fun round6(v: Double): Double = Math.round(v * 1_000_000.0) / 1_000_000.0
+
+  /**
+   * Propagates road-edge widths, centerline shifts, S/F gate, and pit lane edits from one layout
+   * to every sibling layout sharing the same Track Group (auto-mirroring reverse variants and
+   * swapping left/right widths).
+   */
+  fun applyEditsToGroup(
+    editedSource: TrackDefinition,
+    allTracks: List<TrackDefinition>,
+  ): Pair<List<TrackDefinition>, Int> {
+    val baseReplaced = if (allTracks.any { it.id == editedSource.id }) {
+      allTracks.map { if (it.id == editedSource.id) editedSource else it }
+    } else {
+      listOf(editedSource) + allTracks
+    }
+    val grp = editedSource.group.trim()
+    if (grp.isEmpty()) return baseReplaced to 0
+
+    val srcArea = signedAreaM2(editedSource.path)
+    val srcLenKm = computeTrackLengthKm(
+      editedSource.sf, editedSource.sectors, editedSource.fin, editedSource.path, editedSource.isStage,
+    )
+    val srcHasW = editedSource.pathWidths.size == editedSource.path.size && editedSource.pathWidths.isNotEmpty()
+    val srcAvgW = if (srcHasW) {
+      editedSource.pathWidths.sumOf { it.first + it.second } / editedSource.pathWidths.size
+    } else {
+      editedSource.widthM
+    }
+    val srcHalfW = round1((srcAvgW * 0.5).coerceIn(2.0, 20.0))
+    var updatedCount = 0
+
+    val outList = baseReplaced.map { sib ->
+      if (sib.id == editedSource.id || !sib.group.equals(grp, ignoreCase = true)) {
+        return@map sib
+      }
+      val sibArea = signedAreaM2(sib.path)
+      val sfCollocated = editedSource.sf != null && sib.sf != null &&
+        haversineMeters(editedSource.sf.lat, editedSource.sf.lon, sib.sf.lat, sib.sf.lon) < 35.0
+      val sfHeadingRev = sfCollocated && angleDiffDeg(editedSource.sf!!.heading, sib.sf!!.heading) > 90.0
+      val areaRev = kotlin.math.abs(srcArea) > 100.0 && kotlin.math.abs(sibArea) > 100.0 && (srcArea * sibArea) < 0.0
+      val isRev = sfHeadingRev || areaRev
+
+      var nextPath = sib.path
+      var nextWidths = sib.pathWidths
+      if (editedSource.path.size >= 3 && sib.path.size >= 3) {
+        val sibLenKm = computeTrackLengthKm(sib.sf, sib.sectors, sib.fin, sib.path, sib.isStage)
+        var nearCount = 0
+        for (p in sib.path) {
+          val sn = snapToPoly(p.first, p.second, editedSource.path, editedSource.pathWidths, srcHalfW, !editedSource.isStage)
+          if (sn.distM <= 6.0) nearCount++
+        }
+        val sharedFrac = nearCount.toDouble() / sib.path.size.toDouble()
+        val isExactTwin = kotlin.math.abs(srcLenKm - sibLenKm) <= maxOf(0.03, srcLenKm * 0.025) && sharedFrac >= 0.94
+
+        if (isExactTwin && isRev) {
+          val revPts = editedSource.path.reversed().map { round6(it.first) to round6(it.second) }
+          val revW = if (srcHasW) {
+            editedSource.pathWidths.reversed().map { round1(it.second) to round1(it.first) }
+          } else {
+            List(revPts.size) { srcHalfW to srcHalfW }
+          }
+          val sfRef = sib.sf
+          if (sfRef != null && revPts.isNotEmpty()) {
+            var bestI = 0
+            var bestD = Double.MAX_VALUE
+            revPts.forEachIndexed { idx, p ->
+              val d = haversineMeters(p.first, p.second, sfRef.lat, sfRef.lon)
+              if (d < bestD) { bestD = d; bestI = idx }
+            }
+            nextPath = revPts.drop(bestI) + revPts.take(bestI)
+            nextWidths = revW.drop(bestI) + revW.take(bestI)
+          } else {
+            nextPath = revPts
+            nextWidths = revW
+          }
+        } else {
+          val newPts = ArrayList<Pair<Double, Double>>(sib.path.size)
+          val newW = ArrayList<Pair<Double, Double>>(sib.path.size)
+          for (p in sib.path) {
+            val sn = snapToPoly(p.first, p.second, editedSource.path, editedSource.pathWidths, srcHalfW, !editedSource.isStage)
+            if (sn.distM <= 6.0) {
+              newPts.add(round6(sn.lat) to round6(sn.lon))
+              val wl = round1(if (isRev) sn.wR else sn.wL)
+              val wr = round1(if (isRev) sn.wL else sn.wR)
+              newW.add(wl to wr)
+            } else {
+              newPts.add(round6(p.first) to round6(p.second))
+              newW.add(srcHalfW to srcHalfW)
+            }
+          }
+          nextPath = newPts
+          nextWidths = newW
+        }
+      } else if (sib.path.isNotEmpty()) {
+        nextWidths = List(sib.path.size) { srcHalfW to srcHalfW }
+      }
+
+      val nextSf = if (sfCollocated && editedSource.sf != null && sib.sf != null) {
+        sib.sf.copy(
+          lat = round6(editedSource.sf.lat),
+          lon = round6(editedSource.sf.lon),
+          heading = normalizeHeadingDeg(editedSource.sf.heading + if (isRev) 180.0 else 0.0),
+          halfWidthM = editedSource.sf.halfWidthM,
+        )
+      } else {
+        sib.sf
+      }
+
+      val hasPit = editedSource.pitPath.size >= 2 || editedSource.pitIn != null || editedSource.pitOut != null
+      val flipGate: (TrackGatePoint?) -> TrackGatePoint? = { g ->
+        g?.copy(
+          lat = round6(g.lat),
+          lon = round6(g.lon),
+          heading = normalizeHeadingDeg(g.heading + 180.0),
+        )
+      }
+      val nextPitPath = if (hasPit) {
+        (if (isRev) editedSource.pitPath.reversed() else editedSource.pitPath).map { round6(it.first) to round6(it.second) }
+      } else {
+        sib.pitPath
+      }
+      val nextPitIn = if (hasPit) (if (isRev) flipGate(editedSource.pitOut) else editedSource.pitIn) else sib.pitIn
+      val nextPitOut = if (hasPit) (if (isRev) flipGate(editedSource.pitIn) else editedSource.pitOut) else sib.pitOut
+
+      val nextKm = computeTrackLengthKm(nextSf, sib.sectors, sib.fin, nextPath, sib.isStage)
+      updatedCount++
+      sib.copy(
+        sf = nextSf,
+        path = nextPath,
+        pathWidths = nextWidths,
+        lengthKm = if (nextKm > 0.0) nextKm else sib.lengthKm,
+        widthM = round1(srcAvgW.coerceIn(4.0, 40.0)),
+        offTrackM = round1((srcHalfW + 1.5).coerceIn(3.0, 45.0)),
+        pitSpeedKph = if (hasPit) editedSource.pitSpeedKph else sib.pitSpeedKph,
+        pitWidthM = if (hasPit) editedSource.pitWidthM else sib.pitWidthM,
+        pitIn = nextPitIn,
+        pitOut = nextPitOut,
+        pitPath = nextPitPath,
+        series = (sib.series + "CUSTOM").distinct(),
+        isCustom = true,
+      )
+    }
+
+    return outList to updatedCount
   }
 }

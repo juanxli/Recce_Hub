@@ -3700,10 +3700,10 @@ static inline void flipRecceMods(const char *inMods, char *outMods,
 // Friends Mode auto-start / auto-stop state machine:
 //  - Auto-starts (+1) when moving >= 22.0 km/h continuously for >= 2.5 s
 //    (resets debounce below 14.0 km/h to ignore paddock walks/crawls).
-//  - Auto-stops (-1) when stopped < 2.5 km/h continuously for >= 45 s (no lap)
-//    or >= 75 s (hasCompletedLap), resetting once speed >= 5.0 km/h.
-inline float friendsAutoStopTimeoutSec(bool hasCompletedLap) {
-  return hasCompletedLap ? 75.0f : 45.0f;
+//  - Auto-stops (-1) when stopped < 2.5 km/h continuously for >= 30 s
+//    (triggers driver swap menu), resetting once speed >= 5.0 km/h.
+inline float friendsAutoStopTimeoutSec(bool /*hasCompletedLap*/) {
+  return 30.0f;
 }
 
 inline int8_t stepFriendsAutoRun(bool friendsLocked, bool isRunning,
@@ -4063,6 +4063,376 @@ inline bool decodePersistedTrackRef(const uint8_t *buf, size_t len,
   outLapLenM = hdr.lapLenM;
   outLapTimeSec = hdr.lapTimeSec;
   return true;
+}
+
+// ============================================================================
+// THEORETICAL BEST LAP & VIDEO-SYNC LAP MARKER HELPERS
+// ============================================================================
+struct TheoreticalBestResult {
+  bool valid = false;
+  float theoreticalBestSec = 0.0f;
+  float potentialGainSec = 0.0f;
+};
+
+inline TheoreticalBestResult
+computeTheoreticalBestLap(const float *bestSectorSec, size_t sectorCount,
+                          float bestValidLapSec) {
+  TheoreticalBestResult r = {};
+  if (!bestSectorSec || sectorCount == 0U || !std::isfinite(bestValidLapSec) ||
+      bestValidLapSec <= 0.0f) {
+    return r;
+  }
+  float sum = 0.0f;
+  for (size_t i = 0; i < sectorCount; ++i) {
+    const float s = bestSectorSec[i];
+    if (!std::isfinite(s) || s <= 0.0f) {
+      return r;
+    }
+    sum += s;
+  }
+  if (!std::isfinite(sum) || sum <= 0.0f) {
+    return r;
+  }
+  r.valid = true;
+  r.theoreticalBestSec = sum;
+  const float diff = bestValidLapSec - sum;
+  r.potentialGainSec = (diff > 0.0f) ? diff : 0.0f;
+  return r;
+}
+
+inline void formatLapTimeCs(float sec, char *outBuf, size_t outCap) {
+  if (!outBuf || outCap == 0U)
+    return;
+  if (!std::isfinite(sec) || sec <= 0.0f || sec > 35999.99f) {
+    snprintf(outBuf, outCap, "--:--.--");
+    return;
+  }
+  const uint32_t totalCs = (uint32_t)llround((double)sec * 100.0);
+  const uint32_t mins = totalCs / 6000UL;
+  const uint32_t secs = (totalCs / 100UL) % 60UL;
+  const uint32_t cs = totalCs % 100UL;
+  snprintf(outBuf, outCap, "%lu:%02lu.%02lu", (unsigned long)mins,
+           (unsigned long)secs, (unsigned long)cs);
+}
+
+inline uint8_t lapSyncTagByte(uint32_t crossMs) {
+  uint32_t h = crossMs ^ 0xA5C39175UL;
+  h ^= (h >> 16);
+  h *= 0x45D9F3BUL;
+  h ^= (h >> 16);
+  return (uint8_t)(h & 0xFFU);
+}
+
+inline void formatLapSyncCode(uint16_t lapNum, uint32_t crossMs, char *outBuf,
+                              size_t outCap) {
+  if (!outBuf || outCap == 0U)
+    return;
+  const unsigned lapClamp =
+      (lapNum > 0U && lapNum <= 999U) ? (unsigned)lapNum : 1U;
+  snprintf(outBuf, outCap, "L%02u #%02X", lapClamp,
+           (unsigned)lapSyncTagByte(crossMs));
+}
+
+inline void formatStintLapSyncCode(uint16_t stintNum, uint16_t lapNum,
+                                   uint32_t crossMs, char *outBuf,
+                                   size_t outCap) {
+  if (!outBuf || outCap == 0U)
+    return;
+  const unsigned stintClamp =
+      (stintNum > 0U && stintNum <= 99U) ? (unsigned)stintNum : 1U;
+  const unsigned lapClamp =
+      (lapNum > 0U && lapNum <= 999U) ? (unsigned)lapNum : 1U;
+  snprintf(outBuf, outCap, "S%02u L%02u #%02X", stintClamp, lapClamp,
+           (unsigned)lapSyncTagByte(crossMs));
+}
+
+// ============================================================================
+// CASUAL FRIENDS TRACK-BATTLE PURE HELPERS
+// (Projected Position, Auto-Rival Selection, Overtake Detection, Driver Colors)
+// ============================================================================
+enum DeltaTargetMode : uint8_t {
+  DELTA_TGT_OWN = 0,
+  DELTA_TGT_AUTO_RIVAL = 1,
+  DELTA_TGT_LEADER = 2
+};
+
+struct ProjectedRankResult {
+  bool valid = false;
+  uint8_t projPos = 0;       // 1-based projected position (1..count)
+  uint8_t currentPos = 0;    // 1-based current rank (0 if unranked)
+  uint8_t totalRanked = 0;   // total drivers ranked (including projected self)
+  int8_t posDelta = 0;       // >0 means climbing (e.g. +2 for P4->P2)
+  uint8_t aheadDriverIdx = 255; // Friend 1 spot ahead (or slowest if unranked)
+  float aheadGapSec = 0.0f;  // Gap to aheadDriverIdx (>0 behind, <=0 ahead)
+};
+
+inline ProjectedRankResult computeProjectedRank(const float *bestLapSecs,
+                                                uint8_t count,
+                                                uint8_t activeIdx,
+                                                float predLapSec) {
+  ProjectedRankResult r = {};
+  if (!bestLapSecs || count == 0 || activeIdx >= count)
+    return r;
+
+  uint8_t ranked[32] = {};
+  const uint8_t nRanked = buildFriendsLeaderboard(bestLapSecs, count, ranked, 32);
+  for (uint8_t i = 0; i < nRanked; ++i) {
+    if (ranked[i] == activeIdx) {
+      r.currentPos = (uint8_t)(i + 1U);
+      break;
+    }
+  }
+
+  // Determine the friend 1 spot ahead on the current leaderboard
+  if (r.currentPos > 1U) {
+    r.aheadDriverIdx = ranked[r.currentPos - 2U];
+  } else if (r.currentPos == 0U && nRanked > 0U) {
+    // Unranked driver chases the closest (slowest ranked) friend first
+    r.aheadDriverIdx = ranked[nRanked - 1U];
+  } else if (r.currentPos == 1U) {
+    r.aheadDriverIdx = activeIdx;
+  }
+
+  // Count how many *other* ranked drivers are faster than predLapSec
+  if (!std::isfinite(predLapSec) || predLapSec <= 0.1f) {
+    r.totalRanked = nRanked;
+    return r;
+  }
+
+  uint8_t fasterOthers = 0U;
+  uint8_t otherRanked = 0U;
+  for (uint8_t i = 0; i < nRanked; ++i) {
+    const uint8_t d = ranked[i];
+    if (d == activeIdx)
+      continue;
+    otherRanked++;
+    if (bestLapSecs[d] < predLapSec - 0.005f) {
+      fasterOthers++;
+    }
+  }
+
+  r.valid = true;
+  r.projPos = (uint8_t)(fasterOthers + 1U);
+  r.totalRanked = (uint8_t)(otherRanked + 1U);
+  if (r.currentPos > 0U) {
+    r.posDelta = (int8_t)((int)r.currentPos - (int)r.projPos);
+  } else if (otherRanked > 0U) {
+    // First-time lap entering above the back of the grid counts as climbing
+    r.posDelta = (int8_t)((int)(otherRanked + 1U) - (int)r.projPos);
+  }
+  if (r.aheadDriverIdx < count && std::isfinite(bestLapSecs[r.aheadDriverIdx]) &&
+      bestLapSecs[r.aheadDriverIdx] > 0.1f) {
+    r.aheadGapSec = predLapSec - bestLapSecs[r.aheadDriverIdx];
+  }
+  return r;
+}
+
+inline uint8_t selectAutoRivalDriver(uint8_t targetMode,
+                                     const float *bestLapSecs, uint8_t count,
+                                     uint8_t activeIdx,
+                                     uint32_t traceAvailMask) {
+  if (!bestLapSecs || count == 0 || activeIdx >= count)
+    return activeIdx;
+  if (targetMode == DELTA_TGT_OWN)
+    return activeIdx;
+
+  uint8_t ranked[32] = {};
+  const uint8_t nRanked = buildFriendsLeaderboard(bestLapSecs, count, ranked, 32);
+  if (nRanked == 0U)
+    return activeIdx;
+
+  auto hasTrace = [&](uint8_t idx) -> bool {
+    if (traceAvailMask == 0U)
+      return true;
+    return (idx < 32U) && ((traceAvailMask & (1UL << idx)) != 0U);
+  };
+
+  if (targetMode == DELTA_TGT_LEADER) {
+    const uint8_t p1 = ranked[0];
+    return hasTrace(p1) ? p1 : activeIdx;
+  }
+
+  // DELTA_TGT_AUTO_RIVAL: find current position of activeIdx
+  int curRankIdx = -1;
+  for (uint8_t i = 0; i < nRanked; ++i) {
+    if (ranked[i] == activeIdx) {
+      curRankIdx = (int)i;
+      break;
+    }
+  }
+
+  // Already P1 -> chase own PB (or P1)
+  if (curRankIdx == 0) {
+    return activeIdx;
+  }
+
+  // Start from 1 spot ahead (or slowest ranked friend if unranked) and walk up
+  // toward P1 until we find a friend with a cached spatial trace.
+  const int startIdx = (curRankIdx > 0) ? (curRankIdx - 1) : ((int)nRanked - 1);
+  for (int i = startIdx; i >= 0; --i) {
+    const uint8_t cand = ranked[i];
+    if (cand != activeIdx && hasTrace(cand)) {
+      return cand;
+    }
+  }
+  return activeIdx;
+}
+
+struct OvertakeResult {
+  bool climbed = false;
+  bool tookP1 = false;
+  uint8_t oldPos = 0;
+  uint8_t newPos = 0;
+  uint8_t posGain = 0;
+  uint8_t beatenDriverIdx = 255;
+  float marginSec = 0.0f;
+};
+
+inline OvertakeResult detectOvertakeOnLap(const float *prevBestLaps,
+                                          const float *newBestLaps,
+                                          uint8_t count, uint8_t activeIdx) {
+  OvertakeResult res = {};
+  if (!prevBestLaps || !newBestLaps || count == 0 || activeIdx >= count)
+    return res;
+
+  uint8_t oldRank[32] = {};
+  uint8_t newRank[32] = {};
+  const uint8_t nOld = buildFriendsLeaderboard(prevBestLaps, count, oldRank, 32);
+  const uint8_t nNew = buildFriendsLeaderboard(newBestLaps, count, newRank, 32);
+
+  for (uint8_t i = 0; i < nOld; ++i) {
+    if (oldRank[i] == activeIdx) {
+      res.oldPos = (uint8_t)(i + 1U);
+      break;
+    }
+  }
+  for (uint8_t i = 0; i < nNew; ++i) {
+    if (newRank[i] == activeIdx) {
+      res.newPos = (uint8_t)(i + 1U);
+      break;
+    }
+  }
+
+  if (res.newPos == 0U || nNew < 2U)
+    return res;
+
+  // Climbed over at least one other friend (either improved existing rank or
+  // debuted ahead of someone already on the board).
+  const bool beatSomeone = (res.newPos < nNew);
+  if (beatSomeone && (res.oldPos == 0U || res.newPos < res.oldPos)) {
+    res.climbed = true;
+    res.tookP1 = (res.newPos == 1U);
+    res.posGain = (res.oldPos > 0U)
+                      ? (uint8_t)(res.oldPos - res.newPos)
+                      : (uint8_t)(nNew - res.newPos);
+    res.beatenDriverIdx = newRank[res.newPos]; // Immediately behind newPos (1-based)
+    const float myT = newBestLaps[activeIdx];
+    const float oppT = newBestLaps[res.beatenDriverIdx];
+    if (std::isfinite(myT) && std::isfinite(oppT) && oppT > myT) {
+      res.marginSec = oppT - myT;
+    }
+  }
+  return res;
+}
+
+inline uint16_t driverSignatureColor565(uint8_t driverIdx) {
+  static constexpr uint16_t kPalette[8] = {
+      0x072EU, // 0: Motorsport Emerald (#00E676)
+      0x269DU, // 1: Electric Cyan      (#22D3EE)
+      0xFD80U, // 2: Vivid Amber        (#FFB300)
+      0xFA6DU, // 3: Coral Rose         (#FF4D6D)
+      0xDA3DU, // 4: Neon Fuchsia       (#D946EF)
+      0x3DFFU, // 5: Sky Blue           (#38BDF8)
+      0xFC87U, // 6: Motorsport Orange  (#FB923C)
+      0xA726U  // 7: Acid Lime          (#A3E635)
+  };
+  return kPalette[driverIdx & 7U];
+}
+
+inline uint16_t driverSignatureText565(uint8_t driverIdx) {
+  // White text on Rose/Fuchsia, crisp pure black on bright high-luma pills
+  const uint8_t slot = driverIdx & 7U;
+  return (slot == 3U || slot == 4U) ? 0xFFFFU : 0x0000U;
+}
+
+// Live SY6970 VBUS detection safe even when ADC & AUTO_DPDM_EN are disabled:
+// Checks REG0B (PG_STAT bit 2, BUS_STAT bits 7:5 in 1..6, CHRG_STAT bits 4:3)
+// AND REG11[7] (BUS_GD real-time hardware VBUS attached comparator).
+// Explicitly excludes OTG boost mode (BUS_STAT == 7).
+inline bool sy6970VbusPresentFromRegs(bool r0bOk, uint8_t r0b, bool r11Ok,
+                                      uint8_t r11) {
+  if (r0bOk) {
+    const uint8_t busStat = (uint8_t)((r0b >> 5) & 0x07U);
+    if (busStat == 7U) {
+      return false; // OTG boost output, not external USB input
+    }
+    const bool pg = (r0b & 0x04U) != 0U;
+    const uint8_t chgStat = (uint8_t)((r0b >> 3) & 0x03U);
+    if (pg || (busStat >= 1U && busStat <= 6U) || chgStat != 0U) {
+      return true;
+    }
+  }
+  return r11Ok && ((r11 & 0x80U) != 0U);
+}
+
+struct ChargePopupState {
+  uint32_t startMs = 0;
+  uint32_t untilMs = 0;
+  bool ledOnly = false;
+};
+
+inline bool isChargePopupActive(const ChargePopupState &st, uint32_t nowMs) {
+  return (st.untilMs != 0U) && ((int32_t)(st.untilMs - nowMs) > 0);
+}
+
+inline void onChargeVbusEdge(ChargePopupState &st, bool vbusReconnected,
+                             bool vbusDropped, bool chargingAllowed,
+                             uint32_t nowMs, uint32_t durMs,
+                             bool screenTimedOut) {
+  if (vbusReconnected && chargingAllowed) {
+    st.startMs = nowMs;
+    st.untilMs = nowMs + durMs;
+    // When screen is off (timed out), play LED-only charging animation and
+    // keep the AMOLED panel asleep.
+    st.ledOnly = screenTimedOut;
+  } else if (vbusDropped) {
+    st.startMs = 0;
+    st.untilMs = 0;
+    st.ledOnly = false;
+  }
+}
+
+// Returns true if the touch/button event should be swallowed (waking from
+// screen-off timeout).
+inline bool onChargeUserActivity(ChargePopupState &st, bool &screenTimedOut,
+                                 float &screenIdleSec) {
+  screenIdleSec = 0.0f;
+  if (screenTimedOut) {
+    screenTimedOut = false;
+    st.ledOnly = false;
+    st.startMs = 0;
+    st.untilMs = 0;
+    return true;
+  }
+  return false;
+}
+
+// Steps charging popup expiry; returns true if an on-screen (non-LED-only)
+// charging banner is currently active and should keep the screen awake.
+inline bool stepChargePopupExpiry(ChargePopupState &st, uint32_t nowMs,
+                                  bool &screenTimedOut, float &screenIdleSec) {
+  const bool active = isChargePopupActive(st, nowMs);
+  if (st.untilMs != 0U && !active) {
+    st.untilMs = 0;
+    st.startMs = 0;
+    st.ledOnly = false;
+  }
+  if (active && !st.ledOnly) {
+    screenIdleSec = 0.0f;
+    screenTimedOut = false;
+    return true;
+  }
+  return false;
 }
 
 } // namespace hud_pure

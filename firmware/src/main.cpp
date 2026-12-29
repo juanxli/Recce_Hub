@@ -232,6 +232,24 @@ static uint16_t s_pitRecapLaps = 0;
 static float s_pitRecapBestSec = 0.0f;
 static float s_pitRecapOverallSec = 0.0f;
 static char s_pitRecapDrvTag[4] = "DRV";
+static uint8_t s_pitRecapDrvIdx = 0;
+static uint8_t s_pitRecapStartRank = 0;
+static float s_pitRecapTopSpeedKph = 0.0f;
+static float s_pitRecapPeakG = 0.0f;
+static bool s_pitRecapNewPb = false;
+static bool s_pitRecapTookP1 = false;
+static bool s_reassignPickerOpen = false;
+static int16_t s_reassignLapHistIdx = -1; // -1 = entire stint, >=0 = single lap
+static uint8_t s_reassignFromDrvIdx = 0;
+
+// On-Device Interactive Track Show Mode (cycles through all new Track-Battle
+// screens, banners, driver colors, LEDs & modals without altering saved data)
+static constexpr uint8_t SHOW_MODE_SCENE_COUNT = 9;
+static constexpr float SHOW_MODE_SCENE_DUR_SEC = 4.6f;
+static bool s_showModeActive = false;
+static bool s_showModePaused = false;
+static uint8_t s_showModeScene = 0;
+static float s_showModeElapsedSec = 0.0f;
 static bool s_handoverPromptActive = false;
 static bool s_handoverDismissed = false;
 static bool s_handoverBootPrimed = false;
@@ -329,6 +347,7 @@ struct StintLapRecord {
   float sec[3] = {0.0f, 0.0f, 0.0f};
   float topSpeedKph = 0.0f;
   LapFlag flag = LAP_VALID;
+  uint8_t driverIdx = 0;
   char driverTag[4] = "DRV";
 };
 static constexpr uint8_t STINT_LAP_HISTORY_CAP = 48;
@@ -337,6 +356,28 @@ static uint8_t s_stintLapCount = 0;
 static uint8_t s_stintLapScroll = 0;
 static portMUX_TYPE s_stintLapMux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_pitLapsViewOpen = false;
+
+struct ShowModeBackup {
+  HUDState hud;
+  StintLapRecord laps[STINT_LAP_HISTORY_CAP];
+  uint8_t lapCount = 0;
+  uint8_t lapScroll = 0;
+  bool pitRecapOpen = false;
+  bool pitRecapDismissed = false;
+  uint16_t pitRecapLaps = 0;
+  float pitRecapBestSec = 0.0f;
+  float pitRecapOverallSec = 0.0f;
+  char pitRecapDrvTag[4] = "DRV";
+  uint8_t pitRecapDrvIdx = 0;
+  uint8_t pitRecapStartRank = 0;
+  float pitRecapTopSpeedKph = 0.0f;
+  float pitRecapPeakG = 0.0f;
+  bool pitRecapNewPb = false;
+  bool pitRecapTookP1 = false;
+  bool pitLapsViewOpen = false;
+  bool handoverPromptActive = false;
+};
+static ShowModeBackup *s_showModeBackup = nullptr;
 
 // Hill Climb Mode for Open-Loop Stages (same TYPE_RALLY stage DB & gates,
 // zero pacenotes, tighter delta scaling, live grade % & elevation profile)
@@ -493,6 +534,7 @@ static void recordStintLapHistory(const CompletedLapSummary &lap,
   }
   rec.topSpeedKph = isfinite(lap.topSpeedKph) ? lap.topSpeedKph : 0.0f;
   rec.flag = lap.flag;
+  rec.driverIdx = S.activeDriverIdx % MAX_DRIVER_PROFILES;
   strlcpy(rec.driverTag, lap.driverTag[0] ? lap.driverTag : "DRV",
           sizeof(rec.driverTag));
   portENTER_CRITICAL(&s_stintLapMux);
@@ -735,6 +777,15 @@ void hudOnLapCompleted(const CompletedLapSummary &lap) {
     S.track.lapHoldSec = maxHoldSec;
   }
   if (lap.flag == LAP_VALID) {
+    const uint8_t curDIdx = S.activeDriverIdx % MAX_DRIVER_PROFILES;
+    if (s_pitRecapLaps == 0 || s_pitRecapDrvIdx != curDIdx) {
+      s_pitRecapDrvIdx = curDIdx;
+      s_pitRecapTopSpeedKph = 0.0f;
+      s_pitRecapPeakG = 0.0f;
+      s_pitRecapNewPb = false;
+      s_pitRecapTookP1 = false;
+      s_pitRecapStartRank = S.track.curRankPos;
+    }
     S.friendsStintLaps++;
     if (S.friendsStintBestSec <= 0.0f || lap.lapSec < S.friendsStintBestSec) {
       S.friendsStintBestSec = lap.lapSec;
@@ -745,6 +796,19 @@ void hudOnLapCompleted(const CompletedLapSummary &lap) {
     const float peakG = max(lap.maxLatG, lap.maxLonG);
     if (peakG > S.friendsStintMaxG) {
       S.friendsStintMaxG = peakG;
+    }
+    if (lap.topSpeedKph > s_pitRecapTopSpeedKph) {
+      s_pitRecapTopSpeedKph = lap.topSpeedKph;
+    }
+    if (peakG > s_pitRecapPeakG) {
+      s_pitRecapPeakG = peakG;
+    }
+    if (S.track.lapHoldKind == 2) {
+      s_pitRecapTookP1 = true;
+      s_pitRecapNewPb = true;
+    } else if (S.track.lapHoldKind == 1 && S.track.bestLapSec > 0.0f &&
+               fabsf(lap.lapSec - S.track.bestLapSec) < 0.005f) {
+      s_pitRecapNewPb = true;
     }
     s_pitRecapLaps++;
     if (s_pitRecapBestSec <= 0.0f || lap.lapSec < s_pitRecapBestSec) {
@@ -780,7 +844,25 @@ void hudOnLapCompleted(const CompletedLapSummary &lap) {
     badge = hudTr(TrackSessionManager::lapFlagStrId(lap.flag), lang);
   }
   char msg[48];
-  if (S.friendsModeLocked && S.track.lapHoldKind == 2) {
+  if (S.track.overtakeBannerSec > 0.5f && S.track.overtakeNewPos > 0) {
+    if (S.track.overtakeNewPos == 1 && S.track.overtakeBeatenTag[0]) {
+      snprintf(msg, sizeof(msg),
+               lang == LANG_ES ? "[%s] ¡P1! -%.2fs A %s"
+                               : "[%s] NEW P1! -%.2fs VS %s",
+               lap.driverTag, (double)S.track.overtakeMarginSec,
+               S.track.overtakeBeatenTag);
+    } else if (S.track.overtakeBeatenTag[0]) {
+      snprintf(msg, sizeof(msg),
+               lang == LANG_ES ? "[%s] SUBE P%u · -%.2fs A %s"
+                               : "[%s] UP TO P%u! -%.2fs VS %s",
+               lap.driverTag, (unsigned)S.track.overtakeNewPos,
+               (double)S.track.overtakeMarginSec, S.track.overtakeBeatenTag);
+    } else {
+      snprintf(msg, sizeof(msg), "[%s] P%u · %s", lap.driverTag,
+               (unsigned)S.track.overtakeNewPos, tBuf);
+    }
+    col = (S.track.overtakeNewPos == 1) ? COLOR_PURPLE : COLOR_EMERALD;
+  } else if (S.friendsModeLocked && S.track.lapHoldKind == 2) {
     snprintf(msg, sizeof(msg), "[%s] %s %s", lap.driverTag, badge, tBuf);
   } else if (badge[0] != '\0') {
     snprintf(msg, sizeof(msg), "[%s] L%u · %s · %s", lap.driverTag,
@@ -789,7 +871,7 @@ void hudOnLapCompleted(const CompletedLapSummary &lap) {
     snprintf(msg, sizeof(msg), "[%s] L%u · %s", lap.driverTag,
              (unsigned)lap.lapNum, tBuf);
   }
-  showHudToast(msg, hudCol(col), 2200);
+  showHudToast(msg, hudCol(col), 2400);
 }
 
 // ============================================================================
@@ -823,6 +905,148 @@ static hud_pure::GnssJitterTracker s_gnssJitter;
 static bool s_canvasReady = false;
 static volatile bool s_sleepRequested = false;
 std::atomic<bool> s_sleepPhaseFlag{false};
+
+// ============================================================================
+// VIDEO-SYNC LAP START CODE OVERLAY (~300ms SHARP-ONSET) & CACHED FS STATS
+// ============================================================================
+static constexpr uint32_t LAP_SYNC_PILL_MS = 500UL;
+static constexpr uint32_t LAP_SYNC_HARD_CAP_MS = 1200UL;
+static constexpr uint8_t LAP_SYNC_MIN_FRAMES = 5U;
+static char s_lapSyncCode[20] = "";
+static uint32_t s_lapSyncStartMs = 0;
+static uint32_t s_lapSyncExpireMs = 0;
+static uint32_t s_lapSyncSeq = 0;
+static uint8_t s_lapSyncShownFrames = 0;
+
+static uint8_t s_fsUsedPct = 0;
+static uint32_t s_fsFreeKb = 0;
+static uint32_t s_fsTotalKb = 0;
+static bool s_fsStatsValid = false;
+static std::atomic<bool> s_fsCacheRefreshReq{false};
+
+void hudTriggerLapSyncMarker(uint16_t lapNum, uint32_t crossMs, char *outCode,
+                             size_t outCap) {
+  char lapCode[12] = "";
+  char pillCode[20] = "";
+  const uint16_t stintNum = (S.activeStintNum > 0U) ? S.activeStintNum : 1U;
+  hud_pure::formatLapSyncCode(lapNum, crossMs, lapCode, sizeof(lapCode));
+  hud_pure::formatStintLapSyncCode(stintNum, lapNum, crossMs, pillCode,
+                                   sizeof(pillCode));
+  const uint32_t nowMs = millis();
+  portENTER_CRITICAL(&hudFastMux());
+  strlcpy(s_lapSyncCode, pillCode, sizeof(s_lapSyncCode));
+  s_lapSyncStartMs = nowMs;
+  s_lapSyncExpireMs = nowMs + LAP_SYNC_PILL_MS;
+  s_lapSyncShownFrames = 0;
+  s_lapSyncSeq++;
+  portEXIT_CRITICAL(&hudFastMux());
+  if (outCode && outCap > 0U) {
+    strlcpy(outCode, lapCode, outCap);
+  }
+  Serial.printf("[LAP_SYNC] %s t=%lu\n", pillCode, (unsigned long)crossMs);
+}
+
+static bool hudGetLapSyncMarkerSnapshot(uint32_t nowMs, char *outCode,
+                                        size_t outCap,
+                                        uint32_t *outSeq = nullptr,
+                                        uint8_t *outFrames = nullptr) {
+  char code[20] = "";
+  uint32_t startMs = 0;
+  uint32_t expMs = 0;
+  uint32_t seq = 0;
+  uint8_t shown = 0;
+  portENTER_CRITICAL(&hudFastMux());
+  strlcpy(code, s_lapSyncCode, sizeof(code));
+  startMs = s_lapSyncStartMs;
+  expMs = s_lapSyncExpireMs;
+  seq = s_lapSyncSeq;
+  shown = s_lapSyncShownFrames;
+  portEXIT_CRITICAL(&hudFastMux());
+  const bool withinTime = ((int32_t)(expMs - nowMs) > 0);
+  const bool withinHardCap = ((uint32_t)(nowMs - startMs) < LAP_SYNC_HARD_CAP_MS);
+  const bool needMinFrames = (shown < LAP_SYNC_MIN_FRAMES) && withinHardCap;
+  const bool active = (code[0] != '\0' && (withinTime || needMinFrames));
+  if (outSeq)
+    *outSeq = seq;
+  if (outFrames)
+    *outFrames = shown;
+  if (active && outCode && outCap > 0U) {
+    strlcpy(outCode, code, outCap);
+  }
+  return active;
+}
+
+void hudUpdateFsUsageCacheFromBytes(size_t totalBytes, size_t usedBytes) {
+  const uint32_t totKb = (uint32_t)(totalBytes / 1024U);
+  const size_t freeBytes =
+      (totalBytes > usedBytes) ? (totalBytes - usedBytes) : 0U;
+  const uint32_t freeKb = (uint32_t)(freeBytes / 1024U);
+  const uint8_t usedPct =
+      (totalBytes > 0U)
+          ? (uint8_t)constrain((int)(((uint64_t)usedBytes * 100ULL +
+                                      (uint64_t)(totalBytes / 2U)) /
+                                     (uint64_t)totalBytes),
+                               0, 100)
+          : 0U;
+  portENTER_CRITICAL(&hudFastMux());
+  s_fsTotalKb = totKb;
+  s_fsFreeKb = freeKb;
+  s_fsUsedPct = usedPct;
+  s_fsStatsValid = (totalBytes > 0U);
+  portEXIT_CRITICAL(&hudFastMux());
+}
+
+void hudRefreshLittleFsUsageCache() {
+  if (!S.littleFsOk)
+    return;
+  if (xSdMutex) {
+    if (xSemaphoreTake(xSdMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
+      const size_t tot = LittleFS.totalBytes();
+      const size_t used = LittleFS.usedBytes();
+      xSemaphoreGive(xSdMutex);
+      hudUpdateFsUsageCacheFromBytes(tot, used);
+    }
+  } else {
+    hudUpdateFsUsageCacheFromBytes(LittleFS.totalBytes(), LittleFS.usedBytes());
+  }
+}
+
+static void hudGetCachedFsUsage(uint8_t &outUsedPct, uint32_t &outFreeKb,
+                                uint32_t &outTotalKb, bool &outValid) {
+  portENTER_CRITICAL(&hudFastMux());
+  outUsedPct = s_fsUsedPct;
+  outFreeKb = s_fsFreeKb;
+  outTotalKb = s_fsTotalKb;
+  outValid = s_fsStatsValid;
+  portEXIT_CRITICAL(&hudFastMux());
+}
+
+static void hudMaybeShowLowStorageToastLocked(bool isEs) {
+  if (!S.littleFsOk)
+    return;
+  uint8_t usedPct = 0;
+  uint32_t freeKb = 0, totKb = 0;
+  bool valid = false;
+  hudGetCachedFsUsage(usedPct, freeKb, totKb, valid);
+  if (!valid)
+    return;
+  const uint8_t freePct = (usedPct <= 100U) ? (uint8_t)(100U - usedPct) : 0U;
+  if (freePct < 5U || freeKb < 128UL) {
+    char msg[48];
+    snprintf(msg, sizeof(msg),
+             isEs ? "FLASH CRIT: %luKB LIBRE (%u%%)"
+                  : "FLASH CRIT: %luKB FREE (%u%%)",
+             (unsigned long)freeKb, (unsigned)freePct);
+    showHudToast(msg, hudCol(COLOR_RED), 2400);
+  } else if (freePct < 20U || freeKb < 512UL) {
+    char msg[48];
+    snprintf(msg, sizeof(msg),
+             isEs ? "FLASH BAJA: %luKB LIBRE (%u%%)"
+                  : "LOW FLASH: %luKB FREE (%u%%)",
+             (unsigned long)freeKb, (unsigned)freePct);
+    showHudToast(msg, hudCol(COLOR_AMBER), 2200);
+  }
+}
 static std::atomic<bool> s_sensorParked{false};
 static TaskHandle_t hCore1FsBgTask = nullptr;
 static std::atomic<bool> s_fsBgParked{false};
@@ -832,6 +1056,7 @@ static uint32_t s_delRecceConfirmUntilMs = 0;
 static int16_t s_delRecceConfirmIdx = -1;
 static uint32_t s_trackActionConfirmUntilMs = 0;
 static uint32_t s_pitLapsClearConfirmUntilMs = 0;
+static char s_pitOpenTrackGroup[24] = "";
 static volatile bool s_wipeRecordedDataReq = false;
 
 enum DeferredBleOp : uint8_t {
@@ -1143,6 +1368,105 @@ static inline void pushCanvasToAmoled() {
     DisplayFastEngine::instance().submitFrame(
         (const uint16_t *)canvas.getBuffer(), s_pendingAmoledBrt);
   }
+}
+
+// ============================================================================
+// REAL-TIME TRANSFER OVERLAY STATE (USB SERIAL & BLE DOWNLOAD/UPLOAD)
+// ============================================================================
+struct HudXferUiSnap {
+  uint8_t kind = XFER_UI_NONE;
+  bool active = false;
+  bool saving = false;
+  bool doneOk = false;
+  bool doneErr = false;
+  uint32_t bytesDone = 0;
+  uint32_t bytesTotal = 0;
+  uint32_t holdUntilMs = 0;
+  char fileName[40] = "";
+  char detail[48] = "";
+};
+
+static portMUX_TYPE s_xferUiMux = portMUX_INITIALIZER_UNLOCKED;
+static HudXferUiSnap s_xferUiState;
+
+void hudSetTransferUiProgress(uint8_t kind, const char *fileName,
+                              uint32_t bytesDone, uint32_t bytesTotal,
+                              bool saving, const char *detail) {
+  portENTER_CRITICAL(&s_xferUiMux);
+  s_xferUiState.kind = kind;
+  s_xferUiState.active = (kind != XFER_UI_NONE);
+  s_xferUiState.saving = saving;
+  s_xferUiState.doneOk = false;
+  s_xferUiState.doneErr = false;
+  s_xferUiState.bytesDone = bytesDone;
+  s_xferUiState.bytesTotal = bytesTotal;
+  s_xferUiState.holdUntilMs = 0;
+  if (fileName && fileName[0]) {
+    strlcpy(s_xferUiState.fileName, fileName, sizeof(s_xferUiState.fileName));
+  }
+  if (detail && detail[0]) {
+    strlcpy(s_xferUiState.detail, detail, sizeof(s_xferUiState.detail));
+  }
+  portEXIT_CRITICAL(&s_xferUiMux);
+}
+
+void hudFinishTransferUi(bool ok, const char *detail, uint32_t holdMs) {
+  const uint32_t now = millis();
+  portENTER_CRITICAL(&s_xferUiMux);
+  s_xferUiState.active = false;
+  s_xferUiState.saving = false;
+  s_xferUiState.doneOk = ok;
+  s_xferUiState.doneErr = !ok;
+  if (ok && s_xferUiState.bytesTotal > 0) {
+    s_xferUiState.bytesDone = s_xferUiState.bytesTotal;
+  }
+  s_xferUiState.holdUntilMs = now + holdMs;
+  if (detail && detail[0]) {
+    strlcpy(s_xferUiState.detail, detail, sizeof(s_xferUiState.detail));
+  }
+  portEXIT_CRITICAL(&s_xferUiMux);
+}
+
+static bool hudGetTransferUiSnap(uint32_t nowMs, HudXferUiSnap &out) {
+  portENTER_CRITICAL(&s_xferUiMux);
+  out = s_xferUiState;
+  const bool visible =
+      out.active || (out.kind != XFER_UI_NONE && out.holdUntilMs != 0 &&
+                     (int32_t)(out.holdUntilMs - nowMs) > 0);
+  if (!visible && out.kind != XFER_UI_NONE && !out.active) {
+    s_xferUiState.kind = XFER_UI_NONE;
+    s_xferUiState.holdUntilMs = 0;
+  }
+  portEXIT_CRITICAL(&s_xferUiMux);
+  return visible;
+}
+
+static bool hudIsTransferUiActive(uint32_t nowMs) {
+  HudXferUiSnap tmp;
+  return hudGetTransferUiSnap(nowMs, tmp);
+}
+
+// ============================================================================
+// 3-SECOND CHARGING INDICATOR STATE (OFF / SCREEN-OFF LED GAUGE & ON BANNER)
+// ============================================================================
+RTC_DATA_ATTR static bool s_rtcWasVbusOnSleep = false;
+RTC_DATA_ATTR static uint8_t s_rtcSleepBattPct = 0;
+static hud_pure::ChargePopupState s_chargePopup = {};
+static constexpr uint32_t CHARGE_INDICATOR_MS = 3000UL;
+static constexpr uint8_t SY6970_I2C_ADDR = 0x6A;
+
+static inline hud_pure::ChargePopupState hudGetChargePopupSnap() {
+  hud_pure::ChargePopupState snap;
+  portENTER_CRITICAL(&hudFastMux());
+  snap = s_chargePopup;
+  portEXIT_CRITICAL(&hudFastMux());
+  return snap;
+}
+
+static inline void hudSetChargePopupSnap(const hud_pure::ChargePopupState &st) {
+  portENTER_CRITICAL(&hudFastMux());
+  s_chargePopup = st;
+  portEXIT_CRITICAL(&hudFastMux());
 }
 
 TaskHandle_t hSensorTask = nullptr;
@@ -1902,6 +2226,7 @@ void saveSettingsNvs() {
   bool colorFillOn = true, shiftLightsOn = true;
   bool unitsImperial = false, nightStageOn = false, chargeDisabled = false;
   bool friendsLock = false, friendsChase = false;
+  uint8_t deltaTargetMd = 0;
   uint8_t audioMode = 0, audioVolumePct = 100;
   uint8_t scrSleepMode = (uint8_t)SCR_SLEEP_DRIVE_5K;
   uint8_t trkStrict = (uint8_t)TRK_LIM_STD;
@@ -1969,6 +2294,7 @@ void saveSettingsNvs() {
   chargeDisabled = S.chargeDisabled;
   friendsLock = S.friendsModeLocked;
   friendsChase = S.friendsChaseLeader;
+  deltaTargetMd = min((uint8_t)hud_pure::DELTA_TGT_LEADER, S.deltaTargetMode);
   treeType = (uint8_t)S.drag.treeType;
   rollout1Ft = S.drag.rollout1FtOn;
   dataSrcGps = (S.dataSource == SRC_GPS_ONLY);
@@ -2051,6 +2377,7 @@ void saveSettingsNvs() {
   p.putBool("chgOff", chargeDisabled);
   p.putBool("friendsLock", friendsLock);
   p.putBool("friendsChase", friendsChase);
+  p.putUChar("dltTgt", deltaTargetMd);
   p.putUChar("dragTree", treeType);
   p.putBool("drag1Ft", rollout1Ft);
   p.putBool("dataSrc", dataSrcGps);
@@ -2199,6 +2526,15 @@ void loadSettingsNvs() {
   S.chargeDisabled = p.getBool("chgOff", false);
   S.friendsModeLocked = p.getBool("friendsLock", false);
   S.friendsChaseLeader = p.getBool("friendsChase", false);
+  if (p.isKey("dltTgt")) {
+    S.deltaTargetMode =
+        min((uint8_t)hud_pure::DELTA_TGT_LEADER, p.getUChar("dltTgt", 0));
+  } else {
+    S.deltaTargetMode = S.friendsChaseLeader
+                            ? (uint8_t)hud_pure::DELTA_TGT_LEADER
+                            : (uint8_t)hud_pure::DELTA_TGT_OWN;
+  }
+  S.friendsChaseLeader = (S.deltaTargetMode != (uint8_t)hud_pure::DELTA_TGT_OWN);
   if (S.friendsModeLocked && S.activeView != 0 && S.activeView != 1 &&
       S.activeView != 3) {
     S.activeView = 0;
@@ -2663,7 +2999,218 @@ static void hudSelectDriverUnifiedLocked(uint8_t idx, bool discardLog = false) {
   }
   TrackSessionManager::instance().selectDriverLocked(S, idx);
   TrackProEngine::instance().clearDriverReference();
+  TrackProEngine::instance().loadDriverRefFromRivalCache(idx);
   TrackProEngine::instance().resetLapRun(true);
+  // Reset stint recap counters for the incoming friend
+  s_pitRecapDrvIdx = idx;
+  s_pitRecapLaps = 0;
+  s_pitRecapBestSec = 0.0f;
+  s_pitRecapTopSpeedKph = 0.0f;
+  s_pitRecapPeakG = 0.0f;
+  s_pitRecapNewPb = false;
+  s_pitRecapTookP1 = false;
+  strlcpy(s_pitRecapDrvTag, S.drivers[idx].tag[0] ? S.drivers[idx].tag : "DRV",
+          sizeof(s_pitRecapDrvTag));
+  float allBests[MAX_DRIVER_PROFILES];
+  for (uint8_t i = 0; i < MAX_DRIVER_PROFILES; i++) {
+    allBests[i] = S.drivers[i].bestLapSec;
+  }
+  const hud_pure::ProjectedRankResult pr =
+      hud_pure::computeProjectedRank(allBests, MAX_DRIVER_PROFILES, idx, 0.0f);
+  s_pitRecapStartRank = pr.currentPos;
+}
+
+static void cycleDeltaTargetModeLocked() {
+  S.deltaTargetMode = (uint8_t)((S.deltaTargetMode + 1U) % 3U);
+  S.friendsChaseLeader =
+      (S.deltaTargetMode != (uint8_t)hud_pure::DELTA_TGT_OWN);
+  s_saveSettingsReq = true;
+  const bool isEs = (S.uiLang == LANG_ES);
+  if (S.deltaTargetMode == (uint8_t)hud_pure::DELTA_TGT_AUTO_RIVAL) {
+    AudioEngine::instance().enqueueTone(1750, 20, 0.22f, 1, 0, false);
+    showHudToast(isEs ? "DELTA: AUTO-RIVAL (SIGUIENTE)"
+                      : "DELTA: AUTO-RIVAL (NEXT UP)",
+                 COLOR_CYAN, 1300);
+  } else if (S.deltaTargetMode == (uint8_t)hud_pure::DELTA_TGT_LEADER) {
+    AudioEngine::instance().enqueueTone(1950, 22, 0.22f, 1, 0, false);
+    showHudToast(isEs ? "DELTA: PERSEGUIR P1" : "DELTA: CHASE P1 LEADER",
+                 COLOR_PURPLE, 1300);
+  } else {
+    AudioEngine::instance().enqueueTone(1500, 18, 0.20f, 1, 0, false);
+    showHudToast(isEs ? "DELTA: TU PROPIO MEJOR" : "DELTA: OWN PB",
+                 COLOR_EMERALD, 1200);
+  }
+}
+
+// Reassign either a single lap (singleHistIdx >= 0) or all laps from
+// fromIdx in the current session history (singleHistIdx < 0) to toIdx.
+static void reassignLapsToDriverLocked(uint8_t fromIdx, uint8_t toIdx,
+                                       int16_t singleHistIdx) {
+  fromIdx %= MAX_DRIVER_PROFILES;
+  toIdx %= MAX_DRIVER_PROFILES;
+  if (fromIdx == toIdx)
+    return;
+
+  const char *fromTag =
+      S.drivers[fromIdx].tag[0] ? S.drivers[fromIdx].tag : "DRV";
+  const char *toTag = S.drivers[toIdx].tag[0] ? S.drivers[toIdx].tag : "DRV";
+  const char *toName =
+      S.drivers[toIdx].name[0] ? S.drivers[toIdx].name : "DRIVER";
+
+  uint16_t matchLapNum = 0;
+  float matchLapSec = 0.0f;
+  uint8_t movedCount = 0;
+  uint8_t movedValid = 0;
+  float movedBestSec = 0.0f;
+
+  // 1. Update in-RAM stint lap history records
+  portENTER_CRITICAL(&s_stintLapMux);
+  if (s_stintLapHist && s_stintLapCount > 0) {
+    if (singleHistIdx >= 0 && singleHistIdx < (int16_t)s_stintLapCount) {
+      StintLapRecord &r = s_stintLapHist[singleHistIdx];
+      matchLapNum = r.lapNum;
+      matchLapSec = r.lapSec;
+      r.driverIdx = toIdx;
+      strlcpy(r.driverTag, toTag, sizeof(r.driverTag));
+      movedCount = 1;
+      if (r.flag == LAP_VALID && r.lapSec > 0.1f) {
+        movedValid = 1;
+        movedBestSec = r.lapSec;
+      }
+    } else {
+      // Move the contiguous trailing stint of fromIdx (most recent laps by
+      // fromIdx) so earlier unrelated stints by fromIdx stay intact.
+      for (int i = (int)s_stintLapCount - 1; i >= 0; i--) {
+        StintLapRecord &r = s_stintLapHist[i];
+        const bool isFrom = (r.driverIdx == fromIdx) ||
+                            (strcmp(r.driverTag, fromTag) == 0);
+        if (!isFrom) {
+          if (movedCount > 0)
+            break;
+          continue;
+        }
+        r.driverIdx = toIdx;
+        strlcpy(r.driverTag, toTag, sizeof(r.driverTag));
+        movedCount++;
+        if (r.flag == LAP_VALID && r.lapSec > 0.1f) {
+          movedValid++;
+          if (movedBestSec <= 0.0f || r.lapSec < movedBestSec) {
+            movedBestSec = r.lapSec;
+          }
+        }
+      }
+    }
+  }
+  portEXIT_CRITICAL(&s_stintLapMux);
+
+  // 2. Recompute both drivers' PBs/sectors from history + remaining records
+  DriverProfile &dFrom = S.drivers[fromIdx];
+  DriverProfile &dTo = S.drivers[toIdx];
+  if (movedValid > 0) {
+    dFrom.validLaps =
+        (dFrom.validLaps > movedValid) ? (dFrom.validLaps - movedValid) : 0;
+    dTo.validLaps += movedValid;
+  }
+
+  auto rebuildDriverFromHist = [&](uint8_t dIdx, DriverProfile &dp,
+                                   bool allowClearBest) {
+    float bestL = 0.0f;
+    float bestS[3] = {0.0f, 0.0f, 0.0f};
+    portENTER_CRITICAL(&s_stintLapMux);
+    if (s_stintLapHist) {
+      for (uint8_t i = 0; i < s_stintLapCount; i++) {
+        const StintLapRecord &r = s_stintLapHist[i];
+        if (r.driverIdx != dIdx || r.flag != LAP_VALID || r.lapSec <= 0.1f)
+          continue;
+        if (bestL <= 0.0f || r.lapSec < bestL)
+          bestL = r.lapSec;
+        for (int s = 0; s < 3; s++) {
+          if (r.sec[s] > 0.05f && (bestS[s] <= 0.0f || r.sec[s] < bestS[s])) {
+            bestS[s] = r.sec[s];
+          }
+        }
+      }
+    }
+    portEXIT_CRITICAL(&s_stintLapMux);
+    if (allowClearBest) {
+      dp.bestLapSec = bestL;
+      for (int s = 0; s < 3; s++)
+        dp.bestSec[s] = bestS[s];
+    } else {
+      if (bestL > 0.1f && (dp.bestLapSec <= 0.0f || bestL < dp.bestLapSec)) {
+        dp.bestLapSec = bestL;
+      }
+      for (int s = 0; s < 3; s++) {
+        if (bestS[s] > 0.05f &&
+            (dp.bestSec[s] <= 0.0f || bestS[s] < dp.bestSec[s])) {
+          dp.bestSec[s] = bestS[s];
+        }
+      }
+    }
+  };
+
+  rebuildDriverFromHist(fromIdx, dFrom, true);
+  rebuildDriverFromHist(toIdx, dTo, false);
+
+  // 3. Recompute overall car/group best lap & sectors across all drivers
+  S.track.overallBestLapSec = 0.0f;
+  strlcpy(S.track.overallBestTag, "---", sizeof(S.track.overallBestTag));
+  for (int s = 0; s < 3; s++)
+    S.track.overallBestSec[s] = 0.0f;
+  for (uint8_t i = 0; i < MAX_DRIVER_PROFILES; i++) {
+    const DriverProfile &dp = S.drivers[i];
+    if (dp.bestLapSec > 0.1f &&
+        (S.track.overallBestLapSec <= 0.0f ||
+         dp.bestLapSec < S.track.overallBestLapSec)) {
+      S.track.overallBestLapSec = dp.bestLapSec;
+      strlcpy(S.track.overallBestTag, dp.tag[0] ? dp.tag : "DRV",
+              sizeof(S.track.overallBestTag));
+    }
+    for (int s = 0; s < 3; s++) {
+      if (dp.bestSec[s] > 0.05f &&
+          (S.track.overallBestSec[s] <= 0.0f ||
+           dp.bestSec[s] < S.track.overallBestSec[s])) {
+        S.track.overallBestSec[s] = dp.bestSec[s];
+      }
+    }
+  }
+
+  // Sync active driver track stats & rival trace ownership
+  const DriverProfile &actDrv =
+      S.drivers[S.activeDriverIdx % MAX_DRIVER_PROFILES];
+  S.track.bestLapSec = actDrv.bestLapSec;
+  for (int s = 0; s < 3; s++)
+    S.track.bestSec[s] = actDrv.bestSec[s];
+  TrackProEngine::instance().reassignDriverRefTrace(fromIdx, toIdx,
+                                                    dTo.bestLapSec);
+
+  // Update Pit Recap card if it was showing the moved stint
+  if (s_pitRecapDrvIdx == fromIdx && singleHistIdx < 0) {
+    s_pitRecapDrvIdx = toIdx;
+    strlcpy(s_pitRecapDrvTag, toTag, sizeof(s_pitRecapDrvTag));
+    s_pitRecapOverallSec = S.track.overallBestLapSec;
+  }
+
+  // Persist to queue JSONL + NVS + drivers.json + USB MSC drive
+  TrackSessionManager::instance().requestReassignPendingLaps(
+      fromTag, matchLapNum, matchLapSec, toName, toTag);
+  TrackSessionManager::instance().requestSaveDriversAndNvs();
+  HudUsbDrive::instance().requestRefresh(false);
+
+  char msg[48];
+  if (singleHistIdx >= 0 && matchLapNum > 0) {
+    snprintf(msg, sizeof(msg),
+             S.uiLang == LANG_ES ? "VTA L%02u -> [%s] %s"
+                                 : "MOVED L%02u -> [%s] %s",
+             (unsigned)matchLapNum, toTag, toName);
+  } else {
+    snprintf(msg, sizeof(msg),
+             S.uiLang == LANG_ES ? "TANDA (%uV) -> [%s]"
+                                 : "STINT (%uL) -> [%s]",
+             (unsigned)max<uint8_t>(1, movedCount), toTag);
+  }
+  AudioEngine::instance().enqueueTone(1680, 26, 0.24f, 2, 24, false);
+  showHudToast(msg, hud_pure::driverSignatureColor565(toIdx), 2000);
 }
 
 static void hudToggleTrackReverseDirLocked(bool withTone = true) {
@@ -3220,6 +3767,9 @@ void releaseStageLaunchNow() {
     }
   }
 
+  if (st.type == TYPE_TRACK) {
+    hudTriggerLapSyncMarker(max<uint8_t>(1U, S.lapNum), millis());
+  }
   if (S.littleFsOk) {
     hudStartTelemetryLog();
   }
@@ -3227,6 +3777,8 @@ void releaseStageLaunchNow() {
                hudCol(COLOR_EMERALD), 1100);
 }
 
+static constexpr uint8_t PIN_PMU_IRQ =
+    5; // SY6970 INT (RTC_GPIO5, open-drain active-LOW 256us pulse on VBUS)
 static constexpr uint8_t PIN_TP_INT = 8; // CST226SE IRQ (RTC_GPIO8, active LOW)
 static constexpr uint8_t PIN_TP_RST =
     17; // CST226SE RST (RTC_GPIO17, active LOW)
@@ -3234,13 +3786,290 @@ static constexpr uint8_t PIN_PMU_EN =
     9; // T4-S3 Display/Touch Rail Enable (RTC_GPIO9)
 static constexpr uint8_t CST226SE_I2C_ADDR = 0x5A;
 
-static void armDeepSleepWakeupsAndSleep(bool waitFingerRelease) {
+// Pre-load GPIO output latches HIGH BEFORE enabling OUTPUT or releasing
+// deep-sleep pad hold so PIN_PMU_EN (display/touch rail) and PIN_TP_RST
+// (CST226SE reset) stay continuously HIGH with ZERO LOW glitch.
+static void releaseDeepSleepPinHoldsGlitchFree() {
+  gpio_set_level((gpio_num_t)PIN_PMU_EN, 1);
+  gpio_set_direction((gpio_num_t)PIN_PMU_EN, GPIO_MODE_OUTPUT);
+  gpio_set_level((gpio_num_t)PIN_PMU_EN, 1);
+  gpio_set_level((gpio_num_t)PIN_TP_RST, 1);
+  gpio_set_direction((gpio_num_t)PIN_TP_RST, GPIO_MODE_OUTPUT);
+  gpio_set_level((gpio_num_t)PIN_TP_RST, 1);
+  gpio_hold_dis((gpio_num_t)PIN_PMU_EN);
+  gpio_hold_dis((gpio_num_t)PIN_TP_RST);
+  gpio_deep_sleep_hold_dis();
+}
+
+static bool sy6970RawReadReg(uint8_t reg, uint8_t &outVal) {
+  Wire.beginTransmission(SY6970_I2C_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0)
+    return false;
+  if (Wire.requestFrom((int)SY6970_I2C_ADDR, 1) != 1)
+    return false;
+  int v = Wire.read();
+  if (v < 0)
+    return false;
+  outVal = (uint8_t)v;
+  return true;
+}
+
+static bool sy6970RawWriteReg(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(SY6970_I2C_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission() == 0;
+}
+
+static bool probeSy6970OffVbusQuick() {
+  uint8_t r0b = 0, r11 = 0;
+  const bool ok0b = sy6970RawReadReg(0x0B, r0b);
+  const bool ok11 = sy6970RawReadReg(0x11, r11);
+  return hud_pure::sy6970VbusPresentFromRegs(ok0b, r0b, ok11, r11);
+}
+
+static void sy6970StopAdcRaw() {
+  uint8_t r02 = 0;
+  if (sy6970RawReadReg(0x02, r02)) {
+    // Clear both CONV_START (bit 7) and CONV_RATE (bit 6) so continuous 1Hz
+    // ADC does not stay active during deep sleep.
+    sy6970RawWriteReg(0x02, (uint8_t)(r02 & ~0xC0U));
+  }
+}
+
+static void readSy6970OffAdcLive(float &outBattV, uint16_t &outChgMa,
+                                 bool &outFull, uint32_t maxWaitMs = 120UL) {
+  // Trigger 1-shot ADC conversion on SY6970 (REG02 bit 7 = CONV_START, bit 6 = 0)
+  uint8_t r02 = 0;
+  if (sy6970RawReadReg(0x02, r02)) {
+    sy6970RawWriteReg(0x02, (uint8_t)((r02 & ~0x40U) | 0x80U));
+    const uint32_t tConv0 = millis();
+    while ((millis() - tConv0) < maxWaitMs) {
+      delay(12);
+      uint8_t cur02 = 0;
+      if (sy6970RawReadReg(0x02, cur02) && (cur02 & 0x80U) == 0U) {
+        break;
+      }
+    }
+  }
+  uint8_t r0b = 0, r0e = 0, r12 = 0;
+  const bool ok0b = sy6970RawReadReg(0x0B, r0b);
+  const bool ok0e = sy6970RawReadReg(0x0E, r0e);
+  const bool ok12 = sy6970RawReadReg(0x12, r12);
+
+  const uint8_t chgStat = ok0b ? ((r0b >> 3) & 0x03U) : 0U;
+  outFull = (chgStat == 3U);
+  if (ok12) {
+    outChgMa = (uint16_t)((uint16_t)(r12 & 0x7FU) * 50U);
+  }
+  if (ok0e) {
+    const uint16_t mv = (uint16_t)(2304U + (uint16_t)(r0e & 0x7FU) * 20U);
+    float rawV = (float)mv / 1000.0f;
+    float irDrop =
+        min(0.224f, ((float)max<uint16_t>(outChgMa, 250U) / 1000.0f) *
+                        VTC6_IR_OHM);
+    outBattV = constrain(rawV - (outFull ? 0.0f : irDrop), 2.80f, 4.22f);
+  }
+}
+
+static void readSy6970OffChargeInfo(uint8_t &outPct, bool &outFull,
+                                    bool &outChgOff) {
+  outPct = s_rtcSleepBattPct;
+  float battV = 0.0f;
+  uint16_t chgMa = 0;
+  outFull = false;
+  outChgOff = false;
+
+  readSy6970OffAdcLive(battV, chgMa, outFull, 45UL);
+
+  Preferences pHud;
+  if (pHud.begin("t4s3_hud", true)) {
+    outChgOff = pHud.getBool("chgOff", false);
+    pHud.end();
+  }
+
+  if (outFull) {
+    outPct = 100;
+    return;
+  }
+  float ocvSoc = (battV > 2.60f) ? ocvToVtc6Soc(battV) : (float)outPct;
+  float chosenSoc = ocvSoc;
+  Preferences pBat;
+  if (pBat.begin("t4s3_bat", true)) {
+    if (pBat.getUChar("v", 0) == 1) {
+      float savedMah =
+          constrain(pBat.getFloat("remMah", -1.0f), 0.0f, VTC6_CAP_MAH);
+      if (savedMah >= 0.0f) {
+        float savedSoc = (savedMah / VTC6_CAP_MAH) * 100.0f;
+        if (battV <= 2.60f || fabsf(savedSoc - ocvSoc) <= 22.0f) {
+          chosenSoc = savedSoc;
+        }
+      }
+    }
+    pBat.end();
+  }
+  outPct = (uint8_t)constrain((int)lroundf(chosenSoc), 0, 100);
+}
+
+// Symmetric 12-step perimeter battery-charge LED gauge (sides bottom->top, then
+// top outer->center). Zero display/touch interaction — pure LEDs.
+static void renderChargeLedRingFrame(uint8_t pct, bool isFull,
+                                     uint32_t elapsedMs, uint32_t durMs) {
+  for (int i = 0; i < TOTAL_LEDS; i++) {
+    leds[i] = HudRgb(0, 0, 0);
+  }
+  if (durMs == 0UL || elapsedMs >= durMs) {
+    return;
+  }
+
+  const uint8_t cr = isFull ? 0 : (pct <= 20 ? 255 : 0);
+  const uint8_t cg = isFull ? 225 : (pct <= 20 ? 165 : 235);
+  const uint8_t cb = isFull ? 255 : (pct <= 20 ? 0 : 95);
+
+  const float targetLevel =
+      isFull ? 11.5f : constrain(((float)pct / 100.0f) * 11.5f, 1.0f, 11.5f);
+  const uint32_t riseMs = min<uint32_t>(550UL, durMs / 3UL);
+  const uint32_t fadeMs = min<uint32_t>(450UL, durMs / 3UL);
+
+  float riseFrac = (riseMs > 0UL)
+                       ? constrain((float)elapsedMs / (float)riseMs, 0.0f, 1.0f)
+                       : 1.0f;
+  // Smooth ease-out curve for crisp fill-up
+  riseFrac = 1.0f - (1.0f - riseFrac) * (1.0f - riseFrac);
+  const float curHead = targetLevel * riseFrac;
+
+  float envScale = 1.0f;
+  if (elapsedMs + fadeMs > durMs) {
+    envScale = constrain((float)(durMs - elapsedMs) / (float)fadeMs, 0.0f, 1.0f);
+  }
+
+  const float breathe =
+      0.5f + 0.5f * sinf((float)elapsedMs * (2.0f * 3.1415926f / 900.0f));
+  const float shimmerPos =
+      fmodf((float)elapsedMs * 0.011f, targetLevel + 3.0f) - 1.5f;
+
+  auto setRing = [&](int ringIdx, uint8_t r, uint8_t g, uint8_t b, float inten) {
+    const float clamped = constrain(inten * envScale, 0.0f, 1.0f);
+    const HudRgb px(gammaScale(r, clamped), gammaScale(g, clamped),
+                    gammaScale(b, clamped));
+    if (ringIdx >= 0 && ringIdx <= 6) {
+      const int sideI = 6 - ringIdx;
+      leds[NUM_TOP_LEDS + sideI] = px;
+      leds[NUM_TOP_LEDS + NUM_SIDE_LEDS + sideI] = px;
+    } else if (ringIdx >= 7 && ringIdx <= 11) {
+      const int dx = ringIdx - 7;
+      leds[dx] = px;
+      if (dx != 4) {
+        leds[8 - dx] = px;
+      }
+    }
+  };
+
+  for (int k = 0; k <= 11; k++) {
+    const float d = curHead - (float)k;
+    if (d < 0.0f) {
+      continue;
+    }
+    const float fill = constrain(d + 0.20f, 0.0f, 1.0f);
+    if (isFull) {
+      const float inten = fill * (0.55f + 0.40f * breathe);
+      setRing(k, cr, cg, cb, inten);
+    } else {
+      const bool isTip = (d < 1.05f && riseFrac >= 0.99f);
+      float inten = fill * 0.68f;
+      if (isTip) {
+        inten = 0.28f + 0.72f * breathe;
+      } else {
+        const float sw = fabsf((float)k - shimmerPos);
+        if (sw < 1.6f) {
+          inten += (1.0f - sw / 1.6f) * 0.30f;
+        }
+      }
+      setRing(k, cr, cg, cb, inten);
+    }
+  }
+}
+
+static bool cst226WakePollTouched(bool &outExplicitLift);
+
+// Plays the LED battery-charge gauge while OFF (deep sleep or shutdown) without
+// touching AMOLED or CST226SE.
+// Returns: 0 = completed/unplugged, 1 = BTN2 pressed (hand over to boot hold),
+//          2 = Touch pressed (hand over to boot hold).
+static uint8_t playOffChargingLedAnim(uint8_t pct, bool isFull, uint32_t durMs,
+                                      bool allowWakeBreak,
+                                      bool ledBusAlreadyReady,
+                                      bool pollVbusDrop) {
+  initGamma22Lut();
+  if (!ledBusAlreadyReady) {
+    pinMode(PIN_5V_EN, OUTPUT);
+    digitalWrite(PIN_5V_EN, HIGH);
+    delay(20);
+#if HUD_LED_DRIVER_HD107S
+    ledBus.begin(PIN_LED_DATA, leds, TOTAL_LEDS, PIN_LED_CLK);
+#else
+    ledBus.begin(PIN_LED_DATA, leds, TOTAL_LEDS);
+#endif
+  }
+  ledBus.setBrightness(140);
+  ledBus.clear(true);
+
+  const uint32_t t0 = millis();
+  uint32_t lastVbusCheckMs = t0;
+  uint8_t wakeHandover = 0;
+
+  while ((millis() - t0) < durMs) {
+    const uint32_t now = millis();
+    if (allowWakeBreak) {
+      if (digitalRead(PIN_BTN_2) == LOW) {
+        wakeHandover = 1;
+        break;
+      }
+      bool tpLift = false;
+      if (digitalRead(PIN_TP_INT) == LOW ||
+          (pollVbusDrop && cst226WakePollTouched(tpLift))) {
+        wakeHandover = 2;
+        break;
+      }
+    }
+    if (pollVbusDrop && (now - lastVbusCheckMs) >= 200UL) {
+      lastVbusCheckMs = now;
+      if (!probeSy6970OffVbusQuick()) {
+        s_rtcWasVbusOnSleep = false;
+        break;
+      }
+    }
+    renderChargeLedRingFrame(pct, isFull, now - t0, durMs);
+    ledBus.show(true);
+    delay(16);
+  }
+
+  if (wakeHandover != 0) {
+    // Keep PIN_5V_EN & ledBus live so caller seamlessly transitions into the
+    // 1.1s cyan boot-hold ring.
+    ledBus.setBrightness(200);
+    return wakeHandover;
+  }
+
+  ledBus.clear(true);
+  delay(8);
+  ledBus.endForSleep();
+  if (!ledBusAlreadyReady) {
+    digitalWrite(PIN_5V_EN, LOW);
+  }
+  return 0;
+}
+
+static void armDeepSleepWakeupsAndSleep(bool waitFingerRelease,
+                                        bool keepExistingHold = false) {
   pinMode(PIN_TP_INT, INPUT_PULLUP);
+  pinMode(PIN_BTN_2, INPUT_PULLUP);
   if (waitFingerRelease) {
     uint32_t waitStart = millis();
     uint32_t highSince = 0;
     while ((millis() - waitStart) < 2200UL) {
-      if (digitalRead(PIN_TP_INT) == HIGH) {
+      if (digitalRead(PIN_TP_INT) == HIGH && digitalRead(PIN_BTN_2) == HIGH) {
         if (highSince == 0)
           highSince = millis();
         if ((millis() - highSince) >= 140UL)
@@ -3253,14 +4082,19 @@ static void armDeepSleepWakeupsAndSleep(bool waitFingerRelease) {
   }
 
   // Keep CST226SE touch controller powered & out of reset while AMOLED stays in
-  // SLPIN
-  pinMode(PIN_PMU_EN, OUTPUT);
-  digitalWrite(PIN_PMU_EN, HIGH);
-  pinMode(PIN_TP_RST, OUTPUT);
-  digitalWrite(PIN_TP_RST, HIGH);
-  gpio_hold_en((gpio_num_t)PIN_PMU_EN);
-  gpio_hold_en((gpio_num_t)PIN_TP_RST);
-  gpio_deep_sleep_hold_en();
+  // SLPIN. When keepExistingHold is true (fast wake-and-resleep), leave the
+  // existing hardware pad hold untouched so PIN_PMU_EN & PIN_TP_RST never dip.
+  if (!keepExistingHold) {
+    gpio_set_level((gpio_num_t)PIN_PMU_EN, 1);
+    gpio_set_direction((gpio_num_t)PIN_PMU_EN, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)PIN_PMU_EN, 1);
+    gpio_set_level((gpio_num_t)PIN_TP_RST, 1);
+    gpio_set_direction((gpio_num_t)PIN_TP_RST, GPIO_MODE_OUTPUT);
+    gpio_set_level((gpio_num_t)PIN_TP_RST, 1);
+    gpio_hold_en((gpio_num_t)PIN_PMU_EN);
+    gpio_hold_en((gpio_num_t)PIN_TP_RST);
+    gpio_deep_sleep_hold_en();
+  }
 
   // Wake Source 1: BTN 2 (RTC_GPIO21 LOW -> instant wake)
   rtc_gpio_init((gpio_num_t)PIN_BTN_2);
@@ -3269,12 +4103,31 @@ static void armDeepSleepWakeupsAndSleep(bool waitFingerRelease) {
   rtc_gpio_pulldown_dis((gpio_num_t)PIN_BTN_2);
   esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_BTN_2, 0);
 
-  // Wake Source 2: Screen Touch IRQ (RTC_GPIO8 LOW -> instant tap-to-wake)
+  // Wake Source 2: Screen Touch IRQ (RTC_GPIO8 LOW -> instant tap-to-wake) +
+  // SY6970 PMU INT (RTC_GPIO5 LOW -> instant LED wake on USB-C plug/unplug).
   rtc_gpio_init((gpio_num_t)PIN_TP_INT);
   rtc_gpio_set_direction((gpio_num_t)PIN_TP_INT, RTC_GPIO_MODE_INPUT_ONLY);
   rtc_gpio_pullup_en((gpio_num_t)PIN_TP_INT);
   rtc_gpio_pulldown_dis((gpio_num_t)PIN_TP_INT);
-  esp_sleep_enable_ext1_wakeup(1ULL << PIN_TP_INT, ESP_EXT1_WAKEUP_ANY_LOW);
+
+  rtc_gpio_init((gpio_num_t)PIN_PMU_IRQ);
+  rtc_gpio_set_direction((gpio_num_t)PIN_PMU_IRQ, RTC_GPIO_MODE_INPUT_ONLY);
+  rtc_gpio_pullup_en((gpio_num_t)PIN_PMU_IRQ);
+  rtc_gpio_pulldown_dis((gpio_num_t)PIN_PMU_IRQ);
+  delayMicroseconds(50);
+
+  uint64_t ext1Mask = (1ULL << PIN_TP_INT);
+  const bool pmuIrqIdleHigh = (rtc_gpio_get_level((gpio_num_t)PIN_PMU_IRQ) == 1);
+  if (pmuIrqIdleHigh) {
+    ext1Mask |= (1ULL << PIN_PMU_IRQ);
+  }
+  esp_sleep_enable_ext1_wakeup(ext1Mask, ESP_EXT1_WAKEUP_ANY_LOW);
+
+  // Wake Source 3: 1.5s RTC timer poll so plugging/unplugging USB-C while OFF
+  // always triggers the LED charge gauge even if SY6970 INT doesn't fire EXT1.
+  // Pad holds stay locked across timer polls and CST226SE I2C is checked on
+  // every wake, so touch-to-wake is never reset or missed.
+  esp_sleep_enable_timer_wakeup(1500000ULL);
 
   esp_deep_sleep_start();
 }
@@ -3412,17 +4265,51 @@ void enterDeepSleep() {
     delay(25);
   }
 
-  // Put QSPI AMOLED panel into SLPIN (black) OUTSIDE xWireMutex so an I2C bus
-  // fault can never prevent display shutdown while keeping CST226SE alive.
+  // Snapshot VBUS/battery state for RTC deep-sleep LED charge detection, then
+  // put QSPI AMOLED panel into SLPIN (black) immediately while keeping CST226SE
+  // alive. If USB-C is plugged in while shutting down, show the LED charge
+  // gauge cleanly with the screen already off.
+  bool sleepVbus = S.vbusPresent;
+  uint8_t sleepPct = S.battPct;
+  bool sleepFull = (S.chgStatus == 3 && S.vbusPresent);
+  if (xWireMutex && xSemaphoreTake(xWireMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
+    sleepVbus = hudIsSy6970VbusPresentLocked();
+    if (sleepVbus && S.battPresent) {
+      const uint8_t st = (uint8_t)amoled.SY.chargeStatus();
+      sleepFull = (st == 3);
+      if (sleepFull)
+        sleepPct = 100;
+    }
+    xSemaphoreGive(xWireMutex);
+  }
+  s_rtcWasVbusOnSleep = sleepVbus;
+  s_rtcSleepBattPct = sleepPct;
+
   DisplayFastEngine::instance().suspendForSleep(500);
   amoled.setBrightness(0);
   amoled.disp_sleep();
+
+  if (sleepVbus && S.battPresent && !S.chargeDisabled) {
+    (void)playOffChargingLedAnim(sleepPct, sleepFull, 1800UL, false, false,
+                                 false);
+  }
 
   if (xWireMutex && xSemaphoreTake(xWireMutex, pdMS_TO_TICKS(250)) == pdTRUE) {
     if (bmi && S.imuOnline) {
       bmi->suspend();
     }
-    amoled.SY.disableADCMeasure();
+    // Keep SY6970 hardware buck charger running reliably during deep sleep:
+    // disable 40s I2C watchdog so it never resets IINLIM/ICHG while asleep.
+    amoled.SY.disableWatchdog();
+    amoled.SY.writeRegister(0x0D, 0x91);
+    enforceSy6970InputLimit3250Locked();
+    if (!S.chargeDisabled && S.battPresent) {
+      amoled.SY.enableCharge();
+    } else {
+      amoled.SY.disableCharge();
+      setSy6970FastChargeMa(0);
+    }
+    setSy6970RegMasked(0x02, 0xC0, 0x00); // Stop CONV_START + CONV_RATE ADC
     amoled.SY.disableOTG();
     xSemaphoreGive(xWireMutex);
   }
@@ -3484,38 +4371,121 @@ static bool cst226WakePollTouched(bool &outExplicitLift) {
 
 static void verifyTouchLongPressWakeOrResleep() {
   const esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
-  gpio_deep_sleep_hold_dis();
-  gpio_hold_dis((gpio_num_t)PIN_PMU_EN);
-  gpio_hold_dis((gpio_num_t)PIN_TP_RST);
-  pinMode(PIN_PMU_EN, OUTPUT);
-  digitalWrite(PIN_PMU_EN, HIGH);
-  pinMode(PIN_TP_RST, OUTPUT);
-  digitalWrite(PIN_TP_RST, HIGH);
+  const uint64_t ext1Status =
+      (wakeCause == ESP_SLEEP_WAKEUP_EXT1) ? esp_sleep_get_ext1_wakeup_status()
+                                           : 0ULL;
   rtc_gpio_deinit((gpio_num_t)PIN_BTN_2);
   rtc_gpio_deinit((gpio_num_t)PIN_TP_INT);
+  rtc_gpio_deinit((gpio_num_t)PIN_PMU_IRQ);
   pinMode(PIN_BTN_2, INPUT_PULLUP);
   pinMode(PIN_TP_INT, INPUT_PULLUP);
+  pinMode(PIN_PMU_IRQ, INPUT_PULLUP);
 
-  if (wakeCause != ESP_SLEEP_WAKEUP_EXT0 &&
-      wakeCause != ESP_SLEEP_WAKEUP_EXT1) {
+  // Determine effective wake source:
+  // - EXT1 on PIN_PMU_IRQ (SY6970 INT on USB-C plug/unplug) or fallback TIMER
+  //   drives the LED-only charging gauge WITHOUT ever waking AMOLED or
+  //   disturbing PIN_PMU_EN/PIN_TP_RST hold!
+  // - Always give live BTN2 or touch press priority so touch-to-wake is never
+  //   interrupted.
+  const bool wokeByTouch =
+      (wakeCause == ESP_SLEEP_WAKEUP_EXT1) &&
+      ((ext1Status & (1ULL << PIN_TP_INT)) != 0ULL);
+  const bool wokeByPmuIrq =
+      (wakeCause == ESP_SLEEP_WAKEUP_EXT1) && !wokeByTouch &&
+      ((ext1Status & (1ULL << PIN_PMU_IRQ)) != 0ULL);
+
+  esp_sleep_wakeup_cause_t effWakeCause = wakeCause;
+  bool ledBusAlreadyUp = false;
+  bool wireAlreadyUp = false;
+  if (wokeByPmuIrq || wakeCause == ESP_SLEEP_WAKEUP_TIMER) {
+    const bool btnPressedNow = (digitalRead(PIN_BTN_2) == LOW);
+    const bool tpPressedNow = (digitalRead(PIN_TP_INT) == LOW);
+    if (btnPressedNow) {
+      effWakeCause = ESP_SLEEP_WAKEUP_EXT0;
+    } else if (tpPressedNow) {
+      effWakeCause = ESP_SLEEP_WAKEUP_EXT1;
+    } else {
+      Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000);
+      // Also poll CST226SE over I2C: if a finger landed during the ~150ms ROM
+      // wake window, PIN_TP_INT may already be HIGH again while I2C still
+      // reports an active touch — immediately promote to touch-to-wake!
+      bool tpWakeLift = false;
+      if (cst226WakePollTouched(tpWakeLift)) {
+        effWakeCause = ESP_SLEEP_WAKEUP_EXT1;
+        wireAlreadyUp = true;
+      } else {
+        bool vbusNow = probeSy6970OffVbusQuick();
+        // Right on SY6970 INT edge, allow brief qualification settle if first
+        // read saw 0 before BUS_GD/PG_STAT latched.
+        if (!vbusNow && wokeByPmuIrq) {
+          delay(45);
+          vbusNow = probeSy6970OffVbusQuick();
+        }
+        if (!vbusNow) {
+          s_rtcWasVbusOnSleep = false;
+          Wire.end();
+          armDeepSleepWakeupsAndSleep(false, true);
+        }
+        if (s_rtcWasVbusOnSleep) {
+          // Already plugged in & already showed LED charge gauge — re-sleep
+          // fast while keeping PIN_PMU_EN & PIN_TP_RST continuously held HIGH.
+          Wire.end();
+          armDeepSleepWakeupsAndSleep(false, true);
+        }
+        s_rtcWasVbusOnSleep = true;
+        uint8_t pct = s_rtcSleepBattPct;
+        bool isFull = false;
+        bool chgOff = false;
+        readSy6970OffChargeInfo(pct, isFull, chgOff);
+        s_rtcSleepBattPct = pct;
+        sy6970StopAdcRaw();
+        if (chgOff) {
+          Wire.end();
+          armDeepSleepWakeupsAndSleep(false, true);
+        }
+        const uint8_t wakeHandover = playOffChargingLedAnim(
+            pct, isFull, CHARGE_INDICATOR_MS, true, false, true);
+        if (wakeHandover == 0) {
+          Wire.end();
+          armDeepSleepWakeupsAndSleep(false, true);
+        }
+        // User pressed BTN2 or touched screen mid-LED-animation: hand straight
+        // into the 1.1s cyan boot-hold ring with zero gap.
+        effWakeCause = (wakeHandover == 1) ? ESP_SLEEP_WAKEUP_EXT0
+                                           : ESP_SLEEP_WAKEUP_EXT1;
+        ledBusAlreadyUp = true;
+        wireAlreadyUp = true;
+      }
+    }
+  }
+
+  // Glitch-free handoff of PIN_PMU_EN & PIN_TP_RST from deep-sleep hold to
+  // normal HIGH outputs (keeps CST226SE alive with zero reset pulse!).
+  releaseDeepSleepPinHoldsGlitchFree();
+
+  if (effWakeCause != ESP_SLEEP_WAKEUP_EXT0 &&
+      effWakeCause != ESP_SLEEP_WAKEUP_EXT1) {
     return;
   }
 
-  pinMode(PIN_5V_EN, OUTPUT);
-  digitalWrite(PIN_5V_EN, HIGH);
-  initGamma22Lut();
-  delay(25);
+  if (!ledBusAlreadyUp) {
+    pinMode(PIN_5V_EN, OUTPUT);
+    digitalWrite(PIN_5V_EN, HIGH);
+    initGamma22Lut();
+    delay(25);
 
 #if HUD_LED_DRIVER_HD107S
-  ledBus.begin(PIN_LED_DATA, leds, TOTAL_LEDS, PIN_LED_CLK);
+    ledBus.begin(PIN_LED_DATA, leds, TOTAL_LEDS, PIN_LED_CLK);
 #else
-  ledBus.begin(PIN_LED_DATA, leds, TOTAL_LEDS);
+    ledBus.begin(PIN_LED_DATA, leds, TOTAL_LEDS);
 #endif
-  ledBus.setBrightness(200);
-  ledBus.clear(true);
+    ledBus.setBrightness(200);
+    ledBus.clear(true);
+  }
 
-  if (wakeCause == ESP_SLEEP_WAKEUP_EXT1) {
+  if (effWakeCause == ESP_SLEEP_WAKEUP_EXT1 && !wireAlreadyUp) {
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000);
+    wireAlreadyUp = true;
   }
 
   constexpr uint32_t kHoldMs = 1100UL;
@@ -3543,7 +4513,7 @@ static void verifyTouchLongPressWakeOrResleep() {
     const uint32_t now = millis();
     const bool btnHeld = (digitalRead(PIN_BTN_2) == LOW);
     bool touchHeld = false;
-    if (wakeCause == ESP_SLEEP_WAKEUP_EXT1) {
+    if (effWakeCause == ESP_SLEEP_WAKEUP_EXT1) {
       bool explicitLift = false;
       const bool i2cTouched = cst226WakePollTouched(explicitLift);
       const bool irqLow = (digitalRead(PIN_TP_INT) == LOW);
@@ -3556,7 +4526,7 @@ static void verifyTouchLongPressWakeOrResleep() {
       lastHeldMs = now;
     }
     const uint32_t releaseTimeoutMs =
-        (wakeCause == ESP_SLEEP_WAKEUP_EXT0) ? 45UL : 130UL;
+        (effWakeCause == ESP_SLEEP_WAKEUP_EXT0) ? 45UL : 130UL;
     if ((now - lastHeldMs) >= releaseTimeoutMs) {
       break;
     }
@@ -3594,14 +4564,36 @@ static void verifyTouchLongPressWakeOrResleep() {
       ledBus.show(true);
       delay(30);
     }
-    ledBus.clear(true);
-    delay(8);
-    ledBus.endForSleep();
-    if (wakeCause == ESP_SLEEP_WAKEUP_EXT1) {
-      Wire.end();
+    // If charging while OFF, a short tap/button press shows the 3-second
+    // LED battery-charge gauge without touching AMOLED or CST226SE.
+    if (!wireAlreadyUp) {
+      Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000);
+      wireAlreadyUp = true;
     }
+    const bool vbusNow = probeSy6970OffVbusQuick();
+    s_rtcWasVbusOnSleep = vbusNow;
+    bool showedChgLeds = false;
+    if (vbusNow) {
+      uint8_t pct = s_rtcSleepBattPct;
+      bool isFull = false;
+      bool chgOff = false;
+      readSy6970OffChargeInfo(pct, isFull, chgOff);
+      s_rtcSleepBattPct = pct;
+      sy6970StopAdcRaw();
+      if (!chgOff) {
+        (void)playOffChargingLedAnim(pct, isFull, CHARGE_INDICATOR_MS, false,
+                                     true, true);
+        showedChgLeds = true;
+      }
+    }
+    if (!showedChgLeds) {
+      ledBus.clear(true);
+      delay(8);
+      ledBus.endForSleep();
+    }
+    Wire.end();
     digitalWrite(PIN_5V_EN, LOW);
-    armDeepSleepWakeupsAndSleep(false);
+    armDeepSleepWakeupsAndSleep(false, false);
   }
 
   for (int i = 0; i < TOTAL_LEDS; i++)
@@ -3614,8 +4606,9 @@ static void verifyTouchLongPressWakeOrResleep() {
   setGammaLed(4, 0, 229, 255, 0.50f);
   setGammaLed(5, 0, 230, 140, 0.35f);
   ledBus.show(true);
+  ledBus.endForSleep();
 
-  if (wakeCause == ESP_SLEEP_WAKEUP_EXT1) {
+  if (wireAlreadyUp) {
     Wire.end();
   }
   s_wakeHoldCompleted = true;
@@ -4650,6 +5643,20 @@ void updateHardwareLeds(const HUDState &st) {
       }
     } else {
       s_gnssAdeqFlashUntilMs = 0;
+    }
+  } else if (activeStageDef.type == TYPE_TRACK &&
+             st.track.overtakeBannerSec > 1.8f && enableDeltaLeds) {
+    // Celebratory Overtake LED Wave (Purple for P1, Emerald/Cyan for P2+)
+    const bool tookP1 = (st.track.overtakeNewPos == 1);
+    const uint32_t phase = (nowMs / 55UL) % 10UL;
+    const int radius = (phase <= 4UL) ? (int)phase : (int)(9UL - phase);
+    const uint8_t cr = tookP1 ? 224 : 0;
+    const uint8_t cg = tookP1 ? 64 : 235;
+    const uint8_t cb = tookP1 ? 251 : 170;
+    for (int k = 0; k < NUM_TOP_LEDS; k++) {
+      const int d = abs(k - 4);
+      const float brt = (d == radius) ? 1.0f : ((d < radius) ? 0.35f : 0.08f);
+      setGammaLed((uint8_t)k, cr, cg, cb, brt);
     }
   } else {
     // 6. Center-Out Delta LEDs (Non-Linear 0..1s->2.5, 1..5s->MAX or Linear)
@@ -8524,6 +9531,41 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           }
           showHudToast(tMsg, COLOR_AMBER, 2400);
         }
+
+        // Auto-Detect Nearby Circuit on Arrival (when stationary with GNSS lock
+        // and either on FREE TRACK or far from the currently selected track)
+        if (curSt.type == TYPE_TRACK && S.gpsFixOk && !S.demoSimOn &&
+            S.speedKph < 8.0f &&
+            !hud_pure::isNullIslandCoord(S.gpsLat, S.gpsLon)) {
+          const TrackGateSpec actTrkNow =
+              TrackSessionManager::instance().getActiveTrack();
+          const bool needNearScan =
+              (!actTrkNow.sf.valid || strcmp(actTrkNow.id, "FREE") == 0 ||
+               curFar);
+          if (needNearScan) {
+            float nearKm = 999.0f;
+            char nearName[24] = "";
+            char nearId[20] = "";
+            const int16_t nearIdx =
+                TrackSessionManager::instance().findNearestTrackIndex(
+                    S.gpsLat, S.gpsLon, 3.0f, nearKm, nearName,
+                    sizeof(nearName), nearId, sizeof(nearId), true);
+            if (nearIdx >= 0 && nearId[0] &&
+                strcmp(nearId, S.autoDetectDismissedId) != 0) {
+              S.autoDetectTrackReady = true;
+              strlcpy(S.autoDetectTrackId, nearId, sizeof(S.autoDetectTrackId));
+              strlcpy(S.autoDetectTrackName, nearName,
+                      sizeof(S.autoDetectTrackName));
+              S.autoDetectTrackDistKm = nearKm;
+            } else {
+              S.autoDetectTrackReady = false;
+            }
+          } else {
+            S.autoDetectTrackReady = false;
+          }
+        } else if (S.speedKph >= 12.0f || curSt.type != TYPE_TRACK) {
+          S.autoDetectTrackReady = false;
+        }
       }
 
       // 7-dot Friction Circle G-trail at ~25Hz
@@ -8812,10 +9854,24 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           }
         }
 
+        // USB-C plug/unplug edge: always persist battery NVS & drive 3-second
+        // charging indicator (compact banner when screen ON, LED gauge when OFF)
+        bool vbusDropped = (prevVbus && !pmicVbus);
+        bool vbusReconnected = (!prevVbus && pmicVbus);
+        prevVbus = pmicVbus;
+        if (vbusDropped || vbusReconnected) {
+          s_saveBattNvsReq = true;
+          lastBattSaveMs = nowMs;
+          lastSavedMah = S.battRemMah;
+          hud_pure::ChargePopupState chgSt = hudGetChargePopupSnap();
+          hud_pure::onChargeVbusEdge(chgSt, vbusReconnected, vbusDropped,
+                                     !S.chargeDisabled, nowMs,
+                                     CHARGE_INDICATOR_MS, S.screenTimedOut);
+          hudSetChargePopupSnap(chgSt);
+        }
+
 #if HUD_TESTING_DISABLE_ERRORS
         (void)lowBattCritSec;
-        (void)prevVbus;
-        prevVbus = pmicVbus;
         S.lowBattStage = 0;
         S.ignSleepActive = false;
 #else
@@ -8878,14 +9934,6 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         }
 
         // Car-Ignition USB Auto-Sleep (15s cancelable countdown on VBUS drop)
-        bool vbusDropped = (prevVbus && !pmicVbus);
-        bool vbusReconnected = (!prevVbus && pmicVbus);
-        prevVbus = pmicVbus;
-        if (vbusDropped || vbusReconnected) {
-          s_saveBattNvsReq = true;
-          lastBattSaveMs = nowMs;
-          lastSavedMah = S.battRemMah;
-        }
         bool sleepInhibited = (S.runState == STATE_STAGING_COUNTDOWN ||
                                S.runState == STATE_RUNNING ||
                                S.speedKph > 3.0f || S.recce.active);
@@ -9093,6 +10141,21 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         if (st.type == TYPE_TRACK) {
           const TrackGateSpec trk =
               TrackSessionManager::instance().getActiveTrack();
+          // Lax Free Track + Friends Mode: if no track JSON and no custom S/F
+          // gate exist yet, auto-drop a shared S/F loop gate here so friends
+          // running different variants all get timed laps around this zone.
+          if (S.stageIdx == 0 && !S.demoSimOn && !trk.sf.valid &&
+              !S.customGateValid[0] && S.gpsFixOk &&
+              !hud_pure::isNullIslandCoord(S.gpsLat, S.gpsLon)) {
+            S.freeGateSeparated = false;
+            S.customLat[0] = S.gpsLat;
+            S.customLon[0] = S.gpsLon;
+            S.customGateValid[0] = true;
+            S.gpsGatePassed = false;
+            showHudToast(S.uiLang == LANG_ES ? "META S/F AUTO FIJADA"
+                                             : "AUTO S/F GATE SET",
+                         hudCol(COLOR_CYAN), 1400);
+          }
           const bool hasSfGate =
               (!S.demoSimOn &&
                (trk.sf.valid ||
@@ -9101,6 +10164,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           // VALID flying laps
           S.track.curLapFlag = hasSfGate ? LAP_OUTLAP : LAP_VALID;
         }
+        s_handoverStillSec = 0.0f;
+        s_handoverDismissed = false;
         showHudToast(S.uiLang == LANG_ES ? "AUTO INICIO · GRABANDO"
                                          : "AUTO START · RECORDING",
                      hudCol(COLOR_EMERALD), 1200);
@@ -9108,8 +10173,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         const bool discardJunk = hud_pure::shouldDiscardFriendsRun(
             S.friendsStintLaps, S.friendsStintDistM, S.elapsedSec);
         if (discardJunk) {
-          stopActiveStageRunLocked(S.uiLang == LANG_ES ? "DESCARTADO (0 VTA)"
-                                                       : "IGNORED (0 LAPS)",
+          stopActiveStageRunLocked(S.uiLang == LANG_ES ? "CAMBIO DE PILOTO"
+                                                       : "DRIVER SWAP",
                                    true);
         } else {
           S.friendsLastSummaryDriverIdx = S.activeDriverIdx;
@@ -9117,11 +10182,15 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
           stopActiveStageRunLocked(S.uiLang == LANG_ES ? "TANDA FINALIZADA"
                                                        : "STINT COMPLETE",
                                    false);
-          S.pitOverlayOpen = true;
-          S.pitTab = PIT_TAB_DRIVERS;
-          S.friendsOverlayTab = 1;
-          S.pitFocusIdx = (int8_t)S.activeDriverIdx;
         }
+        // 30s stopped in Friends Mode -> open Driver Swap menu directly
+        S.pitOverlayOpen = true;
+        S.pitTab = PIT_TAB_DRIVERS;
+        S.friendsOverlayTab = 0;
+        S.pitFocusIdx = (int8_t)S.activeDriverIdx;
+        s_handoverStillSec = 0.0f;
+        s_handoverDismissed = true;
+        AudioEngine::instance().enqueueTone(1480, 35, 0.25f, 2, 40, false);
       }
       if (S.runState == STATE_RUNNING || S.recce.active) {
         const float preStepDistM = S.distMeters;
@@ -9172,13 +10241,18 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
               (st.type == TYPE_TRACK &&
                TrackSessionManager::instance().getActiveTrack().sf.valid);
           if (unifiedSf && S.customGateValid[S.stageIdx] && !trackHas2DSf) {
+            const bool laxFriendsSf =
+                (S.friendsModeLocked && S.stageIdx == 0 && st.type == TYPE_TRACK);
+            const float armDistM = laxFriendsSf ? 40.0f : 45.0f;
+            const float hitRadM = laxFriendsSf ? 28.0f : 20.0f;
+            const float minSec = laxFriendsSf ? 8.0f : 10.0f;
             float dGate =
                 gpsDistApproxM(S.gpsLat, S.gpsLon, S.customLat[S.stageIdx],
                                S.customLon[S.stageIdx]);
-            if (dGate > 45.0f && S.distMeters > 80.0f) {
+            if (dGate > armDistM && S.distMeters > 80.0f) {
               S.gpsGatePassed = true;
-            } else if (S.gpsGatePassed && dGate <= 20.0f &&
-                       S.elapsedSec >= 10.0f) {
+            } else if (S.gpsGatePassed && dGate <= hitRadM &&
+                       S.elapsedSec >= minSec) {
               S.gpsGatePassed = false;
               if (st.type == TYPE_TRACK) {
                 customTrackGateHit = true;
@@ -9598,6 +10672,7 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
             TrackProEngine::instance().armPostCrossingStart(
                 hotOverM, hotOverS, trackStepCurLat, trackStepCurLon, hotSpdKph,
                 hotCrossEpochSec, hotHasCrossEpoch, trackStepCurEpochSec);
+            hudTriggerLapSyncMarker(max<uint8_t>(1U, S.lapNum), nowMs);
             showHudToast(S.uiLang == LANG_ES ? "VUELTA RÁPIDA · ¡YA!"
                                              : "HOT LAP · GO!",
                          hudCol(COLOR_EMERALD), 1200);
@@ -9623,6 +10698,8 @@ void sensorTelemetryTask(void * /*pvParameters*/) {
         S.isLogging = logOpenNow;
         if (logOpenNow && !s_prevLogOpen) {
           s_logRunStartMs = nowMs;
+        } else if (!logOpenNow && s_prevLogOpen) {
+          s_fsCacheRefreshReq.store(true, std::memory_order_release);
         }
         s_prevLogOpen = logOpenNow;
         if (S.isLogging) {
@@ -11928,6 +13005,659 @@ void renderBleOverlay(const HUDState &st) {
   }
 }
 
+// ============================================================================
+// VERTICALLY SCROLLABLE PADDOCK MENU LAYOUT & MOMENTUM ENGINE
+// ============================================================================
+static constexpr int16_t MENU_TAB_BAR_H = 42;
+static constexpr int16_t MENU_SEC_BAR_Y = 45;
+static constexpr int16_t MENU_SEC_BAR_H = 28;
+static constexpr int16_t MENU_VIEW_TOP = 76;
+static constexpr int16_t MENU_VIEW_BOT_FULL = 428;
+static constexpr int16_t MENU_VIEW_BOT_CAR = 373;
+static constexpr int16_t MENU_ROW_TILE_H = 72;
+static constexpr int16_t MENU_ROW_GAP = 6;
+static constexpr int16_t MENU_SEC_HDR_H = 26;
+static constexpr int16_t MENU_DRIVE_SESSION_H = 350;
+static constexpr int16_t MENU_SCROLLBAR_X = 593;
+static constexpr int16_t MENU_CONTENT_X = 10;
+static constexpr int16_t MENU_FULL_W = 578;
+static constexpr int16_t MENU_HALF_W = 285;
+static constexpr int16_t MENU_RIGHT_X = 303;
+
+enum MenuRowKind : uint8_t {
+  MROW_SECTION = 0,
+  MROW_PAIR = 1,
+  MROW_FULL = 2,
+  MROW_SLIDER = 3,
+  MROW_DRIVE_SESSION = 4
+};
+
+struct MenuRowDef {
+  MenuRowKind kind;
+  int16_t y;
+  int16_t h;
+  int8_t leftItem;
+  int8_t rightItem;
+  const char *secEn;
+  const char *secEs;
+  uint16_t secCol;
+};
+
+struct MenuSectionAnchor {
+  const char *pillEn;
+  const char *pillEs;
+  int16_t y;
+  uint16_t accentCol;
+};
+
+struct MenuLayout {
+  static constexpr uint8_t MAX_ROWS = 28;
+  static constexpr uint8_t MAX_SECS = 4;
+  MenuRowDef rows[MAX_ROWS];
+  uint8_t rowCount = 0;
+  MenuSectionAnchor secs[MAX_SECS];
+  uint8_t secCount = 0;
+  int16_t contentHeight = 0;
+  int16_t viewTop = MENU_VIEW_TOP;
+  int16_t viewBottom = MENU_VIEW_BOT_FULL;
+};
+
+struct MenuScrollState {
+  float y[MENU_TAB_COUNT] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float velY = 0.0f;
+  bool dragging = false;
+  bool animTargetActive = false;
+  float animTargetY = 0.0f;
+  float startScrollY = 0.0f;
+  int16_t dragStartY = 0;
+};
+static MenuScrollState s_menuScroll;
+
+static void buildMenuLayout(const HUDState &st, MenuTab tab, MenuLayout &out) {
+  out.rowCount = 0;
+  out.secCount = 0;
+  out.viewTop = MENU_VIEW_TOP;
+  out.viewBottom =
+      (tab == TAB_VEHICLE) ? MENU_VIEW_BOT_CAR : MENU_VIEW_BOT_FULL;
+  int16_t cy = 4;
+
+  auto addSec = [&](const char *pillEn, const char *pillEs, const char *hdrEn,
+                    const char *hdrEs, uint16_t col, bool drawHdr) {
+    if (out.secCount < MenuLayout::MAX_SECS) {
+      out.secs[out.secCount++] = {pillEn, pillEs, max<int16_t>(0, cy - 2), col};
+    }
+    if (drawHdr && out.rowCount < MenuLayout::MAX_ROWS) {
+      out.rows[out.rowCount++] = {MROW_SECTION, cy, MENU_SEC_HDR_H, -1, -1,
+                                  hdrEn, hdrEs, col};
+      cy += MENU_SEC_HDR_H + 4;
+    }
+  };
+  auto addPair = [&](int8_t lIdx, int8_t rIdx) {
+    if (out.rowCount < MenuLayout::MAX_ROWS) {
+      out.rows[out.rowCount++] = {MROW_PAIR, cy, MENU_ROW_TILE_H, lIdx, rIdx,
+                                  nullptr, nullptr, COLOR_CYAN};
+      cy += MENU_ROW_TILE_H + MENU_ROW_GAP;
+    }
+  };
+  auto addFull = [&](int8_t idx) {
+    if (out.rowCount < MenuLayout::MAX_ROWS) {
+      out.rows[out.rowCount++] = {MROW_FULL, cy, MENU_ROW_TILE_H, idx, -1,
+                                  nullptr, nullptr, COLOR_CYAN};
+      cy += MENU_ROW_TILE_H + MENU_ROW_GAP;
+    }
+  };
+  auto addSlider = [&](int8_t idx) {
+    if (out.rowCount < MenuLayout::MAX_ROWS) {
+      out.rows[out.rowCount++] = {MROW_SLIDER, cy, MENU_ROW_TILE_H, idx, -1,
+                                  nullptr, nullptr, COLOR_CYAN};
+      cy += MENU_ROW_TILE_H + MENU_ROW_GAP;
+    }
+  };
+
+  if (tab == TAB_STAGES) {
+    addSec("SESSION", "SESIÓN", nullptr, nullptr, COLOR_EMERALD_BRIGHT, false);
+    if (out.rowCount < MenuLayout::MAX_ROWS) {
+      out.rows[out.rowCount++] = {MROW_DRIVE_SESSION, 0, MENU_DRIVE_SESSION_H,
+                                  0, -1, nullptr, nullptr,
+                                  COLOR_EMERALD_BRIGHT};
+    }
+    cy = MENU_DRIVE_SESSION_H + 8;
+
+    addSec("TRACK & PIT", "PISTA Y BOX", "TRACK & PIT RULES",
+           "REGLAS PISTA Y BOXES", COLOR_CYAN, true);
+    addPair(DRV_IDX_STINT, DRV_IDX_TRACK_LIMITS);
+    addPair(DRV_IDX_PIT_LANE, DRV_IDX_PIT_SPEED);
+    addPair(DRV_IDX_FRIENDS, DRV_IDX_AUTO_POPUPS);
+    cy += 4;
+
+    addSec("RALLY & DRAG", "RALLY Y DRAG", "RALLY & DRAG TUNING",
+           "AJUSTES RALLY Y DRAG", COLOR_AMBER, true);
+    addSlider(DRV_IDX_CODRIVER_LEAD);
+    addPair(DRV_IDX_RECCE_SENS, DRV_IDX_FLYING_START);
+    addPair(DRV_IDX_DRAG_TREE, DRV_IDX_DRAG_ROLLOUT);
+    addPair(DRV_IDX_DRAG_LAUNCH_G, DRV_IDX_DRAG_AUTO_ARM);
+  } else if (tab == TAB_VEHICLE) {
+    addSec("POWERTRAIN", "MOTOR", "POWERTRAIN", "MOTOR Y POTENCIA",
+           COLOR_EMERALD_BRIGHT, true);
+    addPair(VEH_IDX_DATA_SRC, VEH_IDX_MODE);
+    addSlider(VEH_IDX_DRV_KW_RPM);
+    addSlider(VEH_IDX_REG_KW_SHF);
+    if (st.evMode) {
+      addPair(VEH_IDX_EV_PRESET, VEH_IDX_OBD_EV_PROF);
+    } else {
+      addPair(VEH_IDX_SHIFT_LIGHTS, VEH_IDX_SHIFT_BEEP);
+    }
+    cy += 4;
+
+    addSec("CHASSIS", "CHASIS", "CHASSIS & MOUNT", "CHASIS Y MONTAJE",
+           COLOR_CYAN, true);
+    addPair(VEH_IDX_MOUNT_POS, VEH_IDX_IMU_CAL);
+    addPair(VEH_IDX_G_RANGE, VEH_IDX_CHASSIS_AID);
+    if (st.evMode) {
+      addSlider(VEH_IDX_EV_MASS);
+      addFull(VEH_IDX_EV_REGEN_G);
+    }
+    cy += 4;
+
+    addSec("ALERTS", "AVISOS", "VEHICLE ALERTS", "AVISOS DEL VEHÍCULO",
+           COLOR_AMBER, true);
+    addPair(VEH_IDX_OIL_WARN, VEH_IDX_ECT_WARN);
+    addPair(VEH_IDX_BOOST_WARN, VEH_IDX_TPMS_WARN);
+    addPair(VEH_IDX_COLD_ALERTS, VEH_IDX_NONCRIT_POP);
+  } else if (tab == TAB_HUD) {
+    addSec("DISPLAY", "PANTALLA", "DISPLAY & GENERAL", "PANTALLA Y GENERAL",
+           COLOR_CYAN, true);
+    addSlider(HUD_IDX_OLED_BRT);
+    addPair(HUD_IDX_NIGHT_STAGE, HUD_IDX_BOOT_VIEW);
+    addPair(HUD_IDX_SCR_SLEEP, HUD_IDX_SCR_TIMEOUT);
+    addPair(HUD_IDX_UNITS, HUD_IDX_LANG);
+    cy += 4;
+
+    addSec("LEDS", "LEDS", "LED STRIPS", "BARRAS LED", COLOR_EMERALD_BRIGHT,
+           true);
+    addSlider(HUD_IDX_LED_BRT);
+    addPair(HUD_IDX_SIDE_LED, HUD_IDX_DELTA_LED);
+    addPair(HUD_IDX_LED_DELTA, HUD_IDX_LED_SIDE_G);
+    addPair(HUD_IDX_LED_CHASSIS, HUD_IDX_LED_HAZARD);
+    cy += 4;
+
+    addSec("AUDIO", "AUDIO", "AUDIO & MIC", "AUDIO Y MICRÓFONO", COLOR_PURPLE,
+           true);
+    addSlider(HUD_IDX_VOLUME);
+    addPair(HUD_IDX_AUDIO_MODE, HUD_IDX_SHIFT_BEEP);
+    addPair(HUD_IDX_MIC_CLAP, HUD_IDX_AUDIO_TEST);
+    cy += 4;
+
+    addSec("DELTA", "DELTA", "DELTA & LAPS", "DELTA Y VUELTAS", COLOR_AMBER,
+           true);
+    addPair(HUD_IDX_DELTA_SCALE, HUD_IDX_PURPLE_DELTA);
+    addPair(HUD_IDX_COLOR_FILL, HUD_IDX_LAP_HOLD);
+    addPair(HUD_IDX_DELTA_CURVE, HUD_IDX_LED_SPILL);
+    addFull(HUD_IDX_QUICK_LEGEND);
+  } else {
+    addSec("CONNECT", "CONEX.", "CONNECTIONS & SETUP", "CONEXIONES Y CALIB.",
+           COLOR_CYAN, true);
+    addPair(SYS_IDX_BLE, SYS_IDX_GNSS_DBG);
+    addPair(SYS_IDX_IMU_CAL, SYS_IDX_CLEAR_FAULTS);
+    addPair(SYS_IDX_TOUCH_CAL, SYS_IDX_TOUCH_RST);
+    addFull(SYS_IDX_SLEEP);
+    cy += 4;
+
+    addSec("GNSS", "GNSS", "GNSS & EKF", "GNSS Y FILTRO EKF",
+           COLOR_EMERALD_BRIGHT, true);
+    addPair(SYS_IDX_GNSS_RATE, SYS_IDX_GNSS_SBAS);
+    addPair(SYS_IDX_GNSS_ELEV, SYS_IDX_GNSS_CNO);
+    addFull(SYS_IDX_EKF_LAG);
+    cy += 4;
+
+    addSec("POWER", "ENERGÍA", "POWER & CHARGING", "ENERGÍA Y CARGA",
+           COLOR_AMBER, true);
+    addSlider(SYS_IDX_LED_HW_CAP);
+    addPair(SYS_IDX_BATT_CHG, SYS_IDX_IGN_SLEEP);
+    addPair(SYS_IDX_PMIC_MAX_CHG, SYS_IDX_PMIC_VREG);
+    addFull(SYS_IDX_PMIC_COMP);
+    cy += 4;
+
+    addSec("DIAG", "DIAG.", "DIAGNOSTICS & SIM", "DIAGNÓSTICO Y SIM.",
+           COLOR_RED, true);
+    addPair(SYS_IDX_DEMO_SIM, SYS_IDX_VEH_SIM);
+    addPair(SYS_IDX_AIDS_SIM, SYS_IDX_SWEEP_TEST);
+    addPair(SYS_IDX_LED_TEST, SYS_IDX_AUDIO_TEST);
+    addPair(SYS_IDX_DEBUG_BAR, SYS_IDX_LAP_DEBUG);
+    addFull(SYS_IDX_SHOW_MODE);
+  }
+
+  out.contentHeight = cy + 6;
+}
+
+static inline float menuMaxScrollForLayout(const MenuLayout &lay) {
+  const int16_t viewH = lay.viewBottom - lay.viewTop;
+  return (float)max<int16_t>(0, lay.contentHeight - viewH);
+}
+
+static inline uint8_t menuActiveSectionIdx(const MenuLayout &lay,
+                                           float scrollY) {
+  if (lay.secCount == 0)
+    return 0;
+  const float probe = scrollY + 34.0f;
+  uint8_t act = 0;
+  for (uint8_t i = 0; i < lay.secCount; i++) {
+    if (probe >= (float)lay.secs[i].y)
+      act = i;
+  }
+  return act;
+}
+
+static void menuResetScrollLocked(MenuTab tab, bool immediate = true) {
+  const uint8_t t = (uint8_t)tab % MENU_TAB_COUNT;
+  s_menuScroll.velY = 0.0f;
+  s_menuScroll.dragging = false;
+  if (immediate) {
+    s_menuScroll.y[t] = 0.0f;
+    s_menuScroll.animTargetActive = false;
+    s_menuScroll.animTargetY = 0.0f;
+  } else {
+    s_menuScroll.animTargetActive = true;
+    s_menuScroll.animTargetY = 0.0f;
+  }
+}
+
+static void menuScrollJumpToSectionLocked(MenuTab tab, uint8_t secIdx,
+                                          bool immediate = false) {
+  MenuLayout lay;
+  buildMenuLayout(S, tab, lay);
+  if (secIdx >= lay.secCount)
+    return;
+  const uint8_t t = (uint8_t)tab % MENU_TAB_COUNT;
+  const float maxS = menuMaxScrollForLayout(lay);
+  const float tgt = constrain((float)lay.secs[secIdx].y, 0.0f, maxS);
+  s_menuScroll.velY = 0.0f;
+  s_menuScroll.dragging = false;
+  if (immediate) {
+    s_menuScroll.y[t] = tgt;
+    s_menuScroll.animTargetActive = false;
+    s_menuScroll.animTargetY = tgt;
+  } else {
+    s_menuScroll.animTargetActive = true;
+    s_menuScroll.animTargetY = tgt;
+  }
+}
+
+static void menuScrollFocusIntoViewLocked(MenuTab tab, int itemIdx,
+                                          bool immediate = false) {
+  MenuLayout lay;
+  buildMenuLayout(S, tab, lay);
+  const uint8_t t = (uint8_t)tab % MENU_TAB_COUNT;
+  const float maxS = menuMaxScrollForLayout(lay);
+  const float viewH = (float)(lay.viewBottom - lay.viewTop);
+  float tgt = constrain(s_menuScroll.y[t], 0.0f, maxS);
+  if (tab == TAB_STAGES && itemIdx < DRV_IDX_FIRST) {
+    tgt = 0.0f;
+  } else {
+    for (uint8_t i = 0; i < lay.rowCount; i++) {
+      const MenuRowDef &r = lay.rows[i];
+      if (r.kind == MROW_SECTION || r.kind == MROW_DRIVE_SESSION)
+        continue;
+      if (r.leftItem == itemIdx || r.rightItem == itemIdx) {
+        const float rTop = (float)r.y;
+        const float rBot = (float)(r.y + r.h);
+        if (rTop < tgt + 14.0f) {
+          tgt = max(0.0f, rTop - 28.0f);
+        } else if (rBot > tgt + viewH - 14.0f) {
+          tgt = min(maxS, rBot - viewH + 18.0f);
+        }
+        break;
+      }
+    }
+  }
+  s_menuScroll.velY = 0.0f;
+  s_menuScroll.dragging = false;
+  if (immediate) {
+    s_menuScroll.y[t] = constrain(tgt, 0.0f, maxS);
+    s_menuScroll.animTargetActive = false;
+    s_menuScroll.animTargetY = s_menuScroll.y[t];
+  } else {
+    s_menuScroll.animTargetActive = true;
+    s_menuScroll.animTargetY = constrain(tgt, 0.0f, maxS);
+  }
+}
+
+static int8_t menuStepFocusableItemLocked(const HUDState &st, MenuTab tab,
+                                          int8_t curIdx, int dir) {
+  MenuLayout lay;
+  buildMenuLayout(st, tab, lay);
+  int8_t items[40];
+  uint8_t n = 0;
+  if (tab == TAB_STAGES) {
+    for (uint8_t s = 0; s < STAGE_COUNT && n < 40; s++)
+      items[n++] = (int8_t)s;
+  }
+  for (uint8_t i = 0; i < lay.rowCount && n < 40; i++) {
+    const MenuRowDef &r = lay.rows[i];
+    if (r.kind == MROW_PAIR) {
+      if (r.leftItem >= 0 && n < 40)
+        items[n++] = r.leftItem;
+      if (r.rightItem >= 0 && n < 40)
+        items[n++] = r.rightItem;
+    } else if ((r.kind == MROW_FULL || r.kind == MROW_SLIDER) &&
+               r.leftItem >= 0) {
+      items[n++] = r.leftItem;
+    }
+  }
+  if (n == 0)
+    return 0;
+  int found = -1;
+  for (uint8_t i = 0; i < n; i++) {
+    if (items[i] == curIdx) {
+      found = (int)i;
+      break;
+    }
+  }
+  if (found < 0)
+    return items[0];
+  int next = (found + (dir >= 0 ? 1 : (int)n - 1)) % (int)n;
+  return items[next];
+}
+
+static void stepMenuScrollAnimLocked(float dtSec) {
+  if (!S.menuOpen) {
+    s_menuScroll.velY = 0.0f;
+    s_menuScroll.dragging = false;
+    s_menuScroll.animTargetActive = false;
+    return;
+  }
+  const uint8_t t = (uint8_t)S.menuTab % MENU_TAB_COUNT;
+  MenuLayout lay;
+  buildMenuLayout(S, S.menuTab, lay);
+  const float maxS = menuMaxScrollForLayout(lay);
+  const float dt = constrain(dtSec, 0.001f, 0.050f);
+
+  if (s_menuScroll.dragging) {
+    return;
+  }
+  if (s_menuScroll.animTargetActive) {
+    const float tgt = constrain(s_menuScroll.animTargetY, 0.0f, maxS);
+    const float diff = tgt - s_menuScroll.y[t];
+    if (fabsf(diff) <= 1.0f) {
+      s_menuScroll.y[t] = tgt;
+      s_menuScroll.animTargetActive = false;
+    } else {
+      s_menuScroll.y[t] += diff * (1.0f - expf(-16.0f * dt));
+    }
+    return;
+  }
+  // Soft spring back if overscrolled past bounds
+  if (s_menuScroll.y[t] < 0.0f) {
+    s_menuScroll.velY = 0.0f;
+    s_menuScroll.y[t] *= expf(-18.0f * dt);
+    if (s_menuScroll.y[t] > -0.75f)
+      s_menuScroll.y[t] = 0.0f;
+    return;
+  }
+  if (s_menuScroll.y[t] > maxS) {
+    s_menuScroll.velY = 0.0f;
+    const float over = s_menuScroll.y[t] - maxS;
+    s_menuScroll.y[t] = maxS + over * expf(-18.0f * dt);
+    if ((s_menuScroll.y[t] - maxS) < 0.75f)
+      s_menuScroll.y[t] = maxS;
+    return;
+  }
+  // Inertial coasting
+  if (fabsf(s_menuScroll.velY) > 12.0f) {
+    s_menuScroll.y[t] += s_menuScroll.velY * dt;
+    s_menuScroll.velY *= expf(-6.2f * dt);
+    if (s_menuScroll.y[t] < 0.0f) {
+      s_menuScroll.y[t] = 0.0f;
+      s_menuScroll.velY = 0.0f;
+    } else if (s_menuScroll.y[t] > maxS) {
+      s_menuScroll.y[t] = maxS;
+      s_menuScroll.velY = 0.0f;
+    }
+  } else {
+    s_menuScroll.velY = 0.0f;
+    s_menuScroll.y[t] = constrain(s_menuScroll.y[t], 0.0f, maxS);
+  }
+}
+
+// ============================================================================
+// HIGH-FPS PSRAM MENU SCROLL SURFACE CACHE (45-60 FPS ZERO-COPY BLIT)
+// ============================================================================
+struct MenuScrollSurface {
+  uint16_t *buf = nullptr;
+  uint16_t capH = 0;
+  uint16_t contentH = 0;
+  uint32_t contentHash = 0;
+  MenuTab tab = TAB_STAGES;
+  uint8_t lastSecIdx = 255;
+  int16_t lastBlitScrollPx = -32768;
+  bool valid = false;
+  bool chromeSynced = false;
+};
+static MenuScrollSurface s_menuSurf;
+
+static bool ensureMenuSurfBuf(uint16_t needH) {
+  if (needH < 64U)
+    needH = 64U;
+  if (s_menuSurf.buf && s_menuSurf.capH >= needH)
+    return true;
+  if (s_menuSurf.buf) {
+    free(s_menuSurf.buf);
+    s_menuSurf.buf = nullptr;
+    s_menuSurf.capH = 0;
+    s_menuSurf.valid = false;
+  }
+  const uint16_t allocH = max<uint16_t>(needH, 1360U);
+  const size_t bytes = (size_t)SCREEN_WIDTH * (size_t)allocH * sizeof(uint16_t);
+  s_menuSurf.buf = (uint16_t *)ps_malloc(bytes);
+  if (!s_menuSurf.buf && allocH > needH) {
+    s_menuSurf.buf = (uint16_t *)ps_malloc(
+        (size_t)SCREEN_WIDTH * (size_t)needH * sizeof(uint16_t));
+    if (s_menuSurf.buf)
+      s_menuSurf.capH = needH;
+  } else if (s_menuSurf.buf) {
+    s_menuSurf.capH = allocH;
+  }
+  s_menuSurf.valid = false;
+  s_menuSurf.chromeSynced = false;
+  return s_menuSurf.buf != nullptr;
+}
+
+static void releaseMenuSurfBuf() {
+  if (s_menuSurf.buf) {
+    DisplayFastEngine::instance().waitIdle();
+    free(s_menuSurf.buf);
+    s_menuSurf.buf = nullptr;
+  }
+  s_menuSurf.capH = 0;
+  s_menuSurf.contentH = 0;
+  s_menuSurf.valid = false;
+  s_menuSurf.chromeSynced = false;
+  s_menuSurf.lastSecIdx = 255;
+  s_menuSurf.lastBlitScrollPx = -32768;
+}
+
+static uint32_t calcMenuContentHash(const HUDState &st) {
+  uint32_t h = 2166136261UL;
+  auto mix = [&](uint32_t v) {
+    h ^= v;
+    h *= 16777619UL;
+  };
+  mix((uint32_t)st.menuTab | ((uint32_t)(uint8_t)st.menuFocusIdx << 4) |
+      ((uint32_t)st.uiLang << 12) | (st.nightStageOn ? (1U << 16) : 0U) |
+      (st.unitsImperial ? (1U << 17) : 0U) | (st.evMode ? (1U << 18) : 0U) |
+      (s_hillClimbMode ? (1U << 19) : 0U) |
+      (st.freeGateSeparated ? (1U << 20) : 0U) |
+      (st.obdOk ? (1U << 21) : 0U) | (st.demoSimOn ? (1U << 22) : 0U) |
+      (st.ubloxOnline ? (1U << 23) : 0U) | (st.imuOnline ? (1U << 24) : 0U) |
+      (st.audioOk ? (1U << 25) : 0U) | (st.audioProbeDone ? (1U << 26) : 0U) |
+      (st.clapFlashActive ? (1U << 27) : 0U) |
+      (s_sleepConfirmArmed ? (1U << 28) : 0U));
+  mix((uint32_t)st.stageIdx | ((uint32_t)st.freeStageType << 8) |
+      ((uint32_t)s_activeCarProfile << 16) |
+      ((uint32_t)st.activeDriverIdx << 24));
+  mix((uint32_t)st.dataSource | ((uint32_t)st.evTelemetrySource << 4) |
+      ((uint32_t)st.evPresetIdx << 8) | ((uint32_t)st.obdEvProfile << 16) |
+      ((uint32_t)st.shiftStartPct << 24));
+  mix((uint32_t)st.evMaxDriveKw | ((uint32_t)st.evMaxRegenKw << 16));
+  mix((uint32_t)st.redlineRpm | ((uint32_t)st.evMassKg << 16));
+  mix((uint32_t)lroundf(st.evMaxRegenG * 100.0f) |
+      ((uint32_t)lroundf(st.gMeterRangeG * 10.0f) << 12) |
+      ((uint32_t)lroundf(st.deltaScaleSec * 10.0f) << 20));
+  mix((uint32_t)st.scrBrightPct | ((uint32_t)st.ledBrightPct << 8) |
+      ((uint32_t)st.audioVolumePct << 16) | ((uint32_t)st.audioMode << 24) |
+      (st.lowBattAutoDimmed ? (1U << 28) : 0U) |
+      (st.shiftLightsOn ? (1U << 29) : 0U) |
+      (st.colorFillOn ? (1U << 30) : 0U) | (st.debugHud ? (1U << 31) : 0U));
+  mix((uint32_t)st.sideLedMode | ((uint32_t)st.evSideLedStyle << 4) |
+      ((uint32_t)st.deltaLedMode << 8) | ((uint32_t)st.screenSleepMode << 12) |
+      ((uint32_t)st.trackLimitStrictness << 16) |
+      ((uint32_t)st.gnssRateMode << 20) | ((uint32_t)st.vehSimPreset << 24) |
+      (st.pitLaneDetectOn ? (1U << 28) : 0U) |
+      (st.friendsModeLocked ? (1U << 29) : 0U) |
+      (st.rallyFlyingStart ? (1U << 30) : 0U) |
+      (st.drag.rollout1FtOn ? (1U << 31) : 0U));
+  mix((uint32_t)st.track.stint | ((uint32_t)st.drag.treeType << 4) |
+      (st.chargeDisabled ? (1U << 8) : 0U) |
+      (st.maxChgOverride ? (1U << 9) : 0U) |
+      (st.vbusPresent ? (1U << 10) : 0U) |
+      (st.battPresent ? (1U << 11) : 0U) | (st.isCharging ? (1U << 12) : 0U) |
+      (s_alarmDemoLoopOn ? (1U << 13) : 0U) |
+      (st.manualAbs ? (1U << 14) : 0U) | (st.manualEsc ? (1U << 15) : 0U) |
+      (st.manualTc ? (1U << 16) : 0U) |
+      (st.chassisAidDemoOn ? (1U << 17) : 0U) |
+      (s_touchCal.valid ? (1U << 18) : 0U) |
+      (st.imuOrientCalOk ? (1U << 19) : 0U) |
+      (st.gpsFixOk ? (1U << 20) : 0U) | (st.gnssDriveMode ? (1U << 21) : 0U) |
+      (st.customGateValid[0] ? (1U << 22) : 0U) |
+      (st.customFinValid[0] ? (1U << 23) : 0U));
+  mix((uint32_t)st.dtcCount | ((uint32_t)st.wdtResetCount << 8) |
+      ((uint32_t)st.brownoutCount << 16) | ((uint32_t)st.panicResetCount << 24));
+  float mntR = 0.0f, mntF = 0.0f;
+  getCarMountOffsetsAtomic(mntR, mntF);
+  mix(((uint32_t)s_carMountPreset) ^
+      ((uint32_t)(uint16_t)(int16_t)lroundf(mntR * 100.0f) << 8) ^
+      ((uint32_t)(uint16_t)(int16_t)lroundf(mntF * 100.0f) << 20));
+  if (st.menuTab == TAB_STAGES) {
+    mix((uint32_t)st.sats | ((uint32_t)st.pendingSyncLaps << 8) |
+        ((uint32_t)st.activeStintNum << 20));
+    for (size_t i = 0; i < sizeof(st.activeTrackName) && st.activeTrackName[i];
+         i++) {
+      mix((uint8_t)st.activeTrackName[i]);
+    }
+    for (size_t i = 0; i < sizeof(st.activeRecceName) && st.activeRecceName[i];
+         i++) {
+      mix((uint8_t)st.activeRecceName[i]);
+    }
+  } else if (st.menuTab == TAB_SYSTEM) {
+    mix((uint32_t)st.satsUsed | ((uint32_t)st.satsTracked << 8) |
+        ((uint32_t)lroundf(st.gnssRaw.pvtHz * 2.0f) << 16));
+  }
+  // Only mix live Mic VU bar into content hash when NOT actively scrolling
+  if ((st.menuTab == TAB_HUD || st.menuTab == TAB_SYSTEM) &&
+      !s_menuScroll.dragging && fabsf(s_menuScroll.velY) <= 10.0f &&
+      !s_menuScroll.animTargetActive) {
+    mix((uint32_t)(uint8_t)constrain((int)lroundf((st.micDbFs + 60.0f) * 2.0f),
+                                     0, 120));
+  }
+  const uint8_t *cfgBytes = reinterpret_cast<const uint8_t *>(&g_granularCfg);
+  for (size_t i = 0; i < sizeof(GranularCfg); i++) {
+    mix(cfgBytes[i]);
+  }
+  return h;
+}
+
+static void blitMenuScrollViewport(uint16_t *dstFrame, const MenuLayout &lay,
+                                   int16_t scrollPx, float maxS, bool ng) {
+  if (!dstFrame || !s_menuSurf.buf || !s_menuSurf.valid)
+    return;
+  const int16_t viewTop = lay.viewTop;
+  const int16_t viewBot = lay.viewBottom;
+  const int16_t viewH = viewBot - viewTop;
+  const int16_t contentH = (int16_t)s_menuSurf.contentH;
+  if (viewH <= 0 || contentH <= 0)
+    return;
+
+  // Fast contiguous memcpy of visible band into dstFrame (swapped RGB565)
+  const int16_t topPad = (scrollPx < 0) ? min<int16_t>(viewH, -scrollPx) : 0;
+  if (topPad > 0) {
+    memset(dstFrame + (size_t)viewTop * SCREEN_WIDTH, 0,
+           (size_t)topPad * SCREEN_WIDTH * sizeof(uint16_t));
+  }
+  const int16_t srcY = max<int16_t>(0, scrollPx);
+  const int16_t dstStartY = viewTop + topPad;
+  const int16_t availDst = viewBot - dstStartY;
+  const int16_t availSrc = max<int16_t>(0, contentH - srcY);
+  const int16_t copyH = min<int16_t>(availDst, availSrc);
+  if (copyH > 0) {
+    memcpy(dstFrame + (size_t)dstStartY * SCREEN_WIDTH,
+           s_menuSurf.buf + (size_t)srcY * SCREEN_WIDTH,
+           (size_t)copyH * SCREEN_WIDTH * sizeof(uint16_t));
+  }
+  const int16_t botStartY = dstStartY + copyH;
+  const int16_t botPad = viewBot - botStartY;
+  if (botPad > 0) {
+    memset(dstFrame + (size_t)botStartY * SCREEN_WIDTH, 0,
+           (size_t)botPad * SCREEN_WIDTH * sizeof(uint16_t));
+  }
+
+  // Direct 4px scrollbar paint into dstFrame (< 50 us, zero LovyanGFX overhead)
+  if (maxS > 2.0f) {
+    const int trkY = viewTop + 4;
+    const int trkH = viewH - 8;
+    const float visFrac =
+        constrain((float)viewH / (float)max<int16_t>(1, contentH), 0.14f, 1.0f);
+    const int thumbH = max(22, (int)lroundf((float)trkH * visFrac));
+    const float prog = constrain((float)scrollPx / maxS, 0.0f, 1.0f);
+    const int thumbY = trkY + (int)lroundf((float)(trkH - thumbH) * prog);
+    const uint16_t trkSw = lgfx::getSwap16(hudCol(PAL_SURFACE, ng));
+    const uint16_t thSw = lgfx::getSwap16(
+        hudCol((s_menuScroll.dragging || fabsf(s_menuScroll.velY) > 15.0f)
+                   ? COLOR_CYAN
+                   : COLOR_GRAY,
+               ng));
+    for (int y = trkY; y < trkY + trkH; y++) {
+      uint16_t *p = dstFrame + (size_t)y * SCREEN_WIDTH + MENU_SCROLLBAR_X;
+      const uint16_t c = (y >= thumbY && y < thumbY + thumbH) ? thSw : trkSw;
+      p[0] = c;
+      p[1] = c;
+      p[2] = c;
+      p[3] = c;
+    }
+  }
+}
+
+static void drawMenuSectionPillBar(const HUDState &st, const MenuLayout &lay,
+                                   uint8_t actSec, bool ng) {
+  const bool isEs = (st.uiLang == LANG_ES);
+  canvas.fillRect(0, MENU_SEC_BAR_Y - 1, SCREEN_WIDTH, MENU_SEC_BAR_H + 3,
+                  COLOR_BG);
+  if (lay.secCount > 0) {
+    const int gap = 6;
+    const int totalW = 580;
+    const int pillW =
+        (totalW - gap * ((int)lay.secCount - 1)) / (int)lay.secCount;
+    for (uint8_t s = 0; s < lay.secCount; s++) {
+      const int px = 10 + (int)s * (pillW + gap);
+      const int pw = (s + 1U == lay.secCount) ? (590 - px) : pillW;
+      const bool act = (s == actSec);
+      const uint16_t ac = hudCol(lay.secs[s].accentCol, ng);
+      const uint16_t pBg = act ? ac : hudCol(COLOR_PANEL, ng);
+      const uint16_t pFg = act ? COLOR_BG : hudCol(COLOR_GRAY, ng);
+      const uint16_t pBrd = act ? ac : hudCol(COLOR_BORDER, ng);
+      canvas.fillRoundRect(px, MENU_SEC_BAR_Y, pw, MENU_SEC_BAR_H, 6, pBg);
+      canvas.drawRoundRect(px, MENU_SEC_BAR_Y, pw, MENU_SEC_BAR_H, 6, pBrd);
+      const char *lbl = isEs ? lay.secs[s].pillEs : lay.secs[s].pillEn;
+      static const HudAaFont *const pFonts[] = {&FONT_UI_SUB, &FONT_UI_SM};
+      const HudAaFont &pf = hudPickFitFont(lbl, pw - 10, pFonts, 2);
+      hudDrawAaText(canvas, pf, lbl, px + pw / 2,
+                    MENU_SEC_BAR_Y + (MENU_SEC_BAR_H - (int)pf.capHeight) / 2,
+                    pFg, pBg, 1);
+    }
+  }
+  canvas.drawFastHLine(0, MENU_VIEW_TOP - 1, SCREEN_WIDTH,
+                       hudCol(COLOR_BORDER, ng));
+}
+
 static inline bool hudHasObdData(const HUDState &st) {
   return isObdActiveState(st) || st.demoSimOn;
 }
@@ -11958,7 +13688,18 @@ static DisabledFixKind hudSettingDisabledInfo(const HUDState &st, MenuTab tab,
   if (outBadge)
     *outBadge = nullptr;
 
-  if (tab == TAB_VEHICLE) {
+  if (tab == TAB_STAGES) {
+    switch (idx) {
+    case DRV_IDX_STINT:
+    case DRV_IDX_TRACK_LIMITS:
+    case DRV_IDX_PIT_LANE:
+      if (stDef.type != TYPE_TRACK)
+        return ret(DFIX_STAGES, isEs ? "PISTA >" : "TRACK >");
+      break;
+    default:
+      break;
+    }
+  } else if (tab == TAB_VEHICLE) {
     switch (idx) {
     case VEH_IDX_DATA_SRC:
       if (!hasObd)
@@ -11974,13 +13715,21 @@ static DisabledFixKind hudSettingDisabledInfo(const HUDState &st, MenuTab tab,
       if (!st.evMode && !st.shiftLightsOn)
         return ret(DFIX_VEH_MODE, isEs ? "LEDS OFF >" : "SHF OFF >");
       break;
+    case VEH_IDX_SHIFT_LIGHTS:
+      if (!hasObd)
+        return ret(DFIX_BLE_OBD, isEs ? "OBD >" : "NO OBD >");
+      break;
+    case VEH_IDX_SHIFT_BEEP:
+      if (noAudioHw)
+        return ret(DFIX_NONE, isEs ? "SIN AUDIO" : "NO AUDIO");
+      break;
     case VEH_IDX_G_RANGE:
       if (!st.imuOnline && !st.demoSimOn)
         return ret(DFIX_NONE, isEs ? "SIN IMU" : "NO IMU");
       break;
-    case VEH_IDX_DELTA_SCALE:
-      if (stDef.type == TYPE_DASH)
-        return ret(DFIX_STAGES, isEs ? "CUADRO >" : "NO DASH >");
+    case VEH_IDX_IMU_CAL:
+      if (!st.imuOnline)
+        return ret(DFIX_NONE, isEs ? "SIN IMU" : "NO IMU");
       break;
     case VEH_IDX_EV_PRESET:
     case VEH_IDX_EV_REGEN_G:
@@ -11988,15 +13737,6 @@ static DisabledFixKind hudSettingDisabledInfo(const HUDState &st, MenuTab tab,
     case VEH_IDX_EV_MASS:
       if (!st.evMode)
         return ret(DFIX_VEH_MODE, isEs ? "SOLO EV >" : "EV ONLY >");
-      break;
-    case VEH_IDX_TREE_STINT:
-      if (stDef.type != TYPE_TRACK && stDef.type != TYPE_DRAG)
-        return ret(DFIX_STAGES, isEs ? "PISTA >" : "TRK/DRG >");
-      break;
-    case VEH_IDX_TRACK_LIMITS:
-    case VEH_IDX_PIT_LANE:
-      if (stDef.type != TYPE_TRACK)
-        return ret(DFIX_STAGES, isEs ? "PISTA >" : "TRACK >");
       break;
     default:
       break;
@@ -12014,6 +13754,12 @@ static DisabledFixKind hudSettingDisabledInfo(const HUDState &st, MenuTab tab,
       if (noAudioHw)
         return ret(DFIX_NONE, isEs ? "SIN AUDIO" : "NO AUDIO");
       break;
+    case HUD_IDX_AUDIO_TEST:
+      if (st.audioMode == AUDIO_MUTED)
+        return ret(DFIX_UNMUTE, isEs ? "SILENC. >" : "MUTED >");
+      if (noAudioHw)
+        return ret(DFIX_NONE, isEs ? "SIN AUDIO" : "NO AUDIO");
+      break;
     case HUD_IDX_MIC_CLAP:
       if (st.audioProbeDone && !st.audioOk)
         return ret(DFIX_NONE, isEs ? "SIN MIC" : "NO MIC");
@@ -12027,6 +13773,10 @@ static DisabledFixKind hudSettingDisabledInfo(const HUDState &st, MenuTab tab,
     case HUD_IDX_DELTA_LED:
       if (st.ledBrightPct == 0)
         return ret(DFIX_LED_BRT, "LEDS 0% >");
+      if (stDef.type == TYPE_DASH)
+        return ret(DFIX_STAGES, isEs ? "CUADRO >" : "NO DASH >");
+      break;
+    case HUD_IDX_DELTA_SCALE:
       if (stDef.type == TYPE_DASH)
         return ret(DFIX_STAGES, isEs ? "CUADRO >" : "NO DASH >");
       break;
@@ -12109,6 +13859,7 @@ static bool handleDisabledSettingActionLocked(MenuTab tab, int idx) {
   case DFIX_LED_BRT:
     S.menuTab = TAB_HUD;
     S.menuFocusIdx = HUD_IDX_LED_BRT;
+    menuScrollFocusIntoViewLocked(TAB_HUD, HUD_IDX_LED_BRT, false);
     AudioEngine::instance().enqueueTone(1550, 22, 0.22f, 1, 0, false);
     showHudToast(isEs ? "SUBE BRILLO DE LEDS" : "RAISE LED BRIGHTNESS",
                  hudCol(COLOR_AMBER), 1200);
@@ -12125,14 +13876,17 @@ static bool handleDisabledSettingActionLocked(MenuTab tab, int idx) {
     break;
   case DFIX_VEH_MODE:
     S.menuTab = TAB_VEHICLE;
-    S.menuFocusIdx = VEH_IDX_MODE;
+    S.menuFocusIdx = (!S.evMode && !S.shiftLightsOn) ? VEH_IDX_SHIFT_LIGHTS
+                                                     : VEH_IDX_MODE;
+    menuScrollFocusIntoViewLocked(TAB_VEHICLE, S.menuFocusIdx, false);
     AudioEngine::instance().enqueueTone(1550, 22, 0.22f, 1, 0, false);
-    showHudToast(isEs ? "CAMBIA MODO MOTOR AQUÍ" : "SWITCH POWERTRAIN MODE",
+    showHudToast(isEs ? "AJUSTA MODO MOTOR AQUÍ" : "ADJUST POWERTRAIN HERE",
                  hudCol(COLOR_AMBER), 1200);
     break;
   case DFIX_STAGES:
     S.menuTab = TAB_STAGES;
     S.menuFocusIdx = 0;
+    menuResetScrollLocked(TAB_STAGES, false);
     AudioEngine::instance().enqueueTone(1550, 22, 0.22f, 1, 0, false);
     showHudToast(isEs ? "ELIGE MODO PISTA / TRAMO"
                       : "SELECT TRACK / STAGE MODE",
@@ -12175,11 +13929,11 @@ static void drawMenuTile(int bx, int by, int w, int h, bool focused,
   if (icon != MICON_NONE) {
     const uint16_t ic = disabled ? hudCol(PAL_BORDER, ng)
                                  : hudCol(iconCol ? iconCol : valCol, ng);
-    const int ir = bigTile ? 23 : ((h < 50) ? 16 : 18);
-    const int icx = bigTile ? (bx + 36) : (bx + 28);
+    const int ir = bigTile ? 22 : ((h < 50) ? 16 : 18);
+    const int icx = bigTile ? (bx + 35) : (bx + 28);
     drawMenuIcon(canvas, icon, icx, by + h / 2, ir, ic, bg);
-    textX = bigTile ? (bx + 70) : (bx + 54);
-    textW = bigTile ? (w - 78) : (w - 60);
+    textX = bigTile ? (bx + 68) : (bx + 54);
+    textW = bigTile ? (w - 76) : (w - 60);
   }
   int badgeReserve = 0;
   if (badgeTxt && badgeTxt[0]) {
@@ -12196,7 +13950,7 @@ static void drawMenuTile(int bx, int by, int w, int h, bool focused,
                   ry + (20 - (int)bf.capHeight) / 2, bFg, bBg, 1);
     badgeReserve = bw + 8;
   }
-  int titleDy = bigTile ? 11 : ((h < 56) ? 6 : 9);
+  int titleDy = bigTile ? 10 : ((h < 56) ? 6 : 9);
   const int titleMaxW = max(48, textW - badgeReserve);
   static const HudAaFont *const tFontsSmall[] = {&FONT_UI_SUB, &FONT_UI_SM};
   static const HudAaFont *const tFontsBig[] = {&FONT_UI_MD, &FONT_UI_SUB,
@@ -12211,14 +13965,22 @@ static void drawMenuTile(int bx, int by, int w, int h, bool focused,
   const HudAaFont &vf = bigTile ? hudPickFitFont(val, textW, vFontsBig, 4)
                                 : hudPickFitFont(val, textW, vFontsSmall, 3);
   int valDy =
-      bigTile ? (h - vf.capHeight - 12)
+      bigTile ? (h - vf.capHeight - 11)
               : ((h < 56) ? (h - vf.capHeight - 6) : (h - vf.capHeight - 10));
   const uint16_t titleCol = hudCol(disabled ? PAL_BORDER : COLOR_GRAY, ng);
   const uint16_t effValCol = hudCol(disabled ? PAL_MUTED : valCol, ng);
-  canvas.setClipRect(bx + 4, by + 2, w - 8, h - 4);
-  hudDrawAaText(canvas, tf, title, textX, by + titleDy, titleCol, bg, 0);
-  hudDrawAaText(canvas, vf, val, textX, by + valDy, effValCol, bg, 0);
-  canvas.clearClipRect();
+  int32_t prevCx = 0, prevCy = 0, prevCw = SCREEN_WIDTH, prevCh = SCREEN_HEIGHT;
+  canvas.getClipRect(&prevCx, &prevCy, &prevCw, &prevCh);
+  const int32_t ix0 = max<int32_t>(prevCx, bx + 4);
+  const int32_t iy0 = max<int32_t>(prevCy, by + 2);
+  const int32_t ix1 = min<int32_t>(prevCx + prevCw, bx + w - 4);
+  const int32_t iy1 = min<int32_t>(prevCy + prevCh, by + h - 2);
+  if (ix1 > ix0 && iy1 > iy0) {
+    canvas.setClipRect(ix0, iy0, ix1 - ix0, iy1 - iy0);
+    hudDrawAaText(canvas, tf, title, textX, by + titleDy, titleCol, bg, 0);
+    hudDrawAaText(canvas, vf, val, textX, by + valDy, effValCol, bg, 0);
+  }
+  canvas.setClipRect(prevCx, prevCy, prevCw, prevCh);
 }
 
 static void renderView2TrackMap(const HUDState &hs, const StageDef &st, bool ng,
@@ -12226,138 +13988,167 @@ static void renderView2TrackMap(const HUDState &hs, const StageDef &st, bool ng,
                                 bool v2AllowPartial = false,
                                 bool *outBottomDirty = nullptr);
 
+static void drawHudStatusStrip(const HUDState &hs, int y, int h,
+                               uint16_t bgCol) {
+  const bool ng = hs.nightStageOn;
+  uint8_t usedPct = 0;
+  uint32_t freeKb = 0, totKb = 0;
+  bool fsValid = false;
+  hudGetCachedFsUsage(usedPct, freeKb, totKb, fsValid);
+  const uint8_t freePct = (usedPct <= 100U) ? (uint8_t)(100U - usedPct) : 0U;
+
+  char stripBuf[56];
+  if (fsValid) {
+    snprintf(stripBuf, sizeof(stripBuf), "FS %u%% | BAT %u%% | %s",
+             (unsigned)usedPct, (unsigned)hs.battPct, BUILD_TAG);
+  } else {
+    snprintf(stripBuf, sizeof(stripBuf), "FS --%% | BAT %u%% | %s",
+             (unsigned)hs.battPct, BUILD_TAG);
+  }
+  uint16_t txtCol = hudCol(PAL_MUTED, ng);
+  if (fsValid && (freePct < 5U || freeKb < 128UL)) {
+    txtCol = hudCol(COLOR_RED, ng);
+  } else if (fsValid && (freePct < 20U || freeKb < 512UL)) {
+    txtCol = hudCol(COLOR_AMBER, ng);
+  }
+  canvas.fillRect(0, y, SCREEN_WIDTH, h, bgCol);
+  const HudAaFont &sf = hudPickFitFont(FONT_UI_SM, stripBuf, SCREEN_WIDTH - 20);
+  hudDrawAaText(canvas, sf, stripBuf, SCREEN_WIDTH / 2,
+                y + max(0, (h - (int)sf.capHeight) / 2), txtCol, bgCol, 1);
+}
+
 void renderPaddockMenu(const HUDState &st) {
   canvas.fillScreen(COLOR_BG);
-  bool ng = st.nightStageOn;
+  const bool ng = st.nightStageOn;
   const UiLang lang = st.uiLang;
   const bool isEs = (lang == LANG_ES);
-  // Tabs Header (0..42): 4 focused tabs (126px each) + EXIT (88px)
-  const char *tabs[4] = {isEs ? "TRAMOS" : "STAGES", isEs ? "COCHE" : "VEHICLE",
-                         isEs ? "PANT." : "HUD", isEs ? "SIST." : "SYSTEM"};
-  const MenuIconId tabIcons[4] = {MICON_FLAG, MICON_GAUGE, MICON_SLIDERS,
-                                  MICON_GEAR};
-  for (int t = 0; t < 4; t++) {
-    bool act = ((int)st.menuTab == t);
-    uint16_t tBg = hudCol(act ? COLOR_AMBER : COLOR_PANEL, ng);
-    uint16_t tFg = act ? COLOR_BG : hudCol(COLOR_GRAY, ng);
-    const int tx0 = t * 128;
-    canvas.fillRect(tx0, 0, 126, 42, tBg);
-    drawMenuIcon(canvas, tabIcons[t], tx0 + 15, 21, 7, tFg, tBg);
-    const HudAaFont &tf = hudPickFitFont(FONT_UI_MD, tabs[t], 92);
-    hudDrawAaText(canvas, tf, tabs[t], tx0 + 75, (42 - tf.capHeight) / 2, tFg,
-                  tBg, 1);
+
+  // Full-screen Track Map override when opened from DRIVE -> TRACK MAP
+  if (st.menuTab == TAB_STAGES && st.menuFocusIdx == STAGE_COUNT) {
+    renderView2TrackMap(st, hudResolveStage(st), ng, true);
+    return;
   }
-  uint16_t exBg = hudCol(COLOR_RED, ng);
-  const char *exLbl = hudTr(STR_EXIT, lang);
-  canvas.fillRect(512, 0, 88, 42, exBg);
-  uint16_t exFg = hudCol(COLOR_WHITE, ng);
-  canvas.drawLine(520, 15, 530, 25, exFg);
-  canvas.drawLine(521, 15, 531, 25, exFg);
-  canvas.drawLine(520, 25, 530, 15, exFg);
-  canvas.drawLine(521, 25, 531, 15, exFg);
-  hudDrawAaText(canvas, hudPickFitFont(FONT_UI_LG, exLbl, 56), exLbl, 563,
-                (42 - FONT_UI_LG.capHeight) / 2, exFg, exBg, 1);
-  canvas.drawFastHLine(0, 43, SCREEN_WIDTH, hudCol(COLOR_BORDER, ng));
 
-  auto drawMenuPageBar = [&](int curPage, int totalPages) {
-    const int by = 378;
-    const int bh = 62;
-    const uint16_t btnBg = hudCol(COLOR_CYAN_BG, ng);
-    const uint16_t btnCol = hudCol(COLOR_CYAN, ng);
-    const char *prevLbl = isEs ? "< ANT" : "< PREV";
-    const char *nextLbl = isEs ? "SIG >" : "NEXT >";
-
-    canvas.fillRoundRect(10, by, 180, bh, 8, btnBg);
-    canvas.drawRoundRect(10, by, 180, bh, 8, btnCol);
-    const HudAaFont &pf = hudPickFitFont(FONT_UI_LG, prevLbl, 160);
-    hudDrawAaText(canvas, pf, prevLbl, 100, by + (bh - pf.capHeight) / 2,
-                  btnCol, btnBg, 1);
-
-    const uint16_t midBg = hudCol(COLOR_PANEL, ng);
-    canvas.fillRoundRect(198, by, 204, bh, 8, midBg);
-    canvas.drawRoundRect(198, by, 204, bh, 8, hudCol(COLOR_BORDER, ng));
-    char pgTxt[24];
-    snprintf(pgTxt, sizeof(pgTxt), isEs ? "PÁG %d / %d" : "PAGE %d / %d",
-             curPage + 1, totalPages);
-    hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, pgTxt, 184), pgTxt, 300,
-                  by + 12, hudCol(COLOR_WHITE, ng), midBg, 1);
-    for (int p = 0; p < totalPages; p++) {
-      const int dx = 300 - ((totalPages - 1) * 12) + p * 24;
-      canvas.fillCircle(
-          dx, by + 46, 5,
-          hudCol(p == curPage ? COLOR_CYAN : COLOR_DARK_GRAY, ng));
-    }
-
-    canvas.fillRoundRect(410, by, 180, bh, 8, btnBg);
-    canvas.drawRoundRect(410, by, 180, bh, 8, btnCol);
-    const HudAaFont &nf = hudPickFitFont(FONT_UI_LG, nextLbl, 160);
-    hudDrawAaText(canvas, nf, nextLbl, 500, by + (bh - nf.capHeight) / 2,
-                  btnCol, btnBg, 1);
-  };
+  MenuLayout lay;
+  buildMenuLayout(st, st.menuTab, lay);
+  const uint8_t tabIdx = (uint8_t)st.menuTab % MENU_TAB_COUNT;
+  const float maxS = menuMaxScrollForLayout(lay);
+  const float scrollY = constrain(s_menuScroll.y[tabIdx], -32.0f, maxS + 32.0f);
+  const int16_t scrollPx = (int16_t)lroundf(scrollY);
+  const int16_t viewTop = lay.viewTop;
+  const int16_t viewBot = lay.viewBottom;
+  const int16_t viewH = viewBot - viewTop;
 
   auto drawSetupSliderRow = [&](int sy, bool focused, const char *title,
                                 const char *valTxt, uint8_t pct,
                                 uint16_t accentCol, uint16_t tileFillCol,
                                 MenuIconId icon,
                                 const char *disabledReason = nullptr) {
+    const int sh = MENU_ROW_TILE_H;
     const bool dis = (disabledReason != nullptr && disabledReason[0] != '\0');
-    uint16_t sBg = hudCol(dis ? PAL_BG : tileFillCol, ng);
-    uint16_t sBrd = dis ? hudCol(focused ? PAL_MUTED : PAL_BORDER, ng)
-                        : hudCol(focused ? COLOR_WHITE : accentCol, ng);
-    uint16_t ac = hudCol(dis ? PAL_MUTED : accentCol, ng);
-    canvas.fillRoundRect(10, sy, 580, 74, 8, sBg);
-    canvas.drawRoundRect(10, sy, 580, 74, 8, sBrd);
+    const uint16_t sBg = hudCol(dis ? PAL_BG : tileFillCol, ng);
+    const uint16_t sBrd = dis ? hudCol(focused ? PAL_MUTED : PAL_BORDER, ng)
+                              : hudCol(focused ? COLOR_WHITE : accentCol, ng);
+    const uint16_t ac = hudCol(dis ? PAL_MUTED : accentCol, ng);
+    canvas.fillRoundRect(MENU_CONTENT_X, sy, MENU_FULL_W, sh, 8, sBg);
+    canvas.drawRoundRect(MENU_CONTENT_X, sy, MENU_FULL_W, sh, 8, sBrd);
     if (focused && !dis) {
-      canvas.drawRoundRect(11, sy + 1, 578, 72, 7, sBrd);
+      canvas.drawRoundRect(MENU_CONTENT_X + 1, sy + 1, MENU_FULL_W - 2, sh - 2,
+                           7, sBrd);
     }
-    drawMenuIcon(canvas, icon, 42, sy + 37, 23,
+    drawMenuIcon(canvas, icon, MENU_CONTENT_X + 32, sy + sh / 2, 22,
                  dis ? hudCol(PAL_BORDER, ng) : ac, sBg);
-    hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, title, 176), title, 74,
-                  sy + 11, hudCol(dis ? PAL_BORDER : COLOR_GRAY, ng), sBg, 0);
-    hudDrawAaText(canvas, hudPickFitFont(FONT_UI_XL, valTxt, 176), valTxt, 74,
-                  sy + 38, ac, sBg, 0);
+    hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, title, 174), title, 72,
+                  sy + 10, hudCol(dis ? PAL_BORDER : COLOR_GRAY, ng), sBg, 0);
+    hudDrawAaText(canvas, hudPickFitFont(FONT_UI_XL, valTxt, 174), valTxt, 72,
+                  sy + 37, ac, sBg, 0);
 
     const uint16_t ctrlBg = hudCol(dis ? PAL_BG : COLOR_BG, ng);
     const uint16_t ctrlBrd = dis ? hudCol(PAL_BORDER, ng) : sBrd;
     const uint16_t ctrlFg = hudCol(dis ? PAL_BORDER : COLOR_WHITE, ng);
 
-    canvas.fillRoundRect(258, sy + 10, 56, 54, 7, ctrlBg);
-    canvas.drawRoundRect(258, sy + 10, 56, 54, 7, ctrlBrd);
-    hudDrawAaText(canvas, FONT_UI_XL, "-", 286,
-                  sy + 10 + (54 - FONT_UI_XL.capHeight) / 2 - 2, ctrlFg, ctrlBg,
+    canvas.fillRoundRect(256, sy + 9, 54, 54, 7, ctrlBg);
+    canvas.drawRoundRect(256, sy + 9, 54, 54, 7, ctrlBrd);
+    hudDrawAaText(canvas, FONT_UI_XL, "-", 283,
+                  sy + 9 + (54 - FONT_UI_XL.capHeight) / 2 - 2, ctrlFg, ctrlBg,
                   1);
 
-    canvas.fillRoundRect(322, sy + 24, 200, 26, 6, ctrlBg);
-    canvas.drawRoundRect(322, sy + 24, 200, 26, 6, ctrlBrd);
-    int fillW = (int)lroundf((196.0f * (float)min((uint8_t)100, pct)) / 100.0f);
-    if (fillW > 0)
-      canvas.fillRoundRect(324, sy + 26, fillW, 22, 4,
+    canvas.fillRoundRect(318, sy + 23, 204, 26, 6, ctrlBg);
+    canvas.drawRoundRect(318, sy + 23, 204, 26, 6, ctrlBrd);
+    const int fillW =
+        (int)lroundf((200.0f * (float)min((uint8_t)100, pct)) / 100.0f);
+    if (fillW > 0) {
+      canvas.fillRoundRect(320, sy + 25, fillW, 22, 4,
                            hudCol(dis ? PAL_SURFACE : accentCol, ng));
+    }
     if (dis) {
       const uint16_t bBg = hudCol(PAL_SURFACE, ng);
-      canvas.fillRoundRect(362, sy + 22, 120, 30, 5, bBg);
-      canvas.drawRoundRect(362, sy + 22, 120, 30, 5, hudCol(PAL_BORDER, ng));
+      canvas.fillRoundRect(360, sy + 21, 120, 30, 5, bBg);
+      canvas.drawRoundRect(360, sy + 21, 120, 30, 5, hudCol(PAL_BORDER, ng));
       const HudAaFont &df = hudPickFitFont(FONT_UI_MD, disabledReason, 110);
-      hudDrawAaText(canvas, df, disabledReason, 422,
-                    sy + 22 + (30 - (int)df.capHeight) / 2,
+      hudDrawAaText(canvas, df, disabledReason, 420,
+                    sy + 21 + (30 - (int)df.capHeight) / 2,
                     hudCol(PAL_MUTED, ng), bBg, 1);
     } else {
-      int knobX = constrain(324 + fillW - 5, 323, 511);
-      canvas.fillRoundRect(knobX, sy + 18, 10, 38, 3, hudCol(COLOR_WHITE, ng));
+      const int knobX = constrain(320 + fillW - 5, 319, 511);
+      canvas.fillRoundRect(knobX, sy + 17, 10, 38, 3, hudCol(COLOR_WHITE, ng));
     }
 
-    canvas.fillRoundRect(530, sy + 10, 56, 54, 7, ctrlBg);
-    canvas.drawRoundRect(530, sy + 10, 56, 54, 7, ctrlBrd);
-    hudDrawAaText(canvas, FONT_UI_XL, "+", 558,
-                  sy + 10 + (54 - FONT_UI_XL.capHeight) / 2, ctrlFg, ctrlBg, 1);
+    canvas.fillRoundRect(530, sy + 9, 54, 54, 7, ctrlBg);
+    canvas.drawRoundRect(530, sy + 9, 54, 54, 7, ctrlBrd);
+    hudDrawAaText(canvas, FONT_UI_XL, "+", 557,
+                  sy + 9 + (54 - FONT_UI_XL.capHeight) / 2, ctrlFg, ctrlBg, 1);
   };
 
-  if (st.menuTab == TAB_STAGES) {
-    if (st.menuFocusIdx == STAGE_COUNT) {
-      renderView2TrackMap(st, hudResolveStage(st), ng, true);
-      return;
+  auto drawAudioTestTile = [&](int bx, int by, int bw, int bh, bool focused,
+                               const char *dis) {
+    char micVal[32];
+    if (st.audioProbeDone && !st.audioOk)
+      snprintf(micVal, sizeof(micVal), "%s",
+               isEs ? "SIN MIC · TEST" : "NO MIC · TEST");
+    else if (st.clapFlashActive)
+      snprintf(micVal, sizeof(micVal), "CLAP! %.0fdB", (double)st.micDbFs);
+    else if (st.audioOk)
+      snprintf(micVal, sizeof(micVal), "MIC OK · %.0fdB", (double)st.micDbFs);
+    else
+      snprintf(micVal, sizeof(micVal), "%s",
+               isEs ? "TEST VOZ + MIC" : "TEST VOICE + MIC");
+    const uint16_t aBg = (st.audioProbeDone && !st.audioOk)
+                             ? COLOR_RED_BG
+                             : (st.clapFlashActive ? COLOR_PURPLE_BG
+                                                   : COLOR_EMERALD_BG);
+    const uint16_t aCol = (st.audioProbeDone && !st.audioOk)
+                              ? COLOR_RED
+                              : (st.clapFlashActive ? COLOR_PURPLE
+                                                    : COLOR_EMERALD_BRIGHT);
+    drawMenuTile(bx, by, bw, bh, focused, COLOR_WHITE, aBg,
+                 hudTr(STR_DBG_9, lang), micVal, aCol, ng,
+                 (st.audioProbeDone && !st.audioOk) ? MICON_AUDIO_MUTE
+                                                    : MICON_AUDIO,
+                 aCol, aCol, dis != nullptr, dis);
+    const int vx = bx + 56;
+    const int vy = by + bh - 9;
+    const int vw = bw - 68;
+    if (vw > 20) {
+      canvas.fillRoundRect(vx, vy, vw, 5, 2, hudCol(COLOR_BG, ng));
+      if (st.audioOk) {
+        const float norm = constrain((st.micDbFs + 60.0f) / 56.0f, 0.0f, 1.0f);
+        const int fw = (int)lroundf((float)(vw - 2) * norm);
+        if (fw > 0) {
+          const uint16_t barCol =
+              st.clapFlashActive
+                  ? COLOR_PURPLE
+                  : ((st.micDbFs > -12.0f)
+                         ? COLOR_RED
+                         : ((st.micDbFs > -24.0f) ? COLOR_AMBER
+                                                  : COLOR_EMERALD_BRIGHT));
+          canvas.fillRoundRect(vx + 1, vy + 1, fw, 3, 1, hudCol(barCol, ng));
+        }
+      }
     }
+  };
 
+  auto drawDriveSessionBlock = [&](int baseY) {
     const uint8_t curIdx = min((uint8_t)(STAGE_COUNT - 1), st.stageIdx);
     const StageDef cs = hudResolveStage(st, curIdx);
     const bool isTrack = (curIdx == 0 && cs.type == TYPE_TRACK);
@@ -12376,7 +14167,7 @@ void renderPaddockMenu(const HUDState &st) {
     const uint16_t stintDisplay =
         (st.activeStintNum > 0) ? (uint16_t)st.activeStintNum : 1U;
 
-    // Row 1 (y=50..96): 1-Tap Discipline / Mode Selector Bar
+    // Row 0 (baseY+4..+44): 1-Tap Discipline / Mode Selector Bar
     struct ModePill {
       const char *lbl;
       MenuIconId icon;
@@ -12388,34 +14179,34 @@ void renderPaddockMenu(const HUDState &st) {
     };
     const ModePill pills[5] = {
         {isEs ? "PISTA" : "TRACK", MICON_TRACK, isTrack, COLOR_EMERALD_BG,
-         COLOR_EMERALD_BRIGHT, 10, 112},
-        {"RALLY", MICON_FLAG, isRally, COLOR_AMBER_BG, COLOR_AMBER, 127, 112},
+         COLOR_EMERALD_BRIGHT, 10, 111},
+        {"RALLY", MICON_FLAG, isRally, COLOR_AMBER_BG, COLOR_AMBER, 126, 111},
         {isEs ? "SUBIDA" : "HILL", MICON_GAUGE, isHillClimb, COLOR_EMERALD_BG,
-         COLOR_CYAN, 244, 112},
-        {"DRAG", MICON_DRAG, isDrag, COLOR_CYAN_BG, COLOR_CYAN, 361, 112},
+         COLOR_CYAN, 242, 111},
+        {"DRAG", MICON_DRAG, isDrag, COLOR_CYAN_BG, COLOR_CYAN, 358, 111},
         {isEs ? "CUADRO" : "DASH", MICON_RPM, isDash, COLOR_CYAN_BG, COLOR_SKY,
-         478, 112},
+         474, 114},
     };
+    const int pillY = baseY + 4;
     for (int p = 0; p < 5; p++) {
       const ModePill &mp = pills[p];
       const uint16_t pBg = hudCol(mp.active ? mp.fillCol : COLOR_PANEL, ng);
       const uint16_t pBrd = hudCol(mp.active ? mp.accentCol : COLOR_BORDER, ng);
       const uint16_t pFg = hudCol(mp.active ? COLOR_WHITE : COLOR_GRAY, ng);
       const uint16_t pIc = hudCol(mp.active ? mp.accentCol : COLOR_GRAY, ng);
-      canvas.fillRoundRect(mp.x, 50, mp.w, 46, 8, pBg);
-      canvas.drawRoundRect(mp.x, 50, mp.w, 46, 8, pBrd);
+      canvas.fillRoundRect(mp.x, pillY, mp.w, 40, 8, pBg);
+      canvas.drawRoundRect(mp.x, pillY, mp.w, 40, 8, pBrd);
       if (mp.active) {
-        canvas.drawRoundRect(mp.x + 1, 51, mp.w - 2, 44, 7, pBrd);
+        canvas.drawRoundRect(mp.x + 1, pillY + 1, mp.w - 2, 38, 7, pBrd);
       }
-      drawMenuIcon(canvas, mp.icon, mp.x + 18, 73, 8, pIc, pBg);
+      drawMenuIcon(canvas, mp.icon, mp.x + 17, pillY + 20, 8, pIc, pBg);
       static const HudAaFont *const mFonts[] = {&FONT_UI_MD, &FONT_UI_SUB,
                                                 &FONT_UI_SM};
-      const HudAaFont &mf = hudPickFitFont(mp.lbl, mp.w - 34, mFonts, 3);
-      hudDrawAaText(canvas, mf, mp.lbl, mp.x + 30 + (mp.w - 34) / 2,
-                    50 + (46 - (int)mf.capHeight) / 2, pFg, pBg, 1);
+      const HudAaFont &mf = hudPickFitFont(mp.lbl, mp.w - 32, mFonts, 3);
+      hudDrawAaText(canvas, mf, mp.lbl, mp.x + 28 + (mp.w - 32) / 2,
+                    pillY + (40 - (int)mf.capHeight) / 2, pFg, pBg, 1);
     }
 
-    // Helper for Summary Banners in Row 2
     auto drawGateBadge = [&](int bx, int by, int bw, int bh, const char *txt,
                              uint16_t bgRaw, uint16_t fgRaw) {
       const uint16_t bBg = hudCol(bgRaw, ng);
@@ -12443,21 +14234,22 @@ void renderPaddockMenu(const HUDState &st) {
                               ? COLOR_WHITE
                               : ((hasSt0 || hasFn0) ? COLOR_AMBER : COLOR_GRAY);
 
-    // Row 2 (y=104..348): Clean Mode-Specific Workspace
+    const int banY = baseY + 50;
+    const int r1Y = baseY + 124;
+    const int r2Y = baseY + 200;
+
     if (isTrack) {
-      // Active Circuit Summary Banner (y=104..180)
       const uint16_t bBg = hudCol(COLOR_EMERALD_BG, ng);
       const uint16_t bBrd = hudCol(COLOR_EMERALD, ng);
-      canvas.fillRoundRect(10, 104, 580, 76, 8, bBg);
-      canvas.drawRoundRect(10, 104, 580, 76, 8, bBrd);
-      drawMenuIcon(canvas, MICON_TRACK, 44, 142, 21,
+      canvas.fillRoundRect(MENU_CONTENT_X, banY, MENU_FULL_W, 68, 8, bBg);
+      canvas.drawRoundRect(MENU_CONTENT_X, banY, MENU_FULL_W, 68, 8, bBrd);
+      drawMenuIcon(canvas, MICON_TRACK, 44, banY + 34, 20,
                    hudCol(COLOR_EMERALD_BRIGHT, ng), bBg);
       static const HudAaFont *const tTitleFonts[] = {&FONT_UI_LG, &FONT_UI_MD};
       const HudAaFont &ttf =
-          hudPickFitFont(st.activeTrackName, 332, tTitleFonts, 2);
-      hudDrawAaText(canvas, ttf, st.activeTrackName, 76, 116,
+          hudPickFitFont(st.activeTrackName, 330, tTitleFonts, 2);
+      hudDrawAaText(canvas, ttf, st.activeTrackName, 74, banY + 10,
                     hudCol(COLOR_WHITE, ng), bBg, 0);
-
       char trkSub[72];
       if (st.track.bestLapSec > 0.0f) {
         snprintf(trkSub, sizeof(trkSub),
@@ -12474,40 +14266,39 @@ void renderPaddockMenu(const HUDState &st) {
                                       : hudTr(STR_SF_LOOP, lang),
                  (unsigned)st.pendingSyncLaps);
       }
-      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, trkSub, 336), trkSub, 76,
-                    150, hudCol(COLOR_GRAY, ng), bBg, 0);
-      drawGateBadge(426, 125, 152, 34, fTag0, fBg0, fFg0);
+      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, trkSub, 334), trkSub, 74,
+                    banY + 42, hudCol(COLOR_GRAY, ng), bBg, 0);
+      drawGateBadge(424, banY + 17, 152, 34, fTag0, fBg0, fFg0);
 
-      // 2x2 Action Tiles (y=188..264 & y=272..348)
-      drawMenuTile(10, 188, 286, 76, false, COLOR_EMERALD_BRIGHT,
-                   COLOR_EMERALD_BG, isEs ? "MAPA CIRCUITO" : "TRACK MAP",
+      drawMenuTile(MENU_CONTENT_X, r1Y, MENU_HALF_W, 70, false,
+                   COLOR_EMERALD_BRIGHT, COLOR_EMERALD_BG,
+                   isEs ? "MAPA CIRCUITO" : "TRACK MAP",
                    isEs ? "VER Y SECTORES" : "VIEW & SECTORS",
                    COLOR_EMERALD_BRIGHT, ng, MICON_TRACK, COLOR_EMERALD_BRIGHT,
                    COLOR_EMERALD);
-      drawMenuTile(304, 188, 286, 76, false, COLOR_CYAN, COLOR_CYAN_BG,
-                   isEs ? "CIRCUITOS" : "CIRCUITS",
+      drawMenuTile(MENU_RIGHT_X, r1Y, MENU_HALF_W, 70, false, COLOR_CYAN,
+                   COLOR_CYAN_BG, isEs ? "CIRCUITOS" : "CIRCUITS",
                    isEs ? "ELEGIR / GUARD." : "SELECT / SAVED", COLOR_CYAN, ng,
                    MICON_FLAG, COLOR_CYAN, COLOR_CYAN);
 
       char drvVal[32];
       snprintf(drvVal, sizeof(drvVal), isEs ? "%s · T%u (%u)" : "%s · S%u (%u)",
                drv.tag, (unsigned)stintDisplay, (unsigned)st.pendingSyncLaps);
-      drawMenuTile(10, 272, 286, 76, false, COLOR_SKY, COLOR_CYAN_BG,
-                   isEs ? "PILOTOS Y PIT" : "DRIVERS & PIT", drvVal, COLOR_SKY,
-                   ng, MICON_DRIVERS, COLOR_SKY, COLOR_SKY);
-      drawMenuTile(304, 272, 286, 76, false, COLOR_AMBER, COLOR_AMBER_BG,
-                   isEs ? "PUERTAS GPS" : "GPS GATES",
+      drawMenuTile(MENU_CONTENT_X, r2Y, MENU_HALF_W, 70, false, COLOR_SKY,
+                   COLOR_CYAN_BG, isEs ? "PILOTOS Y PIT" : "DRIVERS & PIT",
+                   drvVal, COLOR_SKY, ng, MICON_DRIVERS, COLOR_SKY, COLOR_SKY);
+      drawMenuTile(MENU_RIGHT_X, r2Y, MENU_HALF_W, 70, false, COLOR_AMBER,
+                   COLOR_AMBER_BG, isEs ? "PUERTAS GPS" : "GPS GATES",
                    st.freeGateSeparated ? hudTr(STR_SEP_ST_FIN, lang)
                                         : hudTr(STR_SF_LOOP, lang),
                    COLOR_YELLOW, ng, MICON_GNSS, COLOR_AMBER, COLOR_AMBER);
     } else if (isRally) {
-      // Active Rally Stage Summary Banner (y=104..180)
       const uint16_t bBg = hudCol(COLOR_AMBER_BG, ng);
       const uint16_t bBrd = hudCol(COLOR_AMBER, ng);
-      canvas.fillRoundRect(10, 104, 580, 76, 8, bBg);
-      canvas.drawRoundRect(10, 104, 580, 76, 8, bBrd);
-      drawMenuIcon(canvas, MICON_FLAG, 44, 142, 21, hudCol(COLOR_AMBER, ng),
-                   bBg);
+      canvas.fillRoundRect(MENU_CONTENT_X, banY, MENU_FULL_W, 68, 8, bBg);
+      canvas.drawRoundRect(MENU_CONTENT_X, banY, MENU_FULL_W, 68, 8, bBrd);
+      drawMenuIcon(canvas, MICON_FLAG, 44, banY + 34, 20,
+                   hudCol(COLOR_AMBER, ng), bBg);
       const TrackGateSpec actStageSpec =
           TrackSessionManager::instance().getActiveTrack();
       const bool hasNamedStage = actStageSpec.isStage &&
@@ -12520,16 +14311,14 @@ void renderPaddockMenu(const HUDState &st) {
                      ? st.activeRecceName
                      : (isEs ? "TRAMO RALLY LIBRE" : "FREE RALLY STAGE"));
       static const HudAaFont *const rTitleFonts[] = {&FONT_UI_LG, &FONT_UI_MD};
-      hudDrawAaText(canvas, hudPickFitFont(rTitle, 332, rTitleFonts, 2), rTitle,
-                    76, 116, hudCol(COLOR_WHITE, ng), bBg, 0);
+      hudDrawAaText(canvas, hudPickFitFont(rTitle, 330, rTitleFonts, 2), rTitle,
+                    74, banY + 10, hudCol(COLOR_WHITE, ng), bBg, 0);
 
       const uint16_t liveRecceN = RecceEngine::instance().getNoteCount();
       char rSub[84];
       if (hasNamedStage || liveRecceN > 0) {
         if (liveRecceN > 0) {
-          snprintf(rSub, sizeof(rSub),
-                   isEs ? "%.2f KM · RECCE %uN (P%u)%s"
-                        : "%.2f KM · RECCE %uN (P%u)%s",
+          snprintf(rSub, sizeof(rSub), "%.2f KM · RECCE %uN (P%u)%s",
                    (double)cs.lengthKm, (unsigned)liveRecceN,
                    (unsigned)max((uint8_t)1, st.recce.passNum),
                    st.activeRecceReversed ? " REV" : "");
@@ -12562,22 +14351,23 @@ void renderPaddockMenu(const HUDState &st) {
                  st.freeGateSeparated ? hudTr(STR_SEP_ST_FIN, lang)
                                       : hudTr(STR_SF_LOOP, lang));
       }
-      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, rSub, 336), rSub, 76,
-                    150, hudCol(liveRecceN > 0 ? COLOR_PURPLE : COLOR_GRAY, ng),
-                    bBg, 0);
-      drawGateBadge(426, 125, 152, 34, fTag0, fBg0, fFg0);
+      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, rSub, 334), rSub, 74,
+                    banY + 42,
+                    hudCol(liveRecceN > 0 ? COLOR_PURPLE : COLOR_GRAY, ng), bBg,
+                    0);
+      drawGateBadge(424, banY + 17, 152, 34, fTag0, fBg0, fFg0);
 
-      // 2x2 Rally Action Tiles (y=188..264 & y=272..348)
       char stgTileSub[32];
       snprintf(stgTileSub, sizeof(stgTileSub),
                isEs ? "%u TRAMOS · %u RECCE" : "%u STAGES · %u RECCE",
                (unsigned)TrackSessionManager::instance().filteredStageCount(),
                (unsigned)RecceEngine::instance().savedCount());
-      drawMenuTile(10, 188, 286, 76, false, COLOR_PURPLE, COLOR_PURPLE_BG,
-                   isEs ? "TRAMOS Y RECCE" : "STAGES & RECCE", stgTileSub,
-                   COLOR_PURPLE, ng, MICON_FLAG, COLOR_PURPLE, COLOR_PURPLE);
-      drawMenuTile(304, 188, 286, 76, false, COLOR_AMBER, COLOR_AMBER_BG,
-                   isEs ? "PUERTAS GPS" : "GPS GATES",
+      drawMenuTile(MENU_CONTENT_X, r1Y, MENU_HALF_W, 70, false, COLOR_PURPLE,
+                   COLOR_PURPLE_BG, isEs ? "TRAMOS Y RECCE" : "STAGES & RECCE",
+                   stgTileSub, COLOR_PURPLE, ng, MICON_FLAG, COLOR_PURPLE,
+                   COLOR_PURPLE);
+      drawMenuTile(MENU_RIGHT_X, r1Y, MENU_HALF_W, 70, false, COLOR_AMBER,
+                   COLOR_AMBER_BG, isEs ? "PUERTAS GPS" : "GPS GATES",
                    st.freeGateSeparated ? hudTr(STR_SEP_ST_FIN, lang)
                                         : hudTr(STR_SF_LOOP, lang),
                    COLOR_YELLOW, ng, MICON_GNSS, COLOR_AMBER, COLOR_AMBER);
@@ -12591,10 +14381,11 @@ void renderPaddockMenu(const HUDState &st) {
               : ((st.codriverTiming >= 2) ? (isEs ? "TARDE" : "LATE") : "NORM");
       char cdVal[24];
       snprintf(cdVal, sizeof(cdVal), "%.1fs (%s)", (double)cdSec, cdTag);
-      drawMenuTile(10, 272, 286, 76, false, COLOR_CYAN, COLOR_CYAN_BG,
-                   isEs ? "COPILOTO" : "CO-DRIVER", cdVal, COLOR_CYAN, ng,
-                   MICON_AUDIO, COLOR_CYAN, COLOR_CYAN);
-      drawMenuTile(304, 272, 286, 76, false, COLOR_EMERALD_BRIGHT,
+      drawMenuTile(MENU_CONTENT_X, r2Y, MENU_HALF_W, 70, false, COLOR_CYAN,
+                   COLOR_CYAN_BG, isEs ? "COPILOTO" : "CO-DRIVER", cdVal,
+                   COLOR_CYAN, ng, MICON_AUDIO, COLOR_CYAN, COLOR_CYAN);
+      drawMenuTile(MENU_RIGHT_X, r2Y, MENU_HALF_W, 70, false,
+                   COLOR_EMERALD_BRIGHT,
                    st.rallyFlyingStart ? COLOR_EMERALD_BG : COLOR_PANEL,
                    isEs ? "SALIDA LANZADA" : "FLYING START",
                    st.rallyFlyingStart ? "ON" : "OFF",
@@ -12603,12 +14394,11 @@ void renderPaddockMenu(const HUDState &st) {
                    st.rallyFlyingStart ? COLOR_EMERALD_BRIGHT : COLOR_GRAY,
                    st.rallyFlyingStart ? COLOR_EMERALD : COLOR_BORDER);
     } else if (isHillClimb) {
-      // Active Hill Climb Stage Summary Banner (y=104..180)
       const uint16_t bBg = hudCol(COLOR_CYAN_BG, ng);
       const uint16_t bBrd = hudCol(COLOR_EMERALD_BRIGHT, ng);
-      canvas.fillRoundRect(10, 104, 580, 76, 8, bBg);
-      canvas.drawRoundRect(10, 104, 580, 76, 8, bBrd);
-      drawMenuIcon(canvas, MICON_GAUGE, 44, 142, 21,
+      canvas.fillRoundRect(MENU_CONTENT_X, banY, MENU_FULL_W, 68, 8, bBg);
+      canvas.drawRoundRect(MENU_CONTENT_X, banY, MENU_FULL_W, 68, 8, bBrd);
+      drawMenuIcon(canvas, MICON_GAUGE, 44, banY + 34, 20,
                    hudCol(COLOR_EMERALD_BRIGHT, ng), bBg);
       const TrackGateSpec actStageSpec =
           TrackSessionManager::instance().getActiveTrack();
@@ -12619,8 +14409,8 @@ void renderPaddockMenu(const HUDState &st) {
           hasNamedStage ? st.activeTrackName
                         : (isEs ? "SUBIDA LIBRE (CRONO)" : "FREE HILL CLIMB");
       static const HudAaFont *const hcTitleFonts[] = {&FONT_UI_LG, &FONT_UI_MD};
-      hudDrawAaText(canvas, hudPickFitFont(hcTitle, 332, hcTitleFonts, 2),
-                    hcTitle, 76, 116, hudCol(COLOR_WHITE, ng), bBg, 0);
+      hudDrawAaText(canvas, hudPickFitFont(hcTitle, 330, hcTitleFonts, 2),
+                    hcTitle, 74, banY + 10, hudCol(COLOR_WHITE, ng), bBg, 0);
 
       char hcSub[84];
       const float altShow =
@@ -12640,29 +14430,31 @@ void renderPaddockMenu(const HUDState &st) {
                  st.freeGateSeparated ? hudTr(STR_SEP_ST_FIN, lang)
                                       : hudTr(STR_SF_LOOP, lang));
       }
-      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, hcSub, 336), hcSub, 76,
-                    150, hudCol(COLOR_CYAN, ng), bBg, 0);
-      drawGateBadge(426, 125, 152, 34, fTag0, fBg0, fFg0);
+      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, hcSub, 334), hcSub, 74,
+                    banY + 42, hudCol(COLOR_CYAN, ng), bBg, 0);
+      drawGateBadge(424, banY + 17, 152, 34, fTag0, fBg0, fFg0);
 
-      // 2x2 Hill Climb Action Tiles (y=188..264 & y=272..348)
       char hcStgSub[32];
       snprintf(hcStgSub, sizeof(hcStgSub),
                isEs ? "%u TRAMOS ABIERTOS" : "%u OPEN STAGES",
                (unsigned)TrackSessionManager::instance().filteredStageCount());
-      drawMenuTile(10, 188, 286, 76, false, COLOR_CYAN, COLOR_CYAN_BG,
-                   isEs ? "TRAMOS SUBIDA" : "OPEN STAGES", hcStgSub, COLOR_CYAN,
-                   ng, MICON_FLAG, COLOR_CYAN, COLOR_CYAN);
-      drawMenuTile(304, 188, 286, 76, false, COLOR_AMBER, COLOR_AMBER_BG,
-                   isEs ? "PUERTAS GPS" : "GPS GATES",
+      drawMenuTile(MENU_CONTENT_X, r1Y, MENU_HALF_W, 70, false, COLOR_CYAN,
+                   COLOR_CYAN_BG, isEs ? "TRAMOS SUBIDA" : "OPEN STAGES",
+                   hcStgSub, COLOR_CYAN, ng, MICON_FLAG, COLOR_CYAN,
+                   COLOR_CYAN);
+      drawMenuTile(MENU_RIGHT_X, r1Y, MENU_HALF_W, 70, false, COLOR_AMBER,
+                   COLOR_AMBER_BG, isEs ? "PUERTAS GPS" : "GPS GATES",
                    st.freeGateSeparated ? hudTr(STR_SEP_ST_FIN, lang)
                                         : hudTr(STR_SF_LOOP, lang),
                    COLOR_YELLOW, ng, MICON_GNSS, COLOR_AMBER, COLOR_AMBER);
-      drawMenuTile(10, 272, 286, 76, false, COLOR_EMERALD_BRIGHT,
-                   COLOR_EMERALD_BG, isEs ? "MAPA Y PERFIL" : "STAGE MAP",
+      drawMenuTile(MENU_CONTENT_X, r2Y, MENU_HALF_W, 70, false,
+                   COLOR_EMERALD_BRIGHT, COLOR_EMERALD_BG,
+                   isEs ? "MAPA Y PERFIL" : "STAGE MAP",
                    isEs ? "TRAZADO Y ALTIMETRÍA" : "MAP & ELEVATION",
                    COLOR_EMERALD_BRIGHT, ng, MICON_TRACK, COLOR_EMERALD_BRIGHT,
                    COLOR_EMERALD);
-      drawMenuTile(304, 272, 286, 76, false, COLOR_EMERALD_BRIGHT,
+      drawMenuTile(MENU_RIGHT_X, r2Y, MENU_HALF_W, 70, false,
+                   COLOR_EMERALD_BRIGHT,
                    st.rallyFlyingStart ? COLOR_EMERALD_BG : COLOR_PANEL,
                    isEs ? "SALIDA LANZADA" : "FLYING START",
                    st.rallyFlyingStart ? "ON" : "OFF",
@@ -12671,23 +14463,22 @@ void renderPaddockMenu(const HUDState &st) {
                    st.rallyFlyingStart ? COLOR_EMERALD_BRIGHT : COLOR_GRAY,
                    st.rallyFlyingStart ? COLOR_EMERALD : COLOR_BORDER);
     } else if (isDrag) {
-      // 2 Large Distance Cards (y=104..198)
       for (int i = 1; i < STAGE_COUNT; i++) {
-        int bx = 10 + (i - 1) * 294;
-        int by = 104;
-        bool sel = (st.stageIdx == i);
-        uint16_t cBg = hudCol(sel ? COLOR_EMERALD_BG : COLOR_PANEL, ng);
-        uint16_t dc = hudCol(sel ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng);
-        uint16_t brd = hudCol(sel ? COLOR_EMERALD_BRIGHT : COLOR_BORDER, ng);
-        canvas.fillRoundRect(bx, by, 286, 94, 9, cBg);
-        canvas.drawRoundRect(bx, by, 286, 94, 9, brd);
+        const int bx = (i == 1) ? MENU_CONTENT_X : MENU_RIGHT_X;
+        const bool sel = (st.stageIdx == i);
+        const uint16_t cBg = hudCol(sel ? COLOR_EMERALD_BG : COLOR_PANEL, ng);
+        const uint16_t dc = hudCol(sel ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng);
+        const uint16_t brd =
+            hudCol(sel ? COLOR_EMERALD_BRIGHT : COLOR_BORDER, ng);
+        canvas.fillRoundRect(bx, banY, MENU_HALF_W, 84, 9, cBg);
+        canvas.drawRoundRect(bx, banY, MENU_HALF_W, 84, 9, brd);
         if (sel) {
-          canvas.drawRoundRect(bx + 1, by + 1, 284, 92, 8, brd);
+          canvas.drawRoundRect(bx + 1, banY + 1, MENU_HALF_W - 2, 82, 8, brd);
         }
-        drawMenuIcon(canvas, MICON_DRAG, bx + 36, by + 47, 24, dc, cBg);
+        drawMenuIcon(canvas, MICON_DRAG, bx + 35, banY + 42, 22, dc, cBg);
         static const HudAaFont *const nFonts[] = {&FONT_UI_LG, &FONT_UI_MD};
-        const HudAaFont &nf = hudPickFitFont(STAGES[i].name, 206, nFonts, 2);
-        hudDrawAaText(canvas, nf, STAGES[i].name, bx + 68, by + 16,
+        const HudAaFont &nf = hudPickFitFont(STAGES[i].name, 204, nFonts, 2);
+        hudDrawAaText(canvas, nf, STAGES[i].name, bx + 66, banY + 14,
                       hudCol(COLOR_WHITE, ng), cBg, 0);
         char meta[48];
         if (st.bestTimeSec[i] > 0.0f) {
@@ -12698,19 +14489,19 @@ void renderPaddockMenu(const HUDState &st) {
           snprintf(meta, sizeof(meta), "%.2f KM · REF %.1fs",
                    STAGES[i].lengthKm, STAGES[i].targetSec);
         }
-        hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, meta, 206), meta,
-                      bx + 68, by + 56,
+        hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, meta, 204), meta,
+                      bx + 66, banY + 50,
                       hudCol(sel ? COLOR_EMERALD : COLOR_GRAY, ng), cBg, 0);
       }
 
-      // 2x1 Drag Config Tiles (y=208..286)
-      drawMenuTile(10, 208, 286, 78, false, COLOR_AMBER, COLOR_AMBER_BG,
-                   isEs ? "ÁRBOL DRAG" : "DRAG TREE",
+      const int dTileY = baseY + 142;
+      drawMenuTile(MENU_CONTENT_X, dTileY, MENU_HALF_W, 72, false, COLOR_AMBER,
+                   COLOR_AMBER_BG, isEs ? "ÁRBOL DRAG" : "DRAG TREE",
                    st.drag.treeType == TREE_PRO ? "PRO 0.400s"
                                                 : "SPORTSMAN 0.500s",
                    COLOR_YELLOW, ng, MICON_BOLT, COLOR_AMBER, COLOR_AMBER);
       drawMenuTile(
-          304, 208, 286, 78, false, COLOR_CYAN,
+          MENU_RIGHT_X, dTileY, MENU_HALF_W, 72, false, COLOR_CYAN,
           st.drag.rollout1FtOn ? COLOR_CYAN_BG : COLOR_PANEL, "1FT ROLLOUT",
           st.drag.rollout1FtOn ? "ON (NHRA)"
                                : (isEs ? "OFF (0 PIES)" : "OFF (0-FT)"),
@@ -12718,45 +14509,48 @@ void renderPaddockMenu(const HUDState &st) {
           st.drag.rollout1FtOn ? COLOR_CYAN : COLOR_GRAY,
           st.drag.rollout1FtOn ? COLOR_CYAN : COLOR_BORDER);
 
-      // Compact Drag Info Strip (y=296..348)
+      const int dInfoY = baseY + 220;
       const uint16_t dBg = hudCol(COLOR_PANEL, ng);
-      canvas.fillRoundRect(10, 296, 580, 52, 8, dBg);
-      canvas.drawRoundRect(10, 296, 580, 52, 8, hudCol(COLOR_BORDER, ng));
+      canvas.fillRoundRect(MENU_CONTENT_X, dInfoY, MENU_FULL_W, 48, 8, dBg);
+      canvas.drawRoundRect(MENU_CONTENT_X, dInfoY, MENU_FULL_W, 48, 8,
+                           hudCol(COLOR_BORDER, ng));
       const char *dNote =
           isEs ? "ODÓMETRO + GNSS 25Hz · 0-100 / 100-200 / 60FT · SALIDA AUTO"
                : "ODOMETER + 25Hz GNSS · 0-100 / 100-200 / 60FT · AUTO LAUNCH";
-      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, dNote, 560), dNote, 300,
-                    316, hudCol(COLOR_CYAN, ng), dBg, 1);
+      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, dNote, 558), dNote, 299,
+                    dInfoY + 18, hudCol(COLOR_CYAN, ng), dBg, 1);
     } else {
-      // DASH mode (y=104..220 + 2 quick tiles y=232..310)
       const uint16_t dBg = hudCol(COLOR_CYAN_BG, ng);
-      canvas.fillRoundRect(10, 104, 580, 116, 8, dBg);
-      canvas.drawRoundRect(10, 104, 580, 116, 8, hudCol(COLOR_SKY, ng));
-      drawMenuIcon(canvas, MICON_RPM, 50, 162, 27, hudCol(COLOR_SKY, ng), dBg);
+      canvas.fillRoundRect(MENU_CONTENT_X, banY, MENU_FULL_W, 112, 8, dBg);
+      canvas.drawRoundRect(MENU_CONTENT_X, banY, MENU_FULL_W, 112, 8,
+                           hudCol(COLOR_SKY, ng));
+      drawMenuIcon(canvas, MICON_RPM, 48, banY + 56, 26, hudCol(COLOR_SKY, ng),
+                   dBg);
       const char *dashTitle = isEs ? "CUADRO LIBRE" : "FREE DASHBOARD";
-      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_XL, dashTitle, 344),
-                    dashTitle, 88, 126, hudCol(COLOR_WHITE, ng), dBg, 0);
+      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_XL, dashTitle, 340),
+                    dashTitle, 86, banY + 20, hudCol(COLOR_WHITE, ng), dBg, 0);
       const char *dashSub =
           isEs ? "OBD + GNSS + IMU EN VIVO · SIN CRONO NI PUERTAS"
                : "LIVE OBD + GNSS + IMU · NO TIMERS OR GATES";
-      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, dashSub, 348), dashSub,
-                    88, 174, hudCol(COLOR_GRAY, ng), dBg, 0);
-      drawGateBadge(442, 145, 134, 34, hudTr(STR_DASHBOARD_TAG, lang),
+      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, dashSub, 344), dashSub,
+                    86, banY + 68, hudCol(COLOR_GRAY, ng), dBg, 0);
+      drawGateBadge(440, banY + 39, 134, 34, hudTr(STR_DASHBOARD_TAG, lang),
                     COLOR_EMERALD_FILL, COLOR_WHITE);
 
       char drvVal[32];
       snprintf(drvVal, sizeof(drvVal), "%s · S%u", drv.tag,
                (unsigned)stintDisplay);
-      drawMenuTile(10, 232, 286, 78, false, COLOR_CYAN, COLOR_CYAN_BG,
-                   isEs ? "PILOTOS Y PIT" : "DRIVERS & PIT", drvVal, COLOR_CYAN,
-                   ng, MICON_DRIVERS, COLOR_CYAN, COLOR_CYAN);
-      drawMenuTile(304, 232, 286, 78, false, COLOR_SKY, COLOR_PANEL,
-                   isEs ? "AJUSTES PANT." : "HUD SETTINGS",
+      drawMenuTile(MENU_CONTENT_X, r2Y - 22, MENU_HALF_W, 74, false, COLOR_CYAN,
+                   COLOR_CYAN_BG, isEs ? "PILOTOS Y PIT" : "DRIVERS & PIT",
+                   drvVal, COLOR_CYAN, ng, MICON_DRIVERS, COLOR_CYAN,
+                   COLOR_CYAN);
+      drawMenuTile(MENU_RIGHT_X, r2Y - 22, MENU_HALF_W, 74, false, COLOR_SKY,
+                   COLOR_PANEL, isEs ? "AJUSTES PANT." : "HUD SETTINGS",
                    isEs ? "RELOJES Y TEMA" : "GAUGES & THEME", COLOR_SKY, ng,
                    MICON_SLIDERS, COLOR_SKY, COLOR_BORDER);
     }
 
-    // Row 3 (y=356..388): Compact Live GNSS / Gate Status Strip
+    // Live GNSS / Gate Status Strip (baseY+276..+302)
     {
       char guideInfo[88];
       uint16_t guideCol = COLOR_GRAY;
@@ -12783,8 +14577,8 @@ void renderPaddockMenu(const HUDState &st) {
                  st.evMode ? "EV" : "ICE");
         guideCol = st.gpsFixOk ? COLOR_SKY : COLOR_GRAY;
       } else if (hasSt0 && (st.gpsFixOk || st.demoSimOn)) {
-        float dStM = hudGpsDistMeters(st.gpsLat, st.gpsLon, st.customLat[0],
-                                      st.customLon[0]);
+        const float dStM = hudGpsDistMeters(st.gpsLat, st.gpsLon,
+                                            st.customLat[0], st.customLon[0]);
         if (dStM <= 25.0f) {
           snprintf(guideInfo, sizeof(guideInfo),
                    isEs ? "EN LÍNEA DE SALIDA (%.0fm) · ¡LISTO PARA SALIR!"
@@ -12816,21 +14610,24 @@ void renderPaddockMenu(const HUDState &st) {
                       : "NO GNSS FIX (%uSV) · WAIT OUTSIDE OR ENABLE SIM",
                  (unsigned)st.sats);
       }
+      const int gY = baseY + 276;
       const uint16_t sBg = hudCol(COLOR_PANEL, ng);
-      canvas.fillRoundRect(10, 356, 580, 32, 6, sBg);
-      canvas.drawRoundRect(10, 356, 580, 32, 6, hudCol(COLOR_BORDER, ng));
-      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, guideInfo, 560),
-                    guideInfo, 300, 365, hudCol(guideCol, ng), sBg, 1);
+      canvas.fillRoundRect(MENU_CONTENT_X, gY, MENU_FULL_W, 26, 6, sBg);
+      canvas.drawRoundRect(MENU_CONTENT_X, gY, MENU_FULL_W, 26, 6,
+                           hudCol(COLOR_BORDER, ng));
+      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, guideInfo, 558),
+                    guideInfo, 299, gY + 6, hudCol(guideCol, ng), sBg, 1);
     }
 
-    // Row 4 (y=396..444): Consistent Bottom Action Bar
+    // Bottom Launch / Gate Action Bar (baseY+308..+344)
+    const int actY = baseY + 308;
     if (isDash) {
       const char *bLbl = hudTr(STR_OPEN_HUD, lang);
       const uint16_t bCol = hudCol(COLOR_SKY, ng);
-      canvas.fillRoundRect(10, 396, 580, 48, 8, bCol);
+      canvas.fillRoundRect(MENU_CONTENT_X, actY, MENU_FULL_W, 36, 8, bCol);
       static const HudAaFont *const bfList[] = {&FONT_UI_LG, &FONT_UI_MD};
       const HudAaFont &bf = hudPickFitFont(bLbl, 540, bfList, 2);
-      hudDrawAaText(canvas, bf, bLbl, 300, 396 + (48 - (int)bf.capHeight) / 2,
+      hudDrawAaText(canvas, bf, bLbl, 299, actY + (36 - (int)bf.capHeight) / 2,
                     COLOR_BG, bCol, 1);
     } else if (isDrag) {
       const char *lbls[3] = {hudTr(STR_STAGE_TREE, lang),
@@ -12838,15 +14635,15 @@ void renderPaddockMenu(const HUDState &st) {
                              isEs ? "PILOTOS / PIT" : "DRIVERS / PIT"};
       const uint16_t bCols[3] = {hudCol(COLOR_EMERALD, ng),
                                  hudCol(COLOR_CYAN, ng), hudCol(COLOR_SKY, ng)};
-      const int xs[3] = {10, 204, 400};
-      const int ws[3] = {186, 188, 190};
+      const int xs[3] = {10, 204, 399};
+      const int ws[3] = {186, 187, 189};
       for (int b = 0; b < 3; b++) {
-        canvas.fillRoundRect(xs[b], 396, ws[b], 48, 8, bCols[b]);
+        canvas.fillRoundRect(xs[b], actY, ws[b], 36, 8, bCols[b]);
         static const HudAaFont *const bfList[] = {&FONT_UI_MD, &FONT_UI_SUB,
                                                   &FONT_UI_SM};
         const HudAaFont &bf = hudPickFitFont(lbls[b], ws[b] - 12, bfList, 3);
         hudDrawAaText(canvas, bf, lbls[b], xs[b] + ws[b] / 2,
-                      396 + (48 - (int)bf.capHeight) / 2, COLOR_BG, bCols[b],
+                      actY + (36 - (int)bf.capHeight) / 2, COLOR_BG, bCols[b],
                       1);
       }
     } else {
@@ -12862,191 +14659,47 @@ void renderPaddockMenu(const HUDState &st) {
       const uint16_t c2 = hudCol(hasFn0 ? COLOR_AMBER : COLOR_CYAN, ng);
       const char *lbls[3] = {b0, b1, b2};
       const uint16_t bCols[3] = {c0, c1, c2};
-      const int xs[3] = {10, 204, 400};
-      const int ws[3] = {186, 188, 190};
+      const int xs[3] = {10, 204, 399};
+      const int ws[3] = {186, 187, 189};
       for (int b = 0; b < 3; b++) {
-        canvas.fillRoundRect(xs[b], 396, ws[b], 48, 8, bCols[b]);
+        canvas.fillRoundRect(xs[b], actY, ws[b], 36, 8, bCols[b]);
         static const HudAaFont *const bfList[] = {&FONT_UI_MD, &FONT_UI_SUB,
                                                   &FONT_UI_SM};
         const HudAaFont &bf = hudPickFitFont(lbls[b], ws[b] - 12, bfList, 3);
         hudDrawAaText(canvas, bf, lbls[b], xs[b] + ws[b] / 2,
-                      396 + (48 - (int)bf.capHeight) / 2, COLOR_BG, bCols[b],
+                      actY + (36 - (int)bf.capHeight) / 2, COLOR_BG, bCols[b],
                       1);
       }
     }
-  } else if (st.menuTab == TAB_VEHICLE) {
-    const int vehPage =
-        (st.menuFocusIdx < 6)
-            ? 0
-            : ((st.menuFocusIdx < 14) ? 1 : ((st.menuFocusIdx < 20) ? 2 : 3));
-    const uint8_t eIdx = min((uint8_t)(EV_PRESET_COUNT - 1), st.evPresetIdx);
-    const EvVehiclePreset &ep = EV_VEHICLE_PRESETS[eIdx];
-    const bool evCustom =
-        (st.evMaxDriveKw != ep.maxDriveKw || st.evMaxRegenKw != ep.maxRegenKw ||
-         st.evMassKg != ep.massKg ||
-         fabsf(st.evMaxRegenG - ep.maxRegenG) > 0.015f);
-    const StageDef vehSt = hudResolveStage(st);
-    const bool hasObd = hudHasObdData(st);
+  };
 
-    if (vehPage == 0) {
-      // Row 0: Data Source | Vehicle Mode
-      const char *dsDis =
-          hudSettingDisabledReason(st, TAB_VEHICLE, VEH_IDX_DATA_SRC);
-      const bool effObdSrc = hasObd && (st.dataSource == SRC_OBD_GPS);
-      drawMenuTile(10, 50, 286, 74, st.menuFocusIdx == VEH_IDX_DATA_SRC,
-                   COLOR_WHITE, effObdSrc ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
-                   isEs ? "ORIGEN DATOS" : "DATA SOURCE",
-                   hudTr(effObdSrc ? STR_VAL_OBD_GPS : STR_VAL_GPS_ONLY, lang),
-                   effObdSrc ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng,
-                   effObdSrc ? MICON_BLE : MICON_GNSS,
-                   effObdSrc ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
-                   effObdSrc ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
-                   dsDis != nullptr, dsDis);
+  const uint8_t eIdx = min((uint8_t)(EV_PRESET_COUNT - 1), st.evPresetIdx);
+  const EvVehiclePreset &ep = EV_VEHICLE_PRESETS[eIdx];
+  const bool evCustom =
+      (st.evMaxDriveKw != ep.maxDriveKw || st.evMaxRegenKw != ep.maxRegenKw ||
+       st.evMassKg != ep.massKg ||
+       fabsf(st.evMaxRegenG - ep.maxRegenG) > 0.015f);
+  const StageDef curStDef = hudResolveStage(st);
+  const bool hasObd = hudHasObdData(st);
 
-      const bool effEvCan =
-          st.evMode && hasObd && (st.evTelemetrySource == EV_SRC_OBD_HV_CAN);
-      const bool effIceStrobe = !st.evMode && hasObd && st.shiftLightsOn;
-      const char *modeVal =
-          st.evMode ? (effEvCan ? "EV HV CAN" : "EV UNIV IMU")
-                    : (effIceStrobe ? (isEs ? "ICE LEDS ON" : "ICE STROBE")
-                                    : (isEs ? "ICE SIN LEDS" : "ICE NO SHF"));
-      const uint16_t modeBg =
-          (st.evMode || effIceStrobe) ? COLOR_EMERALD_BG : COLOR_CYAN_BG;
-      const uint16_t modeCol =
-          (st.evMode || effIceStrobe) ? COLOR_EMERALD_BRIGHT : COLOR_CYAN;
-      const char *modeLimBadge =
-          (!hasObd) ? (isEs ? "OBD >" : "NO OBD >") : nullptr;
-      drawMenuTile(304, 50, 286, 74, st.menuFocusIdx == VEH_IDX_MODE,
-                   COLOR_WHITE, modeBg, isEs ? "MODO MOTOR" : "POWERTRAIN MODE",
-                   modeVal, modeCol, ng, st.evMode ? MICON_BOLT : MICON_RPM,
-                   modeCol, modeCol, false, modeLimBadge);
+  auto drawMenuItem = [&](MenuTab tab, int idx, int bx, int by, int bw,
+                          int bh) {
+    const bool foc = (st.menuFocusIdx == idx);
+    const char *dis = hudSettingDisabledReason(st, tab, idx);
 
-      // Row 1 Slider: EV Max Drive kW OR ICE Redline RPM
-      const char *drvDis =
-          hudSettingDisabledReason(st, TAB_VEHICLE, VEH_IDX_DRV_KW_RPM);
-      if (st.evMode) {
-        char drvTxt[20];
-        snprintf(drvTxt, sizeof(drvTxt), "%u kW", (unsigned)st.evMaxDriveKw);
-        uint8_t drvPct =
-            (uint8_t)constrain(((int)st.evMaxDriveKw - 50) * 100 / 750, 0, 100);
-        drawSetupSliderRow(130, st.menuFocusIdx == VEH_IDX_DRV_KW_RPM,
-                           isEs ? "POTENCIA MÁX EV" : "EV MAX DRIVE", drvTxt,
-                           drvPct, COLOR_EMERALD_BRIGHT, COLOR_EMERALD_BG,
-                           MICON_BOLT, drvDis);
-      } else {
-        char rpmTxt[20];
-        snprintf(rpmTxt, sizeof(rpmTxt), "%u RPM", (unsigned)st.redlineRpm);
-        uint8_t rpmPct = (uint8_t)constrain(
-            ((int)st.redlineRpm - 4500) * 100 / 6500, 0, 100);
-        drawSetupSliderRow(130, st.menuFocusIdx == VEH_IDX_DRV_KW_RPM,
-                           isEs ? "CORTE RPM" : "REDLINE RPM", rpmTxt, rpmPct,
-                           COLOR_AMBER, COLOR_AMBER_BG, MICON_RPM, drvDis);
+    if (tab == TAB_STAGES) {
+      switch (idx) {
+      case DRV_IDX_STINT: {
+        const char *stintVal = (st.track.stint == STINT_COOL)
+                                   ? (isEs ? "TANDA FRÍA" : "COOL LAP")
+                                   : (isEs ? "TANDA RÁP." : "HOT LAP");
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_EMERALD_BG,
+                     isEs ? "MODO TANDA" : "TRACK STINT", stintVal,
+                     COLOR_EMERALD_BRIGHT, ng, MICON_FLAG, COLOR_EMERALD_BRIGHT,
+                     COLOR_EMERALD_BRIGHT, dis != nullptr, dis);
+        break;
       }
-
-      // Row 2 Slider: EV Max Regen kW OR ICE Shift Start %
-      const char *regDis =
-          hudSettingDisabledReason(st, TAB_VEHICLE, VEH_IDX_REG_KW_SHF);
-      if (st.evMode) {
-        char regTxt[20];
-        snprintf(regTxt, sizeof(regTxt), "%u kW", (unsigned)st.evMaxRegenKw);
-        uint8_t regPct =
-            (uint8_t)constrain(((int)st.evMaxRegenKw - 20) * 100 / 280, 0, 100);
-        drawSetupSliderRow(210, st.menuFocusIdx == VEH_IDX_REG_KW_SHF,
-                           isEs ? "REGEN MÁX EV" : "EV MAX REGEN", regTxt,
-                           regPct, COLOR_CYAN, COLOR_CYAN_BG, MICON_BOLT,
-                           regDis);
-      } else {
-        char shfTxt[24];
-        snprintf(shfTxt, sizeof(shfTxt), "%u%% (%u)",
-                 (unsigned)st.shiftStartPct, (unsigned)st.shiftStartRpm);
-        uint8_t shfPct =
-            (uint8_t)constrain(((int)st.shiftStartPct - 70) * 100 / 24, 0, 100);
-        drawSetupSliderRow(210, st.menuFocusIdx == VEH_IDX_REG_KW_SHF,
-                           isEs ? "INICIO CAMBIO" : "SHIFT START", shfTxt,
-                           shfPct, COLOR_CYAN, COLOR_CYAN_BG, MICON_LEDS,
-                           regDis);
-      }
-
-      // Row 3: G-Meter Range | Delta Bar Scale
-      const char *gDis =
-          hudSettingDisabledReason(st, TAB_VEHICLE, VEH_IDX_G_RANGE);
-      char gTxt[20];
-      snprintf(gTxt, sizeof(gTxt), "%.1f G",
-               (double)constrain(st.gMeterRangeG, 1.0f, 3.0f));
-      drawMenuTile(10, 290, 286, 74, st.menuFocusIdx == VEH_IDX_G_RANGE,
-                   COLOR_WHITE, COLOR_CYAN_BG,
-                   isEs ? "RANGO MEDIDOR G" : "G-METER RANGE", gTxt, COLOR_CYAN,
-                   ng, MICON_IMU, COLOR_CYAN, COLOR_CYAN, gDis != nullptr,
-                   gDis);
-
-      const char *dltDis =
-          hudSettingDisabledReason(st, TAB_VEHICLE, VEH_IDX_DELTA_SCALE);
-      char dltTxt[24];
-      if (st.deltaScaleSec < 0.05f) {
-        snprintf(dltTxt, sizeof(dltTxt),
-                 vehSt.type == TYPE_TRACK
-                     ? "AUTO (1.5s)"
-                     : (isHillClimbActive(st, vehSt) ? "AUTO (2.5s)"
-                                                     : "AUTO (4.5s)"));
-      } else {
-        snprintf(dltTxt, sizeof(dltTxt), "+/- %.1fs", (double)st.deltaScaleSec);
-      }
-      drawMenuTile(304, 290, 286, 74, st.menuFocusIdx == VEH_IDX_DELTA_SCALE,
-                   COLOR_WHITE,
-                   st.deltaScaleSec < 0.05f ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
-                   isEs ? "ESCALA BARRA DELTA" : "DELTA BAR SCALE", dltTxt,
-                   st.deltaScaleSec < 0.05f ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
-                   ng, MICON_DELTA,
-                   st.deltaScaleSec < 0.05f ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
-                   COLOR_CYAN, dltDis != nullptr, dltDis);
-    } else if (vehPage == 1) {
-      // Page 1: EV Preset | EV Regen G | Stint/Tree | Track Limits | Pit |
-      // Friends | Units
-      const char *evPreDis =
-          hudSettingDisabledReason(st, TAB_VEHICLE, VEH_IDX_EV_PRESET);
-      char evPVal[28];
-      snprintf(evPVal, sizeof(evPVal), "%s (%uKW)",
-               evCustom ? (isEs ? "PERS." : "CUSTOM") : ep.id,
-               (unsigned)st.evMaxDriveKw);
-      drawMenuTile(10, 50, 286, 74, st.menuFocusIdx == VEH_IDX_EV_PRESET,
-                   COLOR_WHITE, evCustom ? COLOR_AMBER_BG : COLOR_EMERALD_BG,
-                   isEs ? "PERFIL EV" : "EV PRESET", evPVal,
-                   evCustom ? COLOR_AMBER : COLOR_EMERALD_BRIGHT, ng,
-                   MICON_BOLT, evCustom ? COLOR_AMBER : COLOR_EMERALD_BRIGHT,
-                   COLOR_EMERALD_BRIGHT, evPreDis != nullptr, evPreDis);
-
-      const char *evRegDis =
-          hudSettingDisabledReason(st, TAB_VEHICLE, VEH_IDX_EV_REGEN_G);
-      char regGTxt[20];
-      snprintf(regGTxt, sizeof(regGTxt), "%.2f G", (double)st.evMaxRegenG);
-      drawMenuTile(304, 50, 286, 74, st.menuFocusIdx == VEH_IDX_EV_REGEN_G,
-                   COLOR_WHITE, COLOR_CYAN_BG,
-                   isEs ? "REGEN MÁX G (IMU)" : "EV MAX REGEN G", regGTxt,
-                   COLOR_CYAN, ng, MICON_BOLT, COLOR_CYAN, COLOR_CYAN,
-                   evRegDis != nullptr, evRegDis);
-
-      const char *stintDis =
-          hudSettingDisabledReason(st, TAB_VEHICLE, VEH_IDX_TREE_STINT);
-      const char *stintVal =
-          (vehSt.type == TYPE_DRAG)
-              ? (st.drag.treeType == TREE_PRO ? "TREE: PRO 0.4s"
-                                              : "TREE: SPORTSMAN")
-              : (st.track.stint == STINT_COOL
-                     ? (isEs ? "TANDA FRÍA" : "COOL LAP")
-                     : (isEs ? "TANDA RÁP." : "HOT LAP"));
-      drawMenuTile(10, 130, 286, 74, st.menuFocusIdx == VEH_IDX_TREE_STINT,
-                   COLOR_WHITE, COLOR_EMERALD_BG,
-                   (vehSt.type == TYPE_DRAG)
-                       ? (isEs ? "ÁRBOL DRAG" : "DRAG TREE")
-                       : (isEs ? "MODO TANDA" : "TRACK STINT"),
-                   stintVal, COLOR_EMERALD_BRIGHT, ng,
-                   (vehSt.type == TYPE_DRAG) ? MICON_DRAG : MICON_FLAG,
-                   COLOR_EMERALD_BRIGHT, COLOR_EMERALD_BRIGHT,
-                   stintDis != nullptr, stintDis);
-
-      {
-        const char *tlDis =
-            hudSettingDisabledReason(st, TAB_VEHICLE, VEH_IDX_TRACK_LIMITS);
+      case DRV_IDX_TRACK_LIMITS: {
         const TrackLimitStrictness tl = st.trackLimitStrictness;
         const char *tlVal =
             (tl == TRK_LIM_STRICT)
@@ -13069,42 +14722,272 @@ void renderPaddockMenu(const HUDState &st) {
                 : ((tl == TRK_LIM_RELAXED)
                        ? COLOR_EMERALD_BRIGHT
                        : ((tl == TRK_LIM_OFF) ? COLOR_AMBER : COLOR_CYAN));
-        drawMenuTile(304, 130, 286, 74, st.menuFocusIdx == VEH_IDX_TRACK_LIMITS,
-                     COLOR_WHITE, tlBg, isEs ? "LÍMITES PISTA" : "TRACK LIMITS",
-                     tlVal, tlCol, ng, MICON_GAUGE, tlCol, tlCol,
-                     tlDis != nullptr, tlDis);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, tlBg,
+                     isEs ? "LÍMITES PISTA" : "TRACK LIMITS", tlVal, tlCol, ng,
+                     MICON_GAUGE, tlCol, tlCol, dis != nullptr, dis);
+        break;
       }
-
-      {
-        const char *pitDis =
-            hudSettingDisabledReason(st, TAB_VEHICLE, VEH_IDX_PIT_LANE);
+      case DRV_IDX_PIT_LANE: {
         const bool pitOn = st.pitLaneDetectOn;
-        drawMenuTile(10, 210, 286, 74, st.menuFocusIdx == VEH_IDX_PIT_LANE,
-                     COLOR_WHITE, pitOn ? COLOR_CYAN_BG : COLOR_AMBER_BG,
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     pitOn ? COLOR_CYAN_BG : COLOR_AMBER_BG,
                      isEs ? "DETECCIÓN BOXES" : "PIT LANE",
                      pitOn ? (isEs ? "ACTIVO (IN/OUT)" : "ACTIVE (IN/OUT)")
                            : (isEs ? "DESACTIVADO" : "OFF (DISABLED)"),
                      pitOn ? COLOR_CYAN : COLOR_AMBER, ng, MICON_TRACK,
                      pitOn ? COLOR_CYAN : COLOR_AMBER, COLOR_CYAN,
-                     pitDis != nullptr, pitDis);
+                     dis != nullptr, dis);
+        break;
       }
-
-      drawMenuTile(
-          304, 210, 286, 74, st.menuFocusIdx == VEH_IDX_FRIENDS, COLOR_WHITE,
-          st.friendsModeLocked ? COLOR_AMBER_BG : COLOR_CYAN_BG,
-          isEs ? "CARRERA AMIGOS" : "FRIENDS MODE",
-          st.friendsModeLocked ? (isEs ? "BLOQUEADO" : "LOCKED")
-                               : (isEs ? "DESBLOQ." : "UNLOCKED"),
-          st.friendsModeLocked ? COLOR_AMBER : COLOR_CYAN, ng, MICON_DRIVERS,
-          st.friendsModeLocked ? COLOR_AMBER : COLOR_CYAN, COLOR_CYAN);
-
-      drawMenuTile(
-          10, 290, 286, 74, st.menuFocusIdx == VEH_IDX_UNITS, COLOR_WHITE,
-          COLOR_CYAN_BG, isEs ? "UNIDADES" : "UNITS",
-          hudTr(st.unitsImperial ? STR_VAL_IMPERIAL : STR_VAL_METRIC, lang),
-          COLOR_CYAN, ng, MICON_GAUGE, COLOR_CYAN, COLOR_CYAN);
-
-      {
+      case DRV_IDX_PIT_SPEED: {
+        char pitSpdVal[28];
+        if (g_granularCfg.pitSpeedOverrideKph == 0) {
+          snprintf(pitSpdVal, sizeof(pitSpdVal), "TRACK DB (%d %s)",
+                   (int)lroundf(fmtSpeed((float)st.track.pitSpeedLimitKph,
+                                         st.unitsImperial)),
+                   speedUnitStr(st.unitsImperial));
+        } else {
+          snprintf(
+              pitSpdVal, sizeof(pitSpdVal), "%d %s",
+              (int)lroundf(fmtSpeed((float)g_granularCfg.pitSpeedOverrideKph,
+                                    st.unitsImperial)),
+              speedUnitStr(st.unitsImperial));
+        }
+        const bool pitCustom = (g_granularCfg.pitSpeedOverrideKph > 0);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     pitCustom ? COLOR_AMBER_BG : COLOR_CYAN_BG,
+                     isEs ? "VEL. LÍMITE BOXES" : "PIT SPEED LIMIT", pitSpdVal,
+                     pitCustom ? COLOR_AMBER : COLOR_CYAN, ng, MICON_TRACK,
+                     pitCustom ? COLOR_AMBER : COLOR_CYAN, COLOR_CYAN);
+        break;
+      }
+      case DRV_IDX_FRIENDS:
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     st.friendsModeLocked ? COLOR_AMBER_BG : COLOR_CYAN_BG,
+                     isEs ? "CARRERA AMIGOS" : "FRIENDS MODE",
+                     st.friendsModeLocked ? (isEs ? "BLOQUEADO" : "LOCKED")
+                                          : (isEs ? "DESBLOQ." : "UNLOCKED"),
+                     st.friendsModeLocked ? COLOR_AMBER : COLOR_CYAN, ng,
+                     MICON_DRIVERS,
+                     st.friendsModeLocked ? COLOR_AMBER : COLOR_CYAN,
+                     COLOR_CYAN);
+        break;
+      case DRV_IDX_AUTO_POPUPS: {
+        const bool apOn = g_granularCfg.autoPopupsOn;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     apOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                     isEs ? "AUTO-POPUPS BOX" : "AUTO-POPUPS",
+                     apOn ? (isEs ? "ON (BOX/RELEVO)" : "ON (PIT/TILT)")
+                          : "OFF",
+                     apOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng,
+                     MICON_DRIVERS, apOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER,
+                     COLOR_EMERALD);
+        break;
+      }
+      case DRV_IDX_CODRIVER_LEAD: {
+        const uint8_t cdT = constrain(g_granularCfg.codriverLookaheadTenths,
+                                      (uint8_t)15, (uint8_t)45);
+        char cdTxt[20];
+        snprintf(cdTxt, sizeof(cdTxt), "%.1f s", (double)cdT * 0.1);
+        const uint8_t cdPct =
+            (uint8_t)constrain(((int)cdT - 15) * 100 / 30, 0, 100);
+        drawSetupSliderRow(by, foc,
+                           isEs ? "ANTICIP. COPILOTO" : "CO-DRIVER LEAD", cdTxt,
+                           cdPct, COLOR_CYAN, COLOR_CYAN_BG, MICON_AUDIO);
+        break;
+      }
+      case DRV_IDX_RECCE_SENS: {
+        const uint8_t rSens = min((uint8_t)2, g_granularCfg.recceCornerSens);
+        const char *rSensLbl = (rSens == 0)
+                                   ? (isEs ? "BAJA" : "LOW")
+                                   : ((rSens == 2) ? (isEs ? "ALTA" : "HIGH")
+                                                   : (isEs ? "MEDIA" : "MED"));
+        const uint16_t rSensCol =
+            (rSens == 1) ? COLOR_EMERALD_BRIGHT
+                         : ((rSens == 2) ? COLOR_AMBER : COLOR_CYAN);
+        const uint16_t rSensBg =
+            (rSens == 1) ? COLOR_EMERALD_BG
+                         : ((rSens == 2) ? COLOR_AMBER_BG : COLOR_CYAN_BG);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, rSensBg,
+                     isEs ? "SENS. CURVAS RECCE" : "RECCE CORNER SENS",
+                     rSensLbl, rSensCol, ng, MICON_FLAG, rSensCol, rSensCol);
+        break;
+      }
+      case DRV_IDX_FLYING_START:
+        drawMenuTile(
+            bx, by, bw, bh, foc, COLOR_WHITE,
+            st.rallyFlyingStart ? COLOR_EMERALD_BG : COLOR_PANEL,
+            isEs ? "SALIDA LANZADA" : "FLYING START",
+            st.rallyFlyingStart ? "ON" : "OFF",
+            st.rallyFlyingStart ? COLOR_EMERALD_BRIGHT : COLOR_GRAY, ng,
+            MICON_BOLT, st.rallyFlyingStart ? COLOR_EMERALD_BRIGHT : COLOR_GRAY,
+            st.rallyFlyingStart ? COLOR_EMERALD : COLOR_BORDER);
+        break;
+      case DRV_IDX_DRAG_TREE:
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_AMBER_BG,
+                     isEs ? "ÁRBOL DRAG" : "DRAG TREE",
+                     st.drag.treeType == TREE_PRO ? "PRO 0.400s"
+                                                  : "SPORTSMAN 0.500s",
+                     COLOR_YELLOW, ng, MICON_BOLT, COLOR_AMBER, COLOR_AMBER);
+        break;
+      case DRV_IDX_DRAG_ROLLOUT:
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     st.drag.rollout1FtOn ? COLOR_CYAN_BG : COLOR_PANEL,
+                     "1FT ROLLOUT",
+                     st.drag.rollout1FtOn
+                         ? "ON (NHRA)"
+                         : (isEs ? "OFF (0 PIES)" : "OFF (0-FT)"),
+                     st.drag.rollout1FtOn ? COLOR_CYAN : COLOR_GRAY, ng,
+                     MICON_DRAG, st.drag.rollout1FtOn ? COLOR_CYAN : COLOR_GRAY,
+                     st.drag.rollout1FtOn ? COLOR_CYAN : COLOR_BORDER);
+        break;
+      case DRV_IDX_DRAG_LAUNCH_G: {
+        char dlTxt[20];
+        snprintf(dlTxt, sizeof(dlTxt), "%.2f G",
+                 (double)g_granularCfg.dragLaunchGHund * 0.01);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     isEs ? "SENS. SALIDA DRAG" : "DRAG LAUNCH G", dlTxt,
+                     COLOR_CYAN, ng, MICON_DRAG, COLOR_CYAN, COLOR_CYAN);
+        break;
+      }
+      case DRV_IDX_DRAG_AUTO_ARM: {
+        const bool dArm = g_granularCfg.dragAutoArmOn;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     dArm ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                     isEs ? "AUTO-ARME DRAG" : "DRAG AUTO-ARM",
+                     dArm ? "ON" : "OFF",
+                     dArm ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_DRAG,
+                     dArm ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD);
+        break;
+      }
+      default:
+        break;
+      }
+    } else if (tab == TAB_VEHICLE) {
+      switch (idx) {
+      case VEH_IDX_DATA_SRC: {
+        const bool effObdSrc = hasObd && (st.dataSource == SRC_OBD_GPS);
+        drawMenuTile(
+            bx, by, bw, bh, foc, COLOR_WHITE,
+            effObdSrc ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
+            isEs ? "ORIGEN DATOS" : "DATA SOURCE",
+            hudTr(effObdSrc ? STR_VAL_OBD_GPS : STR_VAL_GPS_ONLY, lang),
+            effObdSrc ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng,
+            effObdSrc ? MICON_BLE : MICON_GNSS,
+            effObdSrc ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
+            effObdSrc ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, dis != nullptr, dis);
+        break;
+      }
+      case VEH_IDX_MODE: {
+        const bool effEvCan =
+            st.evMode && hasObd && (st.evTelemetrySource == EV_SRC_OBD_HV_CAN);
+        const char *modeVal =
+            st.evMode ? (effEvCan ? "EV HV CAN" : "EV UNIV IMU")
+                      : (isEs ? "MOTOR ICE" : "ICE ENGINE");
+        const uint16_t modeBg = st.evMode ? COLOR_EMERALD_BG : COLOR_CYAN_BG;
+        const uint16_t modeCol =
+            st.evMode ? COLOR_EMERALD_BRIGHT : COLOR_CYAN;
+        const char *modeLimBadge =
+            (!hasObd) ? (isEs ? "OBD >" : "NO OBD >") : nullptr;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, modeBg,
+                     isEs ? "MODO MOTOR" : "POWERTRAIN", modeVal, modeCol, ng,
+                     st.evMode ? MICON_BOLT : MICON_RPM, modeCol, modeCol,
+                     false, modeLimBadge);
+        break;
+      }
+      case VEH_IDX_DRV_KW_RPM:
+        if (st.evMode) {
+          char drvTxt[20];
+          snprintf(drvTxt, sizeof(drvTxt), "%u kW", (unsigned)st.evMaxDriveKw);
+          const uint8_t drvPct = (uint8_t)constrain(
+              ((int)st.evMaxDriveKw - 50) * 100 / 750, 0, 100);
+          drawSetupSliderRow(by, foc, isEs ? "POTENCIA MÁX EV" : "EV MAX DRIVE",
+                             drvTxt, drvPct, COLOR_EMERALD_BRIGHT,
+                             COLOR_EMERALD_BG, MICON_BOLT, dis);
+        } else {
+          char rpmTxt[20];
+          snprintf(rpmTxt, sizeof(rpmTxt), "%u RPM", (unsigned)st.redlineRpm);
+          const uint8_t rpmPct = (uint8_t)constrain(
+              ((int)st.redlineRpm - 4500) * 100 / 6500, 0, 100);
+          drawSetupSliderRow(by, foc, isEs ? "CORTE RPM" : "REDLINE RPM",
+                             rpmTxt, rpmPct, COLOR_AMBER, COLOR_AMBER_BG,
+                             MICON_RPM, dis);
+        }
+        break;
+      case VEH_IDX_REG_KW_SHF:
+        if (st.evMode) {
+          char regTxt[20];
+          snprintf(regTxt, sizeof(regTxt), "%u kW", (unsigned)st.evMaxRegenKw);
+          const uint8_t regPct = (uint8_t)constrain(
+              ((int)st.evMaxRegenKw - 20) * 100 / 280, 0, 100);
+          drawSetupSliderRow(by, foc, isEs ? "REGEN MÁX EV" : "EV MAX REGEN",
+                             regTxt, regPct, COLOR_CYAN, COLOR_CYAN_BG,
+                             MICON_BOLT, dis);
+        } else {
+          char shfTxt[24];
+          snprintf(shfTxt, sizeof(shfTxt), "%u%% (%u)",
+                   (unsigned)st.shiftStartPct, (unsigned)st.shiftStartRpm);
+          const uint8_t shfPct = (uint8_t)constrain(
+              ((int)st.shiftStartPct - 70) * 100 / 24, 0, 100);
+          drawSetupSliderRow(by, foc, isEs ? "INICIO CAMBIO" : "SHIFT START",
+                             shfTxt, shfPct, COLOR_CYAN, COLOR_CYAN_BG,
+                             MICON_LEDS, dis);
+        }
+        break;
+      case VEH_IDX_SHIFT_LIGHTS: {
+        const bool on = st.shiftLightsOn;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     on ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                     isEs ? "LEDS CAMBIO" : "SHIFT LIGHTS",
+                     on ? (isEs ? "ON (ESTROBO)" : "ON (STROBE)") : "OFF",
+                     on ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_LEDS,
+                     on ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
+                     dis != nullptr, dis);
+        break;
+      }
+      case VEH_IDX_SHIFT_BEEP: {
+        const bool sbOn = g_granularCfg.shiftBeepOn;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     sbOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                     isEs ? "PITIDO CORTE RPM" : "REDLINE BEEP",
+                     sbOn ? "ON" : "OFF",
+                     sbOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng,
+                     sbOn ? MICON_AUDIO : MICON_AUDIO_MUTE,
+                     sbOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
+                     dis != nullptr, dis);
+        break;
+      }
+      case VEH_IDX_EV_PRESET: {
+        char evPVal[28];
+        snprintf(evPVal, sizeof(evPVal), "%s (%uKW)",
+                 evCustom ? (isEs ? "PERS." : "CUSTOM") : ep.id,
+                 (unsigned)st.evMaxDriveKw);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     evCustom ? COLOR_AMBER_BG : COLOR_EMERALD_BG,
+                     isEs ? "PERFIL EV" : "EV PRESET", evPVal,
+                     evCustom ? COLOR_AMBER : COLOR_EMERALD_BRIGHT, ng,
+                     MICON_BOLT, evCustom ? COLOR_AMBER : COLOR_EMERALD_BRIGHT,
+                     COLOR_EMERALD_BRIGHT, dis != nullptr, dis);
+        break;
+      }
+      case VEH_IDX_OBD_EV_PROF: {
+        const char *evProfVal =
+            (st.obdEvProfile == EV_PROF_HYUNDAI_EGMP)
+                ? "HYUNDAI E-GMP"
+                : ((st.obdEvProfile == EV_PROF_VW_MEB) ? "VW MEB" : "AUTO UDS");
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     st.obdEvProfile == EV_PROF_AUTO_UDS ? COLOR_EMERALD_BG
+                                                         : COLOR_CYAN_BG,
+                     isEs ? "CAN EV OBD" : "OBD EV PROFILE", evProfVal,
+                     st.obdEvProfile == EV_PROF_AUTO_UDS ? COLOR_EMERALD_BRIGHT
+                                                         : COLOR_CYAN,
+                     ng, MICON_BLE,
+                     st.obdEvProfile == EV_PROF_AUTO_UDS ? COLOR_EMERALD_BRIGHT
+                                                         : COLOR_CYAN,
+                     COLOR_CYAN, dis != nullptr, dis);
+        break;
+      }
+      case VEH_IDX_MOUNT_POS: {
         float mntR = 0.0f, mntF = 0.0f;
         getCarMountOffsetsAtomic(mntR, mntF);
         const uint8_t mId = s_carMountPreset;
@@ -13124,359 +15007,187 @@ void renderPaddockMenu(const HUDState &st) {
             snprintf(mntVal, sizeof(mntVal), "%s (0m)", sLbl);
           }
         }
-        drawMenuTile(304, 290, 286, 74, st.menuFocusIdx == VEH_IDX_MOUNT_POS,
-                     COLOR_WHITE, hasOff ? COLOR_EMERALD_BG : COLOR_PANEL,
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     hasOff ? COLOR_EMERALD_BG : COLOR_PANEL,
                      isEs ? "POS. EN COCHE" : "CAR MOUNT POS", mntVal,
                      hasOff ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng,
                      MICON_TRACK, hasOff ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
                      hasOff ? COLOR_EMERALD : COLOR_CYAN);
+        break;
       }
-    } else if (vehPage == 2) {
-      // Page 2: OBD EV CAN Profile | Pit Speed Limit | EV Mass Slider |
-      // Co-Driver Lookahead Slider | Recce Sensitivity | Chassis Aid G
-      const char *evProfDis =
-          hudSettingDisabledReason(st, TAB_VEHICLE, VEH_IDX_OBD_EV_PROF);
-      const char *evProfVal =
-          (st.obdEvProfile == EV_PROF_HYUNDAI_EGMP)
-              ? "HYUNDAI E-GMP"
-              : ((st.obdEvProfile == EV_PROF_VW_MEB) ? "VW MEB" : "AUTO UDS");
-      drawMenuTile(10, 50, 286, 74, st.menuFocusIdx == VEH_IDX_OBD_EV_PROF,
-                   COLOR_WHITE,
-                   st.obdEvProfile == EV_PROF_AUTO_UDS ? COLOR_EMERALD_BG
-                                                       : COLOR_CYAN_BG,
-                   isEs ? "CAN EV OBD" : "OBD EV PROFILE", evProfVal,
-                   st.obdEvProfile == EV_PROF_AUTO_UDS ? COLOR_EMERALD_BRIGHT
-                                                       : COLOR_CYAN,
-                   ng, MICON_BLE,
-                   st.obdEvProfile == EV_PROF_AUTO_UDS ? COLOR_EMERALD_BRIGHT
-                                                       : COLOR_CYAN,
-                   COLOR_CYAN, evProfDis != nullptr, evProfDis);
-
-      char pitSpdVal[28];
-      if (g_granularCfg.pitSpeedOverrideKph == 0) {
-        snprintf(pitSpdVal, sizeof(pitSpdVal), "TRACK DB (%d %s)",
-                 (int)lroundf(fmtSpeed((float)st.track.pitSpeedLimitKph,
-                                       st.unitsImperial)),
-                 speedUnitStr(st.unitsImperial));
-      } else {
-        snprintf(pitSpdVal, sizeof(pitSpdVal), "%d %s",
-                 (int)lroundf(fmtSpeed((float)g_granularCfg.pitSpeedOverrideKph,
-                                       st.unitsImperial)),
-                 speedUnitStr(st.unitsImperial));
-      }
-      const bool pitCustom = (g_granularCfg.pitSpeedOverrideKph > 0);
-      drawMenuTile(304, 50, 286, 74, st.menuFocusIdx == VEH_IDX_PIT_SPEED,
-                   COLOR_WHITE, pitCustom ? COLOR_AMBER_BG : COLOR_CYAN_BG,
-                   isEs ? "VEL. LÍMITE BOXES" : "PIT SPEED LIMIT", pitSpdVal,
-                   pitCustom ? COLOR_AMBER : COLOR_CYAN, ng, MICON_TRACK,
-                   pitCustom ? COLOR_AMBER : COLOR_CYAN, COLOR_CYAN);
-
-      const char *massDis =
-          hudSettingDisabledReason(st, TAB_VEHICLE, VEH_IDX_EV_MASS);
-      const uint16_t massKg = hud_granular::clampEvMassKg(st.evMassKg);
-      char massTxt[20];
-      snprintf(massTxt, sizeof(massTxt), "%u kg", (unsigned)massKg);
-      const uint8_t massPct =
-          (uint8_t)constrain(((int)massKg - 800) * 100 / 2200, 0, 100);
-      drawSetupSliderRow(130, st.menuFocusIdx == VEH_IDX_EV_MASS,
-                         isEs ? "MASA VEHÍCULO EV" : "EV VEHICLE MASS", massTxt,
-                         massPct, COLOR_EMERALD_BRIGHT, COLOR_EMERALD_BG,
-                         MICON_BOLT, massDis);
-
-      const uint8_t cdT = constrain(g_granularCfg.codriverLookaheadTenths,
-                                    (uint8_t)15, (uint8_t)45);
-      char cdTxt[20];
-      snprintf(cdTxt, sizeof(cdTxt), "%.1f s", (double)cdT * 0.1);
-      const uint8_t cdPct =
-          (uint8_t)constrain(((int)cdT - 15) * 100 / 30, 0, 100);
-      drawSetupSliderRow(210, st.menuFocusIdx == VEH_IDX_CODRIVER_LEAD,
-                         isEs ? "ANTICIP. COPILOTO" : "CO-DRIVER LEAD", cdTxt,
-                         cdPct, COLOR_CYAN, COLOR_CYAN_BG, MICON_AUDIO);
-
-      const uint8_t rSens = min((uint8_t)2, g_granularCfg.recceCornerSens);
-      const char *rSensLbl = (rSens == 0)
-                                 ? (isEs ? "BAJA" : "LOW")
-                                 : ((rSens == 2) ? (isEs ? "ALTA" : "HIGH")
-                                                 : (isEs ? "MEDIA" : "MED"));
-      const uint16_t rSensCol = (rSens == 1)
-                                    ? COLOR_EMERALD_BRIGHT
-                                    : ((rSens == 2) ? COLOR_AMBER : COLOR_CYAN);
-      const uint16_t rSensBg =
-          (rSens == 1) ? COLOR_EMERALD_BG
-                       : ((rSens == 2) ? COLOR_AMBER_BG : COLOR_CYAN_BG);
-      drawMenuTile(10, 290, 286, 74, st.menuFocusIdx == VEH_IDX_RECCE_SENS,
-                   COLOR_WHITE, rSensBg,
-                   isEs ? "SENS. CURVAS RECCE" : "RECCE CORNER SENS", rSensLbl,
-                   rSensCol, ng, MICON_FLAG, rSensCol, rSensCol);
-
-      const uint8_t aidP = min((uint8_t)3, g_granularCfg.chassisAidPreset);
-      const char *aidPNames[4] = {isEs ? "CALLE (0.92G)" : "STREET (0.92G)",
-                                  isEs ? "CIRCUITO (1.1G)" : "TRACK (1.10G)",
-                                  "SLICK (1.30G)", "OFF"};
-      const uint16_t aidCol =
-          (aidP == 3) ? COLOR_AMBER
-                      : ((aidP == 0) ? COLOR_CYAN : COLOR_EMERALD_BRIGHT);
-      const uint16_t aidBg =
-          (aidP == 3) ? COLOR_AMBER_BG
-                      : ((aidP == 0) ? COLOR_CYAN_BG : COLOR_EMERALD_BG);
-      drawMenuTile(304, 290, 286, 74, st.menuFocusIdx == VEH_IDX_CHASSIS_AID,
-                   COLOR_WHITE, aidBg,
-                   isEs ? "UMBRAL AYUDAS G" : "CHASSIS AID G", aidPNames[aidP],
-                   aidCol, ng, MICON_IMU, aidCol, aidCol);
-    } else {
-      // Page 3: Drag Launch G | Drag Auto-Arm | Oil Temp Warn | ECT Warn |
-      // Boost Warn | TPMS Min Warn | Cold Alerts | Non-Crit Popups
-      char dlTxt[20];
-      snprintf(dlTxt, sizeof(dlTxt), "%.2f G",
-               (double)g_granularCfg.dragLaunchGHund * 0.01);
-      drawMenuTile(10, 50, 286, 74, st.menuFocusIdx == VEH_IDX_DRAG_LAUNCH_G,
-                   COLOR_WHITE, COLOR_CYAN_BG,
-                   isEs ? "SENS. SALIDA DRAG" : "DRAG LAUNCH G", dlTxt,
-                   COLOR_CYAN, ng, MICON_DRAG, COLOR_CYAN, COLOR_CYAN);
-
-      const bool dArm = g_granularCfg.dragAutoArmOn;
-      drawMenuTile(304, 50, 286, 74, st.menuFocusIdx == VEH_IDX_DRAG_AUTO_ARM,
-                   COLOR_WHITE, dArm ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
-                   isEs ? "AUTO-ARME DRAG" : "DRAG AUTO-ARM",
-                   dArm ? "ON" : "OFF",
-                   dArm ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_DRAG,
-                   dArm ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD);
-
-      char oilTxt[20];
-      snprintf(oilTxt, sizeof(oilTxt), "%d %s",
-               fmtTempVal((float)g_granularCfg.oilWarnC, st.unitsImperial),
-               tempUnitStr(st.unitsImperial));
-      drawMenuTile(10, 130, 286, 74, st.menuFocusIdx == VEH_IDX_OIL_WARN,
-                   COLOR_WHITE, COLOR_AMBER_BG,
-                   isEs ? "AVISO TEMP ACEITE" : "OIL TEMP WARN", oilTxt,
-                   COLOR_AMBER, ng, MICON_WARN, COLOR_AMBER, COLOR_AMBER);
-
-      char ectTxt[20];
-      snprintf(ectTxt, sizeof(ectTxt), "%d %s",
-               fmtTempVal((float)g_granularCfg.ectWarnC, st.unitsImperial),
-               tempUnitStr(st.unitsImperial));
-      drawMenuTile(304, 130, 286, 74, st.menuFocusIdx == VEH_IDX_ECT_WARN,
-                   COLOR_WHITE, COLOR_AMBER_BG,
-                   isEs ? "AVISO TEMP REFRIG" : "COOLANT ECT WARN", ectTxt,
-                   COLOR_AMBER, ng, MICON_WARN, COLOR_AMBER, COLOR_AMBER);
-
-      char bstTxt[20];
-      formatPressStr(bstTxt, sizeof(bstTxt),
-                     (float)g_granularCfg.boostWarnTenthsBar * 0.1f,
-                     st.unitsImperial);
-      drawMenuTile(10, 210, 286, 74, st.menuFocusIdx == VEH_IDX_BOOST_WARN,
-                   COLOR_WHITE, COLOR_CYAN_BG,
-                   isEs ? "AVISO TURBO MÁX" : "BOOST WARN", bstTxt, COLOR_CYAN,
-                   ng, MICON_GAUGE, COLOR_CYAN, COLOR_CYAN);
-
-      char tpmsTxt[20];
-      formatPressStr(tpmsTxt, sizeof(tpmsTxt),
-                     (float)g_granularCfg.tpmsMinTenthsBar * 0.1f,
-                     st.unitsImperial);
-      drawMenuTile(304, 210, 286, 74, st.menuFocusIdx == VEH_IDX_TPMS_WARN,
-                   COLOR_WHITE, COLOR_CYAN_BG,
-                   isEs ? "TPMS MÍN AVISO" : "TPMS MIN WARN", tpmsTxt,
-                   COLOR_CYAN, ng, MICON_GAUGE, COLOR_CYAN, COLOR_CYAN);
-
-      const bool coldOn = g_granularCfg.coldAlertsOn;
-      drawMenuTile(10, 290, 286, 74, st.menuFocusIdx == VEH_IDX_COLD_ALERTS,
-                   COLOR_WHITE, coldOn ? COLOR_CYAN_BG : COLOR_AMBER_BG,
-                   isEs ? "AVISOS MOTOR FRÍO" : "COLD ALERTS",
-                   coldOn ? "ON" : "OFF", coldOn ? COLOR_CYAN : COLOR_AMBER, ng,
-                   MICON_WARN, coldOn ? COLOR_CYAN : COLOR_AMBER, COLOR_CYAN);
-
-      const bool ncOn = g_granularCfg.nonCritPopupsOn;
-      drawMenuTile(304, 290, 286, 74, st.menuFocusIdx == VEH_IDX_NONCRIT_POP,
-                   COLOR_WHITE, ncOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
-                   isEs ? "POPUPS NO CRÍT." : "NON-CRIT POPUPS",
-                   ncOn ? "ON" : "OFF (PILL ONLY)",
-                   ncOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_WARN,
-                   ncOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD);
-    }
-    // Vehicle Bottom Bar (y=378..440): Page Prev | CAR 1 / CAR 2 / CAR 3 | Page
-    // Next
-    {
-      const int by = 378, bh = 62;
-      const uint16_t navBg = hudCol(COLOR_CYAN_BG, ng);
-      const uint16_t navCol = hudCol(COLOR_CYAN, ng);
-      char prevTxt[16], nextTxt[16];
-      snprintf(prevTxt, sizeof(prevTxt), "< P%d/4", vehPage + 1);
-      snprintf(nextTxt, sizeof(nextTxt), isEs ? "SIG >" : "NEXT >");
-      canvas.fillRoundRect(10, by, 118, bh, 8, navBg);
-      canvas.drawRoundRect(10, by, 118, bh, 8, navCol);
-      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, prevTxt, 106), prevTxt,
-                    69, by + (bh - (int)FONT_UI_MD.capHeight) / 2, navCol,
-                    navBg, 1);
-
-      for (uint8_t ci = 0; ci < CAR_PROFILE_COUNT; ci++) {
-        const int cx = 136 + (int)ci * 112;
-        const bool isAct = (s_activeCarProfile == ci);
-        const bool slotEv =
-            isAct ? st.evMode
-                  : (s_carProfiles[ci].valid ? s_carProfiles[ci].evMode
-                                             : (ci == 1));
-        const uint16_t cBg = hudCol(
-            isAct ? (slotEv ? COLOR_EMERALD_BG : COLOR_CYAN_BG) : COLOR_PANEL,
-            ng);
-        const uint16_t cBrd = hudCol(
-            isAct ? (slotEv ? COLOR_EMERALD_BRIGHT : COLOR_CYAN) : COLOR_BORDER,
-            ng);
-        const uint16_t cFg = hudCol(
-            isAct ? (slotEv ? COLOR_EMERALD_BRIGHT : COLOR_WHITE) : COLOR_GRAY,
-            ng);
-        canvas.fillRoundRect(cx, by, 104, bh, 8, cBg);
-        canvas.drawRoundRect(cx, by, 104, bh, 8, cBrd);
-        if (isAct) {
-          canvas.drawRoundRect(cx + 1, by + 1, 102, bh - 2, 7, cBrd);
+      case VEH_IDX_IMU_CAL: {
+        char imuVal[32];
+        if (st.imuOrientCalOk && hud_pure::isValidImuRotMat(st.imuRotMat)) {
+          hud_pure::formatImuAxisMap(st.imuRotMat, imuVal, sizeof(imuVal));
+        } else {
+          snprintf(imuVal, sizeof(imuVal),
+                   isEs ? "ORIENTAR 3 POSES" : "3-POSE ORIENT CAL");
         }
-        char cLbl[12];
-        snprintf(cLbl, sizeof(cLbl), "%s %u", isEs ? "COCHE" : "CAR",
-                 (unsigned)(ci + 1U));
-        const char *cSub = slotEv ? "EV" : "ICE";
-        hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, cLbl, 94), cLbl,
-                      cx + 52, by + 10, cFg, cBg, 1);
-        hudDrawAaText(canvas, FONT_UI_SUB, cSub, cx + 52, by + 39,
-                      hudCol(isAct ? COLOR_AMBER : PAL_MUTED, ng), cBg, 1);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     isEs ? "CAL. IMU" : "IMU ORIENT CAL", imuVal, COLOR_CYAN,
+                     ng, MICON_IMU, COLOR_CYAN, COLOR_CYAN, dis != nullptr,
+                     dis);
+        break;
       }
-
-      canvas.fillRoundRect(472, by, 118, bh, 8, navBg);
-      canvas.drawRoundRect(472, by, 118, bh, 8, navCol);
-      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, nextTxt, 106), nextTxt,
-                    531, by + (bh - (int)FONT_UI_MD.capHeight) / 2, navCol,
-                    navBg, 1);
-    }
-  } else if (st.menuTab == TAB_HUD) {
-    const int hudPage =
-        (st.menuFocusIdx < 5)
-            ? 0
-            : ((st.menuFocusIdx < 10) ? 1 : ((st.menuFocusIdx < 18) ? 2 : 3));
-    if (hudPage == 0) {
-      // Row 0: OLED Brightness Slider
-      const uint8_t oledPct =
-          constrain(st.scrBrightPct, (uint8_t)5, (uint8_t)100);
-      char oledTxt[20];
-      snprintf(oledTxt, sizeof(oledTxt), "%u%%%s", (unsigned)oledPct,
-               st.lowBattAutoDimmed ? (isEs ? " BAT" : " DIM") : "");
-      drawSetupSliderRow(
-          50, st.menuFocusIdx == HUD_IDX_OLED_BRT,
-          isEs ? "BRILLO OLED" : "OLED BRIGHTNESS", oledTxt, oledPct,
-          st.lowBattAutoDimmed ? COLOR_AMBER : COLOR_CYAN,
-          st.lowBattAutoDimmed ? COLOR_AMBER_BG : COLOR_CYAN_BG, MICON_SUN);
-
-      // Row 1: LED Brightness Slider
-      const uint8_t ledPct = min((uint8_t)100, st.ledBrightPct);
-      char ledTxt[20];
-      if (ledPct == 0)
-        snprintf(ledTxt, sizeof(ledTxt), isEs ? "0%% APAG." : "0%% OFF");
-      else
-        snprintf(ledTxt, sizeof(ledTxt), "%u%%", (unsigned)ledPct);
-      drawSetupSliderRow(
-          130, st.menuFocusIdx == HUD_IDX_LED_BRT,
-          isEs ? "BRILLO LEDS" : "LED BRIGHTNESS", ledTxt, ledPct,
-          (ledPct == 0) ? COLOR_RED : COLOR_EMERALD_BRIGHT,
-          (ledPct == 0) ? COLOR_RED_BG : COLOR_EMERALD_BG, MICON_LEDS);
-
-      // Row 2: Speaker Volume Slider
-      const uint8_t volPct = min((uint8_t)100, st.audioVolumePct);
-      const uint16_t volCol = (volPct == 0) ? COLOR_RED
-                                            : ((st.audioMode == AUDIO_MUTED)
-                                                   ? COLOR_AMBER
-                                                   : COLOR_EMERALD_BRIGHT);
-      const uint16_t volBg =
-          (volPct == 0) ? COLOR_RED_BG
-                        : ((st.audioMode == AUDIO_MUTED) ? COLOR_AMBER_BG
-                                                         : COLOR_EMERALD_BG);
-      char volTxt[20];
-      if (volPct == 0)
-        snprintf(volTxt, sizeof(volTxt), isEs ? "0%% SILENCIO" : "0%% SILENT");
-      else if (st.audioMode == AUDIO_MUTED)
-        snprintf(volTxt, sizeof(volTxt), isEs ? "%u%% SIL." : "%u%% MUTED",
-                 (unsigned)volPct);
-      else
-        snprintf(volTxt, sizeof(volTxt), "%u%%", (unsigned)volPct);
-      const char *volDis =
-          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_VOLUME);
-      drawSetupSliderRow(
-          210, st.menuFocusIdx == HUD_IDX_VOLUME, hudTr(STR_SET_A_VOL, lang),
-          volTxt, volPct, volCol, volBg,
-          (volPct == 0 || st.audioMode == AUDIO_MUTED) ? MICON_AUDIO_MUTE
-                                                       : MICON_AUDIO,
-          volDis);
-
-      // Row 3: Audio Mode | Night Stage Preset
-      const char *audDis =
-          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_AUDIO_MODE);
-      const char *audioLbls[] = {
-          hudTr(STR_VAL_ALL_ON, lang), hudTr(STR_VAL_MUTED, lang),
-          hudTr(STR_VAL_BEEP_ONLY, lang), hudTr(STR_VAL_VOICE_ONLY, lang)};
-      const uint16_t audBg =
-          (st.audioMode == AUDIO_MUTED)
-              ? COLOR_AMBER_BG
-              : ((st.audioMode == AUDIO_ALL_ON) ? COLOR_EMERALD_BG
-                                                : COLOR_CYAN_BG);
-      const uint16_t audCol =
-          (st.audioMode == AUDIO_MUTED)
-              ? COLOR_AMBER
-              : ((st.audioMode == AUDIO_ALL_ON) ? COLOR_EMERALD_BRIGHT
-                                                : COLOR_CYAN);
-      drawMenuTile(10, 290, 286, 74, st.menuFocusIdx == HUD_IDX_AUDIO_MODE,
-                   COLOR_WHITE, audBg, isEs ? "AUDIO / SILENCIO" : "AUDIO MODE",
-                   audioLbls[min((int)st.audioMode, 3)], audCol, ng,
-                   (st.audioMode == AUDIO_MUTED) ? MICON_AUDIO_MUTE
-                                                 : MICON_AUDIO,
-                   audCol, audCol, audDis != nullptr, audDis);
-
-      const char *brightPresetLbl =
-          st.nightStageOn
-              ? (isEs ? "NOCHE 25%" : "NIGHT 25%")
-              : ((st.scrBrightPct <= 75) ? (isEs ? "TARDE 60%" : "DUSK 60%")
-                                         : (isEs ? "DÍA 100%" : "DAY 100%"));
-      const uint16_t ngBg =
-          st.nightStageOn
-              ? COLOR_AMBER_BG
-              : ((st.scrBrightPct > 75) ? COLOR_EMERALD_BG : COLOR_CYAN_BG);
-      const uint16_t ngCol =
-          st.nightStageOn
-              ? COLOR_AMBER
-              : ((st.scrBrightPct > 75) ? COLOR_EMERALD_BRIGHT : COLOR_CYAN);
-      drawMenuTile(304, 290, 286, 74, st.menuFocusIdx == HUD_IDX_NIGHT_STAGE,
-                   COLOR_WHITE, ngBg, isEs ? "MODO NOCHE" : "NIGHT STAGE",
-                   brightPresetLbl, ngCol, ng,
-                   st.nightStageOn ? MICON_MOON : MICON_SUN, ngCol, ngCol);
-    } else if (hudPage == 1) {
-      // Page 1: Side LED Style | Delta LED Style | Screen Sleep | Language |
-      // Debug Strip
-      const char *sideDis =
-          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_SIDE_LED);
-      const bool effRpmLadder = (!st.evMode && hudHasObdData(st) &&
-                                 st.sideLedMode == SIDE_RPM_LADDER);
-      const char *sideVal =
-          st.evMode ? (st.evSideLedStyle == EV_TOWERS_OPPOSE
-                           ? (isEs ? "EV OPUESTAS" : "EV OPPOSE")
-                           : (isEs ? "EV APILADAS" : "EV STACKED"))
-                    : (effRpmLadder ? (isEs ? "ESCALA RPM" : "RPM LADDER")
-                                    : (isEs ? "BARRAS G" : "G-BARS"));
-      drawMenuTile(10, 50, 286, 74, st.menuFocusIdx == HUD_IDX_SIDE_LED,
-                   COLOR_WHITE, st.evMode ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
-                   isEs ? "LEDS LATERALES" : "SIDE LEDS", sideVal,
-                   st.evMode ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng,
-                   st.evMode ? MICON_BOLT
-                             : (effRpmLadder ? MICON_RPM : MICON_IMU),
-                   st.evMode ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, COLOR_CYAN,
-                   sideDis != nullptr, sideDis);
-
-      const char *dltLedDis =
-          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_DELTA_LED);
-      drawMenuTile(304, 50, 286, 74, st.menuFocusIdx == HUD_IDX_DELTA_LED,
-                   COLOR_WHITE, COLOR_EMERALD_BG,
-                   isEs ? "LEDS BARRA DELTA" : "DELTA LEDS",
-                   hudTr(st.deltaLedMode == DELTA_LEFT ? STR_VAL_LEFT_RIGHT
-                                                       : STR_VAL_SIDES_LR,
-                         lang),
-                   COLOR_EMERALD_BRIGHT, ng, MICON_DELTA, COLOR_EMERALD_BRIGHT,
-                   COLOR_EMERALD_BRIGHT, dltLedDis != nullptr, dltLedDis);
-
-      {
+      case VEH_IDX_G_RANGE: {
+        char gTxt[20];
+        snprintf(gTxt, sizeof(gTxt), "%.1f G",
+                 (double)constrain(st.gMeterRangeG, 1.0f, 3.0f));
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     isEs ? "RANGO MEDIDOR G" : "G-METER RANGE", gTxt,
+                     COLOR_CYAN, ng, MICON_IMU, COLOR_CYAN, COLOR_CYAN,
+                     dis != nullptr, dis);
+        break;
+      }
+      case VEH_IDX_CHASSIS_AID: {
+        const uint8_t aidP = min((uint8_t)3, g_granularCfg.chassisAidPreset);
+        const char *aidPNames[4] = {isEs ? "CALLE (0.92G)" : "STREET (0.92G)",
+                                    isEs ? "CIRCUITO (1.1G)" : "TRACK (1.10G)",
+                                    "SLICK (1.30G)", "OFF"};
+        const uint16_t aidCol =
+            (aidP == 3) ? COLOR_AMBER
+                        : ((aidP == 0) ? COLOR_CYAN : COLOR_EMERALD_BRIGHT);
+        const uint16_t aidBg =
+            (aidP == 3) ? COLOR_AMBER_BG
+                        : ((aidP == 0) ? COLOR_CYAN_BG : COLOR_EMERALD_BG);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, aidBg,
+                     isEs ? "UMBRAL AYUDAS G" : "CHASSIS AID G",
+                     aidPNames[aidP], aidCol, ng, MICON_IMU, aidCol, aidCol);
+        break;
+      }
+      case VEH_IDX_EV_MASS: {
+        const uint16_t massKg = hud_granular::clampEvMassKg(st.evMassKg);
+        char massTxt[20];
+        snprintf(massTxt, sizeof(massTxt), "%u kg", (unsigned)massKg);
+        const uint8_t massPct =
+            (uint8_t)constrain(((int)massKg - 800) * 100 / 2200, 0, 100);
+        drawSetupSliderRow(by, foc,
+                           isEs ? "MASA VEHÍCULO EV" : "EV VEHICLE MASS",
+                           massTxt, massPct, COLOR_EMERALD_BRIGHT,
+                           COLOR_EMERALD_BG, MICON_BOLT, dis);
+        break;
+      }
+      case VEH_IDX_EV_REGEN_G: {
+        char regGTxt[20];
+        snprintf(regGTxt, sizeof(regGTxt), "%.2f G", (double)st.evMaxRegenG);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     isEs ? "REGEN MÁX G (IMU)" : "EV MAX REGEN G", regGTxt,
+                     COLOR_CYAN, ng, MICON_BOLT, COLOR_CYAN, COLOR_CYAN,
+                     dis != nullptr, dis);
+        break;
+      }
+      case VEH_IDX_OIL_WARN: {
+        char oilTxt[20];
+        snprintf(oilTxt, sizeof(oilTxt), "%d %s",
+                 fmtTempVal((float)g_granularCfg.oilWarnC, st.unitsImperial),
+                 tempUnitStr(st.unitsImperial));
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_AMBER_BG,
+                     isEs ? "AVISO TEMP ACEITE" : "OIL TEMP WARN", oilTxt,
+                     COLOR_AMBER, ng, MICON_WARN, COLOR_AMBER, COLOR_AMBER);
+        break;
+      }
+      case VEH_IDX_ECT_WARN: {
+        char ectTxt[20];
+        snprintf(ectTxt, sizeof(ectTxt), "%d %s",
+                 fmtTempVal((float)g_granularCfg.ectWarnC, st.unitsImperial),
+                 tempUnitStr(st.unitsImperial));
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_AMBER_BG,
+                     isEs ? "AVISO TEMP REFRIG" : "COOLANT ECT WARN", ectTxt,
+                     COLOR_AMBER, ng, MICON_WARN, COLOR_AMBER, COLOR_AMBER);
+        break;
+      }
+      case VEH_IDX_BOOST_WARN: {
+        char bstTxt[20];
+        formatPressStr(bstTxt, sizeof(bstTxt),
+                       (float)g_granularCfg.boostWarnTenthsBar * 0.1f,
+                       st.unitsImperial);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     isEs ? "AVISO TURBO MÁX" : "BOOST WARN", bstTxt,
+                     COLOR_CYAN, ng, MICON_GAUGE, COLOR_CYAN, COLOR_CYAN);
+        break;
+      }
+      case VEH_IDX_TPMS_WARN: {
+        char tpmsTxt[20];
+        formatPressStr(tpmsTxt, sizeof(tpmsTxt),
+                       (float)g_granularCfg.tpmsMinTenthsBar * 0.1f,
+                       st.unitsImperial);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     isEs ? "TPMS MÍN AVISO" : "TPMS MIN WARN", tpmsTxt,
+                     COLOR_CYAN, ng, MICON_GAUGE, COLOR_CYAN, COLOR_CYAN);
+        break;
+      }
+      case VEH_IDX_COLD_ALERTS: {
+        const bool coldOn = g_granularCfg.coldAlertsOn;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     coldOn ? COLOR_CYAN_BG : COLOR_AMBER_BG,
+                     isEs ? "AVISOS MOTOR FRÍO" : "COLD ALERTS",
+                     coldOn ? "ON" : "OFF", coldOn ? COLOR_CYAN : COLOR_AMBER,
+                     ng, MICON_WARN, coldOn ? COLOR_CYAN : COLOR_AMBER,
+                     COLOR_CYAN);
+        break;
+      }
+      case VEH_IDX_NONCRIT_POP: {
+        const bool ncOn = g_granularCfg.nonCritPopupsOn;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     ncOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                     isEs ? "POPUPS NO CRÍT." : "NON-CRIT POPUPS",
+                     ncOn ? "ON" : "OFF (PILL ONLY)",
+                     ncOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_WARN,
+                     ncOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD);
+        break;
+      }
+      default:
+        break;
+      }
+    } else if (tab == TAB_HUD) {
+      switch (idx) {
+      case HUD_IDX_OLED_BRT: {
+        const uint8_t oledPct =
+            constrain(st.scrBrightPct, (uint8_t)5, (uint8_t)100);
+        char oledTxt[20];
+        snprintf(oledTxt, sizeof(oledTxt), "%u%%%s", (unsigned)oledPct,
+                 st.lowBattAutoDimmed ? (isEs ? " BAT" : " DIM") : "");
+        drawSetupSliderRow(
+            by, foc, isEs ? "BRILLO OLED" : "OLED BRIGHTNESS", oledTxt, oledPct,
+            st.lowBattAutoDimmed ? COLOR_AMBER : COLOR_CYAN,
+            st.lowBattAutoDimmed ? COLOR_AMBER_BG : COLOR_CYAN_BG, MICON_SUN);
+        break;
+      }
+      case HUD_IDX_NIGHT_STAGE: {
+        const char *brightPresetLbl =
+            st.nightStageOn
+                ? (isEs ? "NOCHE 25%" : "NIGHT 25%")
+                : ((st.scrBrightPct <= 75) ? (isEs ? "TARDE 60%" : "DUSK 60%")
+                                           : (isEs ? "DÍA 100%" : "DAY 100%"));
+        const uint16_t ngBg =
+            st.nightStageOn
+                ? COLOR_AMBER_BG
+                : ((st.scrBrightPct > 75) ? COLOR_EMERALD_BG : COLOR_CYAN_BG);
+        const uint16_t ngCol =
+            st.nightStageOn
+                ? COLOR_AMBER
+                : ((st.scrBrightPct > 75) ? COLOR_EMERALD_BRIGHT : COLOR_CYAN);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, ngBg,
+                     isEs ? "MODO NOCHE" : "NIGHT STAGE", brightPresetLbl,
+                     ngCol, ng, st.nightStageOn ? MICON_MOON : MICON_SUN, ngCol,
+                     ngCol);
+        break;
+      }
+      case HUD_IDX_BOOT_VIEW: {
+        static const char *const kBootViewEn[5] = {"DELTA", "CRONO",
+                                                   "MAP-NOTES", "G-METER",
+                                                   "VITALS"};
+        static const char *const kBootViewEs[5] = {"DELTA", "CRONO",
+                                                   "MAPA-NOTAS", "MEDIDOR G",
+                                                   "MOTOR/VIT"};
+        const uint8_t bv = min((uint8_t)4, g_granularCfg.bootViewIdx);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     isEs ? "VISTA INICIAL" : "DEFAULT BOOT VIEW",
+                     (isEs ? kBootViewEs : kBootViewEn)[bv], COLOR_CYAN, ng,
+                     MICON_GAUGE, COLOR_CYAN, COLOR_CYAN);
+        break;
+      }
+      case HUD_IDX_SCR_SLEEP: {
         const bool isOff = (st.screenSleepMode == SCR_SLEEP_OFF);
         const bool isDrv5k = (st.screenSleepMode == SCR_SLEEP_DRIVE_5K);
         char slpOnLbl[20];
@@ -13495,538 +15206,821 @@ void renderPaddockMenu(const HUDState &st) {
                   : (isDrv5k ? COLOR_EMERALD_BG : COLOR_CYAN_BG);
         const uint16_t slpCol =
             isOff ? COLOR_AMBER : (isDrv5k ? COLOR_EMERALD_BRIGHT : COLOR_CYAN);
-        drawMenuTile(10, 130, 286, 74, st.menuFocusIdx == HUD_IDX_SCR_SLEEP,
-                     COLOR_WHITE, slpBg,
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, slpBg,
                      isEs ? "REPOSO PANTALLA" : "SCREEN SLEEP", slpVal, slpCol,
                      ng, isOff ? MICON_SUN : MICON_MOON, slpCol, slpCol);
+        break;
       }
-
-      drawMenuTile(304, 130, 286, 74, st.menuFocusIdx == HUD_IDX_LANG,
-                   COLOR_WHITE, COLOR_EMERALD_BG, hudTr(STR_SET_C_LANG, lang),
-                   hudTr(STR_LANG_VAL, lang), COLOR_EMERALD_BRIGHT, ng,
-                   MICON_GLOBE, COLOR_EMERALD_BRIGHT, COLOR_EMERALD);
-
-      drawMenuTile(10, 210, 286, 74, st.menuFocusIdx == HUD_IDX_DEBUG_BAR,
-                   COLOR_WHITE, st.debugHud ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
-                   isEs ? "BARRA DEBUG" : "HUD DEBUG STRIP",
-                   st.debugHud ? "ON (HUD BAR)" : "OFF",
-                   st.debugHud ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng,
-                   MICON_SLIDERS,
-                   st.debugHud ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, COLOR_CYAN);
-
-      drawMenuTile(304, 210, 286, 74, false, COLOR_WHITE, COLOR_AMBER_BG,
-                   isEs ? "DEBUG VUELTA" : "LIVE LAP DEBUG",
-                   isEs ? "BORDE · HDOP · SAT" : "EDGE · HDOP · SATS",
-                   COLOR_AMBER, ng, MICON_GAUGE, COLOR_AMBER, COLOR_AMBER);
-
-      drawMenuTile(10, 290, 580, 74, false, COLOR_WHITE, PAL_SURFACE,
-                   isEs ? "GUÍA RÁPIDA HUD" : "HUD QUICK LEGEND",
-                   isEs ? "COLORES Y CONTROLES (1 PÁG)"
-                        : "COLOR KEY & CONTROLS (1-PAGE)",
-                   PAL_GREEN, ng, MICON_FLAG, PAL_GREEN, PAL_GREEN);
-    } else if (hudPage == 2) {
-      // Page 2: Delta Color Fill | Boot View | Lap Hold | Purple Delta |
-      // Screen Sleep Timeout | Shift Beep | Mic Clap | Auto Popups
-      drawMenuTile(
-          10, 50, 286, 74, st.menuFocusIdx == HUD_IDX_COLOR_FILL, COLOR_WHITE,
-          st.colorFillOn ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
-          isEs ? "FONDO CAJA DELTA" : "DELTA BOX FILL",
-          st.colorFillOn ? (isEs ? "RELLENO SÓLIDO" : "SOLID FILL")
-                         : (isEs ? "SOLO BORDE" : "BORDER ONLY"),
-          st.colorFillOn ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng, MICON_DELTA,
-          st.colorFillOn ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, COLOR_CYAN);
-
-      static const char *const kBootViewEn[5] = {"DELTA", "CRONO", "MAP-NOTES",
-                                                 "G-METER", "VITALS"};
-      static const char *const kBootViewEs[5] = {"DELTA", "CRONO", "MAPA-NOTAS",
-                                                 "MEDIDOR G", "MOTOR/VIT"};
-      const uint8_t bv = min((uint8_t)4, g_granularCfg.bootViewIdx);
-      drawMenuTile(304, 50, 286, 74, st.menuFocusIdx == HUD_IDX_BOOT_VIEW,
-                   COLOR_WHITE, COLOR_CYAN_BG,
-                   isEs ? "VISTA INICIAL" : "DEFAULT BOOT VIEW",
-                   (isEs ? kBootViewEs : kBootViewEn)[bv], COLOR_CYAN, ng,
-                   MICON_GAUGE, COLOR_CYAN, COLOR_CYAN);
-
-      char holdVal[16];
-      snprintf(holdVal, sizeof(holdVal), "%u s",
-               (unsigned)g_granularCfg.lapHoldDurSec);
-      drawMenuTile(10, 130, 286, 74, st.menuFocusIdx == HUD_IDX_LAP_HOLD,
-                   COLOR_WHITE, COLOR_CYAN_BG,
-                   isEs ? "PAUSA META VUELTA" : "LAP HOLD TIME", holdVal,
-                   COLOR_CYAN, ng, MICON_FLAG, COLOR_CYAN, COLOR_CYAN);
-
-      char purpVal[20];
-      if (g_granularCfg.purpleDeltaTenths == 0) {
-        snprintf(
-            purpVal, sizeof(purpVal), "AUTO (%.1fs)",
-            (double)hudPurpleDeltaThresholdSec(st, hudResolveStage(st).type));
-      } else {
-        snprintf(purpVal, sizeof(purpVal), "-%.1f s",
-                 (double)g_granularCfg.purpleDeltaTenths * 0.1);
+      case HUD_IDX_SCR_TIMEOUT: {
+        char tmoVal[16];
+        if (g_granularCfg.screenTimeoutSec < 60) {
+          snprintf(tmoVal, sizeof(tmoVal), "%u s",
+                   (unsigned)g_granularCfg.screenTimeoutSec);
+        } else {
+          snprintf(tmoVal, sizeof(tmoVal), "%u min",
+                   (unsigned)(g_granularCfg.screenTimeoutSec / 60U));
+        }
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     isEs ? "TIEMPO REPOSO" : "SLEEP TIMEOUT", tmoVal,
+                     COLOR_CYAN, ng, MICON_MOON, COLOR_CYAN, COLOR_CYAN);
+        break;
       }
-      const bool purpAuto = (g_granularCfg.purpleDeltaTenths == 0);
-      drawMenuTile(304, 130, 286, 74, st.menuFocusIdx == HUD_IDX_PURPLE_DELTA,
-                   COLOR_WHITE, purpAuto ? COLOR_EMERALD_BG : COLOR_PURPLE_BG,
-                   isEs ? "UMBRAL MORADO" : "PURPLE DELTA", purpVal,
-                   purpAuto ? COLOR_EMERALD_BRIGHT : COLOR_PURPLE, ng,
-                   MICON_DELTA, purpAuto ? COLOR_EMERALD_BRIGHT : COLOR_PURPLE,
-                   COLOR_PURPLE);
-
-      char tmoVal[16];
-      if (g_granularCfg.screenTimeoutSec < 60) {
-        snprintf(tmoVal, sizeof(tmoVal), "%u s",
-                 (unsigned)g_granularCfg.screenTimeoutSec);
-      } else {
-        snprintf(tmoVal, sizeof(tmoVal), "%u min",
-                 (unsigned)(g_granularCfg.screenTimeoutSec / 60U));
+      case HUD_IDX_UNITS:
+        drawMenuTile(
+            bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+            isEs ? "UNIDADES" : "UNITS",
+            hudTr(st.unitsImperial ? STR_VAL_IMPERIAL : STR_VAL_METRIC, lang),
+            COLOR_CYAN, ng, MICON_GAUGE, COLOR_CYAN, COLOR_CYAN);
+        break;
+      case HUD_IDX_LANG:
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_EMERALD_BG,
+                     hudTr(STR_SET_C_LANG, lang), hudTr(STR_LANG_VAL, lang),
+                     COLOR_EMERALD_BRIGHT, ng, MICON_GLOBE,
+                     COLOR_EMERALD_BRIGHT, COLOR_EMERALD);
+        break;
+      case HUD_IDX_LED_BRT: {
+        const uint8_t ledPct = min((uint8_t)100, st.ledBrightPct);
+        char ledTxt[20];
+        if (ledPct == 0)
+          snprintf(ledTxt, sizeof(ledTxt), isEs ? "0%% APAG." : "0%% OFF");
+        else
+          snprintf(ledTxt, sizeof(ledTxt), "%u%%", (unsigned)ledPct);
+        drawSetupSliderRow(
+            by, foc, isEs ? "BRILLO LEDS" : "LED BRIGHTNESS", ledTxt, ledPct,
+            (ledPct == 0) ? COLOR_RED : COLOR_EMERALD_BRIGHT,
+            (ledPct == 0) ? COLOR_RED_BG : COLOR_EMERALD_BG, MICON_LEDS);
+        break;
       }
-      drawMenuTile(10, 210, 286, 74, st.menuFocusIdx == HUD_IDX_SCR_TIMEOUT,
-                   COLOR_WHITE, COLOR_CYAN_BG,
-                   isEs ? "TIEMPO REPOSO" : "SLEEP TIMEOUT", tmoVal, COLOR_CYAN,
-                   ng, MICON_MOON, COLOR_CYAN, COLOR_CYAN);
-
-      const char *shfBpDis =
-          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_SHIFT_BEEP);
-      const bool sbOn = g_granularCfg.shiftBeepOn;
-      drawMenuTile(304, 210, 286, 74, st.menuFocusIdx == HUD_IDX_SHIFT_BEEP,
-                   COLOR_WHITE, sbOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
-                   isEs ? "PITIDO CORTE RPM" : "REDLINE BEEP",
-                   sbOn ? "ON" : "OFF",
-                   sbOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng,
-                   sbOn ? MICON_AUDIO : MICON_AUDIO_MUTE,
-                   sbOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
-                   shfBpDis != nullptr, shfBpDis);
-
-      const char *clapDis =
-          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_MIC_CLAP);
-      char clapVal[20];
-      const bool clapOn = (g_granularCfg.micClapDbfs < 0);
-      if (!clapOn) {
-        snprintf(clapVal, sizeof(clapVal), "OFF");
-      } else {
-        snprintf(clapVal, sizeof(clapVal), "%d dBFS",
-                 (int)g_granularCfg.micClapDbfs);
+      case HUD_IDX_SIDE_LED: {
+        const bool effRpmLadder =
+            (!st.evMode && hasObd && st.sideLedMode == SIDE_RPM_LADDER);
+        const char *sideVal =
+            st.evMode ? (st.evSideLedStyle == EV_TOWERS_OPPOSE
+                             ? (isEs ? "EV OPUESTAS" : "EV OPPOSE")
+                             : (isEs ? "EV APILADAS" : "EV STACKED"))
+                      : (effRpmLadder ? (isEs ? "ESCALA RPM" : "RPM LADDER")
+                                      : (isEs ? "BARRAS G" : "G-BARS"));
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     st.evMode ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
+                     isEs ? "LEDS LATERALES" : "SIDE LED STYLE", sideVal,
+                     st.evMode ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng,
+                     st.evMode ? MICON_BOLT
+                               : (effRpmLadder ? MICON_RPM : MICON_IMU),
+                     st.evMode ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, COLOR_CYAN,
+                     dis != nullptr, dis);
+        break;
       }
-      drawMenuTile(10, 290, 286, 74, st.menuFocusIdx == HUD_IDX_MIC_CLAP,
-                   COLOR_WHITE, clapOn ? COLOR_PURPLE_BG : COLOR_AMBER_BG,
-                   isEs ? "UMBRAL PALMADA" : "MIC CLAP SYNC", clapVal,
-                   clapOn ? COLOR_PURPLE : COLOR_AMBER, ng,
-                   clapOn ? MICON_AUDIO : MICON_AUDIO_MUTE,
-                   clapOn ? COLOR_PURPLE : COLOR_AMBER, COLOR_PURPLE,
-                   clapDis != nullptr, clapDis);
-
-      const bool apOn = g_granularCfg.autoPopupsOn;
-      drawMenuTile(304, 290, 286, 74, st.menuFocusIdx == HUD_IDX_AUTO_POPUPS,
-                   COLOR_WHITE, apOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
-                   isEs ? "AUTO-POPUPS BOX" : "AUTO-POPUPS",
-                   apOn ? (isEs ? "ON (BOX/RELEVO)" : "ON (PIT/TILT)") : "OFF",
-                   apOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_DRIVERS,
-                   apOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD);
+      case HUD_IDX_DELTA_LED:
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_EMERALD_BG,
+                     isEs ? "ESTILO LED DELTA" : "DELTA LED STYLE",
+                     hudTr(st.deltaLedMode == DELTA_LEFT ? STR_VAL_LEFT_RIGHT
+                                                         : STR_VAL_SIDES_LR,
+                           lang),
+                     COLOR_EMERALD_BRIGHT, ng, MICON_DELTA,
+                     COLOR_EMERALD_BRIGHT, COLOR_EMERALD_BRIGHT, dis != nullptr,
+                     dis);
+        break;
+      case HUD_IDX_LED_DELTA: {
+        const bool on = g_granularCfg.ledDeltaOn;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     on ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                     isEs ? "LEDS DELTA" : "DELTA LEDS", on ? "ON" : "OFF",
+                     on ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_DELTA,
+                     on ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
+                     dis != nullptr, dis);
+        break;
+      }
+      case HUD_IDX_LED_SIDE_G: {
+        const bool on = g_granularCfg.ledSideGOn;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     on ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                     isEs ? "LEDS G LATERALES" : "SIDE G-FORCE LEDS",
+                     on ? "ON" : "OFF", on ? COLOR_EMERALD_BRIGHT : COLOR_AMBER,
+                     ng, MICON_IMU, on ? COLOR_EMERALD_BRIGHT : COLOR_AMBER,
+                     COLOR_EMERALD, dis != nullptr, dis);
+        break;
+      }
+      case HUD_IDX_LED_CHASSIS: {
+        const bool on = g_granularCfg.ledChassisAidOn;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     on ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                     isEs ? "LEDS AYUDAS G" : "CHASSIS AID LEDS",
+                     on ? "ON" : "OFF", on ? COLOR_EMERALD_BRIGHT : COLOR_AMBER,
+                     ng, MICON_LEDS, on ? COLOR_EMERALD_BRIGHT : COLOR_AMBER,
+                     COLOR_EMERALD, dis != nullptr, dis);
+        break;
+      }
+      case HUD_IDX_LED_HAZARD: {
+        const bool on = g_granularCfg.ledHazardOn;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     on ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                     isEs ? "LEDS PELIGRO" : "HAZARD PERIM. LEDS",
+                     on ? "ON" : "OFF", on ? COLOR_EMERALD_BRIGHT : COLOR_AMBER,
+                     ng, MICON_WARN, on ? COLOR_EMERALD_BRIGHT : COLOR_AMBER,
+                     COLOR_EMERALD, dis != nullptr, dis);
+        break;
+      }
+      case HUD_IDX_VOLUME: {
+        const uint8_t volPct = min((uint8_t)100, st.audioVolumePct);
+        const uint16_t volCol =
+            (volPct == 0) ? COLOR_RED
+                          : ((st.audioMode == AUDIO_MUTED)
+                                 ? COLOR_AMBER
+                                 : COLOR_EMERALD_BRIGHT);
+        const uint16_t volBg =
+            (volPct == 0) ? COLOR_RED_BG
+                          : ((st.audioMode == AUDIO_MUTED) ? COLOR_AMBER_BG
+                                                           : COLOR_EMERALD_BG);
+        char volTxt[20];
+        if (volPct == 0)
+          snprintf(volTxt, sizeof(volTxt), isEs ? "0%% SILENCIO" : "0%% SILENT");
+        else if (st.audioMode == AUDIO_MUTED)
+          snprintf(volTxt, sizeof(volTxt), isEs ? "%u%% SIL." : "%u%% MUTED",
+                   (unsigned)volPct);
+        else
+          snprintf(volTxt, sizeof(volTxt), "%u%%", (unsigned)volPct);
+        drawSetupSliderRow(
+            by, foc, hudTr(STR_SET_A_VOL, lang), volTxt, volPct, volCol, volBg,
+            (volPct == 0 || st.audioMode == AUDIO_MUTED) ? MICON_AUDIO_MUTE
+                                                         : MICON_AUDIO,
+            dis);
+        break;
+      }
+      case HUD_IDX_AUDIO_MODE: {
+        const char *audioLbls[] = {
+            hudTr(STR_VAL_ALL_ON, lang), hudTr(STR_VAL_MUTED, lang),
+            hudTr(STR_VAL_BEEP_ONLY, lang), hudTr(STR_VAL_VOICE_ONLY, lang)};
+        const uint16_t audBg =
+            (st.audioMode == AUDIO_MUTED)
+                ? COLOR_AMBER_BG
+                : ((st.audioMode == AUDIO_ALL_ON) ? COLOR_EMERALD_BG
+                                                  : COLOR_CYAN_BG);
+        const uint16_t audCol =
+            (st.audioMode == AUDIO_MUTED)
+                ? COLOR_AMBER
+                : ((st.audioMode == AUDIO_ALL_ON) ? COLOR_EMERALD_BRIGHT
+                                                  : COLOR_CYAN);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, audBg,
+                     isEs ? "AUDIO / SILENCIO" : "AUDIO MODE",
+                     audioLbls[min((int)st.audioMode, 3)], audCol, ng,
+                     (st.audioMode == AUDIO_MUTED) ? MICON_AUDIO_MUTE
+                                                   : MICON_AUDIO,
+                     audCol, audCol, dis != nullptr, dis);
+        break;
+      }
+      case HUD_IDX_SHIFT_BEEP: {
+        const bool sbOn = g_granularCfg.shiftBeepOn;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     sbOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                     isEs ? "PITIDO CORTE RPM" : "REDLINE BEEP",
+                     sbOn ? "ON" : "OFF",
+                     sbOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng,
+                     sbOn ? MICON_AUDIO : MICON_AUDIO_MUTE,
+                     sbOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
+                     dis != nullptr, dis);
+        break;
+      }
+      case HUD_IDX_MIC_CLAP: {
+        char clapVal[20];
+        const bool clapOn = (g_granularCfg.micClapDbfs < 0);
+        if (!clapOn)
+          snprintf(clapVal, sizeof(clapVal), "OFF");
+        else
+          snprintf(clapVal, sizeof(clapVal), "%d dBFS",
+                   (int)g_granularCfg.micClapDbfs);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     clapOn ? COLOR_PURPLE_BG : COLOR_AMBER_BG,
+                     isEs ? "UMBRAL PALMADA" : "MIC CLAP SYNC", clapVal,
+                     clapOn ? COLOR_PURPLE : COLOR_AMBER, ng,
+                     clapOn ? MICON_AUDIO : MICON_AUDIO_MUTE,
+                     clapOn ? COLOR_PURPLE : COLOR_AMBER, COLOR_PURPLE,
+                     dis != nullptr, dis);
+        break;
+      }
+      case HUD_IDX_AUDIO_TEST:
+        drawAudioTestTile(bx, by, bw, bh, foc, dis);
+        break;
+      case HUD_IDX_DELTA_SCALE: {
+        char dltTxt[24];
+        if (st.deltaScaleSec < 0.05f) {
+          snprintf(dltTxt, sizeof(dltTxt),
+                   curStDef.type == TYPE_TRACK
+                       ? "AUTO (1.5s)"
+                       : (isHillClimbActive(st, curStDef) ? "AUTO (2.5s)"
+                                                          : "AUTO (4.5s)"));
+        } else {
+          snprintf(dltTxt, sizeof(dltTxt), "+/- %.1fs",
+                   (double)st.deltaScaleSec);
+        }
+        drawMenuTile(
+            bx, by, bw, bh, foc, COLOR_WHITE,
+            st.deltaScaleSec < 0.05f ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
+            isEs ? "ESCALA BARRA DELTA" : "DELTA BAR SCALE", dltTxt,
+            st.deltaScaleSec < 0.05f ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng,
+            MICON_DELTA,
+            st.deltaScaleSec < 0.05f ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
+            COLOR_CYAN, dis != nullptr, dis);
+        break;
+      }
+      case HUD_IDX_PURPLE_DELTA: {
+        char purpVal[20];
+        if (g_granularCfg.purpleDeltaTenths == 0) {
+          snprintf(purpVal, sizeof(purpVal), "AUTO (%.1fs)",
+                   (double)hudPurpleDeltaThresholdSec(st, curStDef.type));
+        } else {
+          snprintf(purpVal, sizeof(purpVal), "-%.1f s",
+                   (double)g_granularCfg.purpleDeltaTenths * 0.1);
+        }
+        const bool purpAuto = (g_granularCfg.purpleDeltaTenths == 0);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     purpAuto ? COLOR_EMERALD_BG : COLOR_PURPLE_BG,
+                     isEs ? "UMBRAL MORADO" : "PURPLE DELTA", purpVal,
+                     purpAuto ? COLOR_EMERALD_BRIGHT : COLOR_PURPLE, ng,
+                     MICON_DELTA,
+                     purpAuto ? COLOR_EMERALD_BRIGHT : COLOR_PURPLE,
+                     COLOR_PURPLE);
+        break;
+      }
+      case HUD_IDX_COLOR_FILL:
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     st.colorFillOn ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
+                     isEs ? "FONDO CAJA DELTA" : "DELTA BOX FILL",
+                     st.colorFillOn ? (isEs ? "RELLENO SÓLIDO" : "SOLID FILL")
+                                    : (isEs ? "SOLO BORDE" : "BORDER ONLY"),
+                     st.colorFillOn ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng,
+                     MICON_DELTA,
+                     st.colorFillOn ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
+                     COLOR_CYAN);
+        break;
+      case HUD_IDX_LAP_HOLD: {
+        char holdVal[16];
+        snprintf(holdVal, sizeof(holdVal), "%u s",
+                 (unsigned)g_granularCfg.lapHoldDurSec);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     isEs ? "PAUSA META VUELTA" : "LAP HOLD TIME", holdVal,
+                     COLOR_CYAN, ng, MICON_FLAG, COLOR_CYAN, COLOR_CYAN);
+        break;
+      }
+      case HUD_IDX_DELTA_CURVE: {
+        const bool dLin = g_granularCfg.deltaLedLinear;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     dLin ? COLOR_CYAN_BG : COLOR_EMERALD_BG,
+                     isEs ? "CURVA LED DELTA" : "DELTA LED CURVE",
+                     dLin ? (isEs ? "LINEAL" : "LINEAR") : "NON-LIN (1/5s)",
+                     dLin ? COLOR_CYAN : COLOR_EMERALD_BRIGHT, ng, MICON_DELTA,
+                     dLin ? COLOR_CYAN : COLOR_EMERALD_BRIGHT, COLOR_CYAN,
+                     dis != nullptr, dis);
+        break;
+      }
+      case HUD_IDX_LED_SPILL: {
+        const bool on = g_granularCfg.ledDeltaSpillOn;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     on ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                     isEs ? "EXT. DELTA LAT." : "DELTA SIDE SPILL",
+                     on ? "ON" : "OFF", on ? COLOR_EMERALD_BRIGHT : COLOR_AMBER,
+                     ng, MICON_LEDS, on ? COLOR_EMERALD_BRIGHT : COLOR_AMBER,
+                     COLOR_EMERALD, dis != nullptr, dis);
+        break;
+      }
+      case HUD_IDX_QUICK_LEGEND:
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, PAL_SURFACE,
+                     isEs ? "GUÍA RÁPIDA HUD" : "HUD QUICK LEGEND",
+                     isEs ? "COLORES Y CONTROLES (1 PÁG)"
+                          : "COLOR KEY & CONTROLS (1-PAGE)",
+                     PAL_GREEN, ng, MICON_FLAG, PAL_GREEN, PAL_GREEN);
+        break;
+      default:
+        break;
+      }
     } else {
-      // Page 3: Delta LED Curve | Delta LEDs | Side G-Force LEDs |
-      // Chassis Aid LEDs | Hazard Perimeter LEDs | Delta Side Spill
-      const char *dCurveDis =
-          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_DELTA_CURVE);
-      const bool dLin = g_granularCfg.deltaLedLinear;
-      drawMenuTile(
-          10, 50, 286, 74, st.menuFocusIdx == HUD_IDX_DELTA_CURVE, COLOR_WHITE,
-          dLin ? COLOR_CYAN_BG : COLOR_EMERALD_BG,
-          isEs ? "CURVA LED DELTA" : "DELTA LED CURVE",
-          dLin ? (isEs ? "LINEAL" : "LINEAR") : "NON-LIN (1/5s)",
-          dLin ? COLOR_CYAN : COLOR_EMERALD_BRIGHT, ng, MICON_DELTA,
-          dLin ? COLOR_CYAN : COLOR_EMERALD_BRIGHT, COLOR_CYAN,
-          dCurveDis != nullptr, dCurveDis);
-
-      const char *lDltDis =
-          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_LED_DELTA);
-      const bool lDltOn = g_granularCfg.ledDeltaOn;
-      drawMenuTile(304, 50, 286, 74, st.menuFocusIdx == HUD_IDX_LED_DELTA,
-                   COLOR_WHITE, lDltOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
-                   isEs ? "LEDS DELTA" : "DELTA LEDS", lDltOn ? "ON" : "OFF",
-                   lDltOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_DELTA,
-                   lDltOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
-                   lDltDis != nullptr, lDltDis);
-
-      const char *lSideDis =
-          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_LED_SIDE_G);
-      const bool lSideOn = g_granularCfg.ledSideGOn;
-      drawMenuTile(
-          10, 130, 286, 74, st.menuFocusIdx == HUD_IDX_LED_SIDE_G, COLOR_WHITE,
-          lSideOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
-          isEs ? "LEDS G LATERALES" : "SIDE G-FORCE LEDS",
-          lSideOn ? "ON" : "OFF",
-          lSideOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_IMU,
-          lSideOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
-          lSideDis != nullptr, lSideDis);
-
-      const char *lAidDis =
-          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_LED_CHASSIS);
-      const bool lAidOn = g_granularCfg.ledChassisAidOn;
-      drawMenuTile(304, 130, 286, 74, st.menuFocusIdx == HUD_IDX_LED_CHASSIS,
-                   COLOR_WHITE, lAidOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
-                   isEs ? "LEDS AYUDAS G" : "CHASSIS AID LEDS",
-                   lAidOn ? "ON" : "OFF",
-                   lAidOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_LEDS,
-                   lAidOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
-                   lAidDis != nullptr, lAidDis);
-
-      const char *lHazDis =
-          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_LED_HAZARD);
-      const bool lHazOn = g_granularCfg.ledHazardOn;
-      drawMenuTile(10, 210, 286, 74, st.menuFocusIdx == HUD_IDX_LED_HAZARD,
-                   COLOR_WHITE, lHazOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
-                   isEs ? "LEDS PELIGRO" : "HAZARD PERIM. LEDS",
-                   lHazOn ? "ON" : "OFF",
-                   lHazOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_WARN,
-                   lHazOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
-                   lHazDis != nullptr, lHazDis);
-
-      const char *lSpilDis =
-          hudSettingDisabledReason(st, TAB_HUD, HUD_IDX_LED_SPILL);
-      const bool lSpilOn = g_granularCfg.ledDeltaSpillOn;
-      drawMenuTile(304, 210, 286, 74, st.menuFocusIdx == HUD_IDX_LED_SPILL,
-                   COLOR_WHITE, lSpilOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
-                   isEs ? "EXT. DELTA LAT." : "DELTA SIDE SPILL",
-                   lSpilOn ? "ON" : "OFF",
-                   lSpilOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_LEDS,
-                   lSpilOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
-                   lSpilDis != nullptr, lSpilDis);
-    }
-    drawMenuPageBar(hudPage, 4);
-  } else {
-    // TAB_SYSTEM (24 items: Page 0..3)
-    const int sysPage =
-        (st.menuFocusIdx < 7)
-            ? 0
-            : ((st.menuFocusIdx < 15) ? 1 : ((st.menuFocusIdx < 20) ? 2 : 3));
-    const StageDef dbgSt = hudResolveStage(st);
-    const char *simNames[5] = {isEs ? "NORM (OK)" : "NORM (OK)",
-                               isEs ? "LÍM. FRÍO" : "COLD LMT",
-                               isEs ? "LÍM. AVISO" : "WARN LMT", "CRIT+DTC",
-                               isEs ? "RUEDAS/FR." : "TIRE/BRK"};
-    const uint8_t sIdx = min((uint8_t)4, (uint8_t)st.vehSimPreset);
-    const char *aidStr =
-        st.chassisAidDemoOn
-            ? (isEs ? "CICLO AUTO" : "AUTO CYCLE")
-            : ((st.manualAbs && st.manualEsc && st.manualTc)
-                   ? (isEs ? "LOS 3 PARPAD." : "ALL 3 FLASH")
-                   : (st.manualAbs
-                          ? "ABS"
-                          : (st.manualEsc
-                                 ? "ESC"
-                                 : (st.manualTc ? "TC"
-                                                : (isEs ? "SOLO AUTO"
-                                                        : "AUTO ONLY")))));
-
-    if (sysPage == 0) {
-      drawMenuTile(10, 50, 286, 74, st.menuFocusIdx == SYS_IDX_BLE, COLOR_WHITE,
-                   COLOR_CYAN_BG, hudTr(STR_SET_B_BLE, lang),
-                   isEs ? "OBD / MÓVIL / CÁM." : "OBD / PHONE / CAM",
-                   COLOR_CYAN, ng, MICON_BLE, COLOR_CYAN, COLOR_CYAN);
-
-      char gnssRateVal[28];
-      if (st.gnssRateMode == GNSS_RATE_10HZ)
-        snprintf(gnssRateVal, sizeof(gnssRateVal), "MAN 10Hz (ACQ)");
-      else if (st.gnssRateMode == GNSS_RATE_18HZ)
-        snprintf(gnssRateVal, sizeof(gnssRateVal), "MAN 18Hz (DRV)");
-      else
-        snprintf(gnssRateVal, sizeof(gnssRateVal), "AUTO (%s)",
-                 st.gnssDriveMode ? "18Hz" : "10Hz");
-      const char *gnssRateDis =
-          hudSettingDisabledReason(st, TAB_SYSTEM, SYS_IDX_GNSS_RATE);
-      drawMenuTile(304, 50, 286, 74, st.menuFocusIdx == SYS_IDX_GNSS_RATE,
-                   COLOR_WHITE, COLOR_EMERALD_BG,
-                   isEs ? "TASA GNSS" : "GNSS RATE", gnssRateVal,
-                   COLOR_EMERALD_BRIGHT, ng, MICON_GNSS, COLOR_EMERALD_BRIGHT,
-                   COLOR_EMERALD_BRIGHT, gnssRateDis != nullptr, gnssRateDis);
-
-      char gnssDbgVal[28];
-      snprintf(gnssDbgVal, sizeof(gnssDbgVal), "%u/%u SV · %.1fHz",
-               (unsigned)st.satsUsed, (unsigned)st.satsTracked,
-               (double)st.gnssRaw.pvtHz);
-      drawMenuTile(10, 130, 286, 74, st.menuFocusIdx == SYS_IDX_GNSS_DBG,
-                   COLOR_WHITE, st.gpsFixOk ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
-                   isEs ? "SATÉLITES / RF" : "GNSS SATS & RF", gnssDbgVal,
-                   st.gpsFixOk ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng,
-                   MICON_GNSS, st.gpsFixOk ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
-                   COLOR_CYAN);
-
-      char imuVal[32];
-      if (st.imuOrientCalOk && hud_pure::isValidImuRotMat(st.imuRotMat)) {
-        hud_pure::formatImuAxisMap(st.imuRotMat, imuVal, sizeof(imuVal));
-      } else {
-        snprintf(imuVal, sizeof(imuVal),
-                 isEs ? "ORIENTAR 3 POSES" : "3-POSE ORIENT CAL");
+      // TAB_SYSTEM
+      switch (idx) {
+      case SYS_IDX_BLE:
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     hudTr(STR_SET_B_BLE, lang),
+                     isEs ? "OBD / MÓVIL / CÁM." : "OBD / PHONE / CAM",
+                     COLOR_CYAN, ng, MICON_BLE, COLOR_CYAN, COLOR_CYAN);
+        break;
+      case SYS_IDX_GNSS_DBG: {
+        char gnssDbgVal[28];
+        snprintf(gnssDbgVal, sizeof(gnssDbgVal), "%u/%u SV · %.1fHz",
+                 (unsigned)st.satsUsed, (unsigned)st.satsTracked,
+                 (double)st.gnssRaw.pvtHz);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     st.gpsFixOk ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
+                     isEs ? "SATÉLITES / RF" : "GNSS SATS & RF", gnssDbgVal,
+                     st.gpsFixOk ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng,
+                     MICON_GNSS,
+                     st.gpsFixOk ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
+                     COLOR_CYAN);
+        break;
       }
-      const char *imuCalDis =
-          hudSettingDisabledReason(st, TAB_SYSTEM, SYS_IDX_IMU_CAL);
-      drawMenuTile(304, 130, 286, 74, st.menuFocusIdx == SYS_IDX_IMU_CAL,
-                   COLOR_WHITE, COLOR_CYAN_BG, isEs ? "CAL. IMU" : "IMU CAL",
-                   imuVal, COLOR_CYAN, ng, MICON_IMU, COLOR_CYAN, COLOR_CYAN,
-                   imuCalDis != nullptr, imuCalDis);
+      case SYS_IDX_IMU_CAL: {
+        char imuVal[32];
+        if (st.imuOrientCalOk && hud_pure::isValidImuRotMat(st.imuRotMat)) {
+          hud_pure::formatImuAxisMap(st.imuRotMat, imuVal, sizeof(imuVal));
+        } else {
+          snprintf(imuVal, sizeof(imuVal),
+                   isEs ? "ORIENTAR 3 POSES" : "3-POSE ORIENT CAL");
+        }
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     isEs ? "CAL. IMU" : "IMU CAL", imuVal, COLOR_CYAN, ng,
+                     MICON_IMU, COLOR_CYAN, COLOR_CYAN, dis != nullptr, dis);
+        break;
+      }
+      case SYS_IDX_CLEAR_FAULTS: {
+        char dtcVal[32];
+        snprintf(dtcVal, sizeof(dtcVal), "DTC:%u W%u B%u P%u",
+                 (unsigned)st.dtcCount, st.wdtResetCount, st.brownoutCount,
+                 st.panicResetCount);
+        const bool hasFlt =
+            (st.dtcCount > 0 || st.wdtResetCount || st.brownoutCount ||
+             st.panicResetCount || st.pmicFaultCount);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     hasFlt ? COLOR_RED_BG : COLOR_EMERALD_BG,
+                     isEs ? "BORRAR FALLOS" : "CLEAR FAULTS", dtcVal,
+                     hasFlt ? COLOR_RED : COLOR_EMERALD_BRIGHT, ng, MICON_TRASH,
+                     hasFlt ? COLOR_RED : COLOR_EMERALD_BRIGHT, COLOR_EMERALD);
+        break;
+      }
+      case SYS_IDX_TOUCH_CAL: {
+        char tcVal[32];
+        if (s_touchCal.valid)
+          snprintf(tcVal, sizeof(tcVal), "CAL [%d..%d]", s_touchCal.xMin,
+                   s_touchCal.xMax);
+        else
+          snprintf(tcVal, sizeof(tcVal),
+                   isEs ? "DEFECTO (TOCA CAL)" : "DEFAULT (TAP TO CAL)");
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     s_touchCal.valid ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
+                     hudTr(STR_DBG_C, lang), tcVal,
+                     s_touchCal.valid ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng,
+                     MICON_TOUCH,
+                     s_touchCal.valid ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
+                     COLOR_CYAN);
+        break;
+      }
+      case SYS_IDX_TOUCH_RST: {
+        char trVal[32];
+        if (s_lastRawTouchX >= 0)
+          snprintf(trVal, sizeof(trVal), "RAW:%d,%d", s_lastRawTouchX,
+                   s_lastRawTouchY);
+        else
+          snprintf(trVal, sizeof(trVal),
+                   s_touchCal.valid
+                       ? (isEs ? "RESTAURAR 600x450" : "RESTORE 600x450")
+                       : (isEs ? "FÁBRICA 600x450" : "FACTORY 600x450"));
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     hudTr(STR_DBG_D, lang), trVal, COLOR_CYAN, ng, MICON_TOUCH,
+                     COLOR_CYAN, COLOR_CYAN);
+        break;
+      }
+      case SYS_IDX_SLEEP:
+        drawMenuTile(
+            bx, by, bw, bh, foc, COLOR_WHITE,
+            s_sleepConfirmArmed ? COLOR_RED : COLOR_RED_BG,
+            hudTr(s_sleepConfirmArmed ? STR_CONFIRM_SLEEP : STR_SET_D_SLEEP,
+                  lang),
+            hudTr(s_sleepConfirmArmed ? STR_TAP_AGAIN_SLEEP : STR_SLEEP_SUB,
+                  lang),
+            s_sleepConfirmArmed ? COLOR_WHITE : COLOR_RED, ng, MICON_POWER,
+            s_sleepConfirmArmed ? COLOR_WHITE : COLOR_RED, COLOR_RED);
+        break;
+      case SYS_IDX_GNSS_RATE: {
+        char gnssRateVal[28];
+        if (st.gnssRateMode == GNSS_RATE_10HZ)
+          snprintf(gnssRateVal, sizeof(gnssRateVal), "MAN 10Hz (ACQ)");
+        else if (st.gnssRateMode == GNSS_RATE_18HZ)
+          snprintf(gnssRateVal, sizeof(gnssRateVal), "MAN 18Hz (DRV)");
+        else
+          snprintf(gnssRateVal, sizeof(gnssRateVal), "AUTO (%s)",
+                   st.gnssDriveMode ? "18Hz" : "10Hz");
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_EMERALD_BG,
+                     isEs ? "TASA GNSS" : "GNSS RATE", gnssRateVal,
+                     COLOR_EMERALD_BRIGHT, ng, MICON_GNSS, COLOR_EMERALD_BRIGHT,
+                     COLOR_EMERALD_BRIGHT, dis != nullptr, dis);
+        break;
+      }
+      case SYS_IDX_GNSS_SBAS: {
+        const bool sbasOn = g_granularCfg.gnssSbasOn;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     sbasOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG, "GNSS SBAS",
+                     sbasOn ? "ON (EGNOS/WAAS)" : "OFF",
+                     sbasOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng,
+                     MICON_GNSS, sbasOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER,
+                     COLOR_EMERALD, dis != nullptr, dis);
+        break;
+      }
+      case SYS_IDX_GNSS_ELEV: {
+        char elevVal[16];
+        snprintf(elevVal, sizeof(elevVal), "%u deg",
+                 (unsigned)g_granularCfg.gnssMinElevDeg);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     isEs ? "ELEV. MÍN GNSS" : "GNSS MIN ELEV", elevVal,
+                     COLOR_CYAN, ng, MICON_GNSS, COLOR_CYAN, COLOR_CYAN,
+                     dis != nullptr, dis);
+        break;
+      }
+      case SYS_IDX_GNSS_CNO: {
+        char cnoVal[20];
+        snprintf(cnoVal, sizeof(cnoVal), "%u dB-Hz",
+                 (unsigned)g_granularCfg.gnssMinCnoDb);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     isEs ? "C/N0 MÍN GNSS" : "GNSS MIN C/N0", cnoVal,
+                     COLOR_CYAN, ng, MICON_GNSS, COLOR_CYAN, COLOR_CYAN,
+                     dis != nullptr, dis);
+        break;
+      }
+      case SYS_IDX_EKF_LAG: {
+        char lagVal[20];
+        const bool lagAuto = (g_granularCfg.ekfGnssLagMs == 0);
+        if (lagAuto)
+          snprintf(lagVal, sizeof(lagVal), "AUTO (55-92ms)");
+        else
+          snprintf(lagVal, sizeof(lagVal), "%u ms",
+                   (unsigned)g_granularCfg.ekfGnssLagMs);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     lagAuto ? COLOR_EMERALD_BG : COLOR_CYAN_BG, "EKF GNSS LAG",
+                     lagVal, lagAuto ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng,
+                     MICON_IMU, lagAuto ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
+                     COLOR_CYAN);
+        break;
+      }
+      case SYS_IDX_LED_HW_CAP: {
+        const uint8_t capPct =
+            constrain(g_granularCfg.ledHwCapPct, (uint8_t)30, (uint8_t)100);
+        char capTxt[20];
+        snprintf(capTxt, sizeof(capTxt), "%u%%", (unsigned)capPct);
+        const uint8_t capBarPct =
+            (uint8_t)constrain(((int)capPct - 30) * 100 / 70, 0, 100);
+        const uint16_t capCol =
+            (capPct > 75) ? COLOR_AMBER : COLOR_EMERALD_BRIGHT;
+        const uint16_t capBg =
+            (capPct > 75) ? COLOR_AMBER_BG : COLOR_EMERALD_BG;
+        drawSetupSliderRow(by, foc,
+                           isEs ? "LÍMITE CORRIENTE LED" : "HD107S CURRENT CAP",
+                           capTxt, capBarPct, capCol, capBg, MICON_LEDS);
+        break;
+      }
+      case SYS_IDX_BATT_CHG: {
+        const char *chgVal =
+            st.chargeDisabled
+                ? (isEs ? "CARGA OFF (GUARD.)" : "CHG OFF (SAVED)")
+                : (st.maxChgOverride
+                       ? (isEs ? "¡2.5A MÁX FORZADO!" : "WARN: 2.5A MAX ON!")
+                       : ((st.vbusPresent && !st.battPresent)
+                              ? (isEs ? "SIN BAT (2.5A / OFF)"
+                                      : "NO BATT (2.5A / OFF)")
+                              : (st.isCharging
+                                     ? (isEs ? "1A OK (2.5A / OFF)"
+                                             : "1A OK (2.5A / OFF)")
+                                     : (isEs ? "BAT OK (2.5A / OFF)"
+                                             : "BATT OK (2.5A / OFF)"))));
+        const uint16_t chgBg =
+            st.chargeDisabled
+                ? COLOR_AMBER_BG
+                : (st.maxChgOverride ? COLOR_RED_BG : COLOR_EMERALD_BG);
+        const uint16_t chgCol =
+            st.chargeDisabled
+                ? COLOR_AMBER
+                : (st.maxChgOverride ? COLOR_RED : COLOR_EMERALD_BRIGHT);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, chgBg,
+                     isEs ? "CARGA BATERÍA" : "BATTERY CHARGE", chgVal, chgCol,
+                     ng, MICON_PMU, chgCol, chgCol);
+        break;
+      }
+      case SYS_IDX_IGN_SLEEP: {
+        char ignVal[16];
+        const bool ignOn = (g_granularCfg.ignSleepDelaySec > 0);
+        if (!ignOn)
+          snprintf(ignVal, sizeof(ignVal), "OFF");
+        else
+          snprintf(ignVal, sizeof(ignVal), "%u s",
+                   (unsigned)g_granularCfg.ignSleepDelaySec);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     ignOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
+                     isEs ? "REPOSO CONTACTO" : "IGN AUTO-SLEEP", ignVal,
+                     ignOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng,
+                     MICON_POWER, ignOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER,
+                     COLOR_EMERALD);
+        break;
+      }
+      case SYS_IDX_PMIC_MAX_CHG: {
+        char chgMaVal[20];
+        snprintf(chgMaVal, sizeof(chgMaVal), "%u mA",
+                 (unsigned)g_granularCfg.pmicMaxChgMa);
+        const bool highChg = (g_granularCfg.pmicMaxChgMa > 1024U);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     highChg ? COLOR_AMBER_BG : COLOR_EMERALD_BG,
+                     isEs ? "CARGA MÁX SY6970" : "SY6970 MAX CHG", chgMaVal,
+                     highChg ? COLOR_AMBER : COLOR_EMERALD_BRIGHT, ng,
+                     MICON_PMU, highChg ? COLOR_AMBER : COLOR_EMERALD_BRIGHT,
+                     COLOR_EMERALD);
+        break;
+      }
+      case SYS_IDX_PMIC_VREG: {
+        const bool vr410 = g_granularCfg.pmicVreg410;
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     vr410 ? COLOR_CYAN_BG : COLOR_EMERALD_BG,
+                     isEs ? "VOLTAJE CARGA" : "SY6970 VREG",
+                     vr410 ? "4.10 V (LONG LIFE)" : "4.20 V (100%)",
+                     vr410 ? COLOR_CYAN : COLOR_EMERALD_BRIGHT, ng, MICON_PMU,
+                     vr410 ? COLOR_CYAN : COLOR_EMERALD_BRIGHT, COLOR_CYAN);
+        break;
+      }
+      case SYS_IDX_PMIC_COMP: {
+        char compVal[16];
+        snprintf(compVal, sizeof(compVal), "%u mOhm",
+                 (unsigned)g_granularCfg.pmicBatCompMohm);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     isEs ? "COMP. IR SY6970" : "SY6970 BAT COMP", compVal,
+                     COLOR_CYAN, ng, MICON_PMU, COLOR_CYAN, COLOR_CYAN);
+        break;
+      }
+      case SYS_IDX_DEMO_SIM:
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     st.demoSimOn ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
+                     hudTr(STR_DBG_1, lang),
+                     st.demoSimOn
+                         ? (isEs ? "ON (SIMULADOR)" : "ON (BENCH SIM)")
+                         : (isEs ? "OFF (SENSORES)" : "OFF (SENSORS)"),
+                     st.demoSimOn ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng,
+                     MICON_RPM,
+                     st.demoSimOn ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
+                     COLOR_CYAN);
+        break;
+      case SYS_IDX_VEH_SIM: {
+        const char *simNames[5] = {isEs ? "NORM (OK)" : "NORM (OK)",
+                                   isEs ? "LÍM. FRÍO" : "COLD LMT",
+                                   isEs ? "LÍM. AVISO" : "WARN LMT", "CRIT+DTC",
+                                   isEs ? "RUEDAS/FR." : "TIRE/BRK"};
+        const uint8_t sIdx = min((uint8_t)4, (uint8_t)st.vehSimPreset);
+        const bool normOk =
+            (st.vehSimPreset == VEH_SIM_NORM && !s_alarmDemoLoopOn);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     normOk ? COLOR_EMERALD_BG : COLOR_RED_BG,
+                     hudTr(STR_DBG_6, lang),
+                     s_alarmDemoLoopOn ? (isEs ? "BUCLE ALARMAS" : "ALARM LOOP")
+                                       : simNames[sIdx],
+                     normOk ? COLOR_EMERALD_BRIGHT : COLOR_RED, ng, MICON_WARN,
+                     normOk ? COLOR_EMERALD_BRIGHT : COLOR_RED,
+                     normOk ? COLOR_EMERALD : COLOR_RED);
+        break;
+      }
+      case SYS_IDX_AIDS_SIM: {
+        const char *aidStr =
+            st.chassisAidDemoOn
+                ? (isEs ? "CICLO AUTO" : "AUTO CYCLE")
+                : ((st.manualAbs && st.manualEsc && st.manualTc)
+                       ? (isEs ? "LOS 3 PARPAD." : "ALL 3 FLASH")
+                       : (st.manualAbs
+                              ? "ABS"
+                              : (st.manualEsc
+                                     ? "ESC"
+                                     : (st.manualTc ? "TC"
+                                                    : (isEs ? "SOLO AUTO"
+                                                            : "AUTO ONLY")))));
+        const bool act = (st.manualAbs || st.manualEsc || st.manualTc ||
+                          st.chassisAidDemoOn);
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     act ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
+                     hudTr(STR_DBG_7, lang), aidStr,
+                     act ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng, MICON_LEDS,
+                     act ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, COLOR_CYAN);
+        break;
+      }
+      case SYS_IDX_SWEEP_TEST:
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     hudTr(STR_DBG_0, lang),
+                     curStDef.type == TYPE_TRACK
+                         ? (isEs ? "ZONA FRENO 150m" : "150m BRAKE ZONE")
+                         : (isEs ? "BARRIDO LEDS RPM" : "SHIFT LIGHT SWEEP"),
+                     COLOR_CYAN, ng, MICON_RPM, COLOR_CYAN, COLOR_CYAN,
+                     dis != nullptr, dis);
+        break;
+      case SYS_IDX_LED_TEST:
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_CYAN_BG,
+                     hudTr(STR_DBG_A, lang),
+                     isEs ? "4s 23-LEDS GAMMA" : "4s 23-LED GAMMA", COLOR_CYAN,
+                     ng, MICON_LEDS, COLOR_CYAN, COLOR_CYAN, dis != nullptr,
+                     dis);
+        break;
+      case SYS_IDX_AUDIO_TEST:
+        drawAudioTestTile(bx, by, bw, bh, foc, dis);
+        break;
+      case SYS_IDX_DEBUG_BAR:
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE,
+                     st.debugHud ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
+                     isEs ? "BARRA DEBUG" : "HUD DEBUG STRIP",
+                     st.debugHud ? "ON (HUD BAR)" : "OFF",
+                     st.debugHud ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng,
+                     MICON_SLIDERS,
+                     st.debugHud ? COLOR_EMERALD_BRIGHT : COLOR_CYAN,
+                     COLOR_CYAN);
+        break;
+      case SYS_IDX_LAP_DEBUG:
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_AMBER_BG,
+                     isEs ? "DEBUG VUELTA" : "LIVE LAP DEBUG",
+                     isEs ? "BORDE · HDOP · SAT" : "EDGE · HDOP · SATS",
+                     COLOR_AMBER, ng, MICON_GAUGE, COLOR_AMBER, COLOR_AMBER);
+        break;
+      case SYS_IDX_SHOW_MODE:
+        drawMenuTile(bx, by, bw, bh, foc, COLOR_WHITE, COLOR_PURPLE_BG,
+                     isEs ? "MODO SHOW PISTA (TOUR 9 PANTALLAS)"
+                          : "TRACK SHOW MODE (9-SCREEN TOUR)",
+                     isEs ? "PROY. P# · AUTO-RIVAL · ADELANTAM. · PASA HUD"
+                          : "PROJ P# · AUTO-RIVAL · OVERTAKE · PASS HUD · REASSIGN",
+                     COLOR_PURPLE, ng, MICON_FLAG, COLOR_PURPLE,
+                     COLOR_EMERALD_BRIGHT);
+        break;
+      default:
+        break;
+      }
+    }
+  };
 
-      const char *chgVal =
-          st.chargeDisabled
-              ? (isEs ? "CARGA OFF (GUARD.)" : "CHG OFF (SAVED)")
-              : (st.maxChgOverride
-                     ? (isEs ? "¡2.5A MÁX FORZADO!" : "WARN: 2.5A MAX ON!")
-                     : ((st.vbusPresent && !st.battPresent)
-                            ? (isEs ? "SIN BAT (2.5A / OFF)"
-                                    : "NO BATT (2.5A / OFF)")
-                            : (st.isCharging
-                                   ? (isEs ? "1A OK (2.5A / OFF)"
-                                           : "1A OK (2.5A / OFF)")
-                                   : (isEs ? "BAT OK (2.5A / OFF)"
-                                           : "BATT OK (2.5A / OFF)"))));
-      const uint16_t chgBg =
-          st.chargeDisabled
-              ? COLOR_AMBER_BG
-              : (st.maxChgOverride ? COLOR_RED_BG : COLOR_EMERALD_BG);
-      const uint16_t chgCol =
-          st.chargeDisabled
-              ? COLOR_AMBER
-              : (st.maxChgOverride ? COLOR_RED : COLOR_EMERALD_BRIGHT);
-      drawMenuTile(10, 210, 286, 74, st.menuFocusIdx == SYS_IDX_BATT_CHG,
-                   COLOR_WHITE, chgBg,
-                   isEs ? "CARGA BATERÍA" : "BATTERY CHARGE", chgVal, chgCol,
-                   ng, MICON_PMU, chgCol, chgCol);
+  // 1. Render or reuse cached PSRAM scrollable surface (rebuilt ONLY when
+  //    content changes, NEVER while scrolling!)
+  auto drawRowAt = [&](const MenuRowDef &r, int sy) {
+    if (r.kind == MROW_SECTION) {
+      const char *hdr = isEs ? r.secEs : r.secEn;
+      const uint16_t ac = hudCol(r.secCol, ng);
+      canvas.fillRoundRect(MENU_CONTENT_X, sy + 5, 4, 16, 2, ac);
+      const HudAaFont &hf = hudPickFitFont(FONT_UI_SM, hdr, 280);
+      const int tw = hudTextWidth(hf, hdr);
+      hudDrawAaText(canvas, hf, hdr, MENU_CONTENT_X + 10,
+                    sy + (r.h - (int)hf.capHeight) / 2, ac, COLOR_BG, 0);
+      const int lineX = MENU_CONTENT_X + 18 + tw;
+      if (lineX < MENU_CONTENT_X + MENU_FULL_W) {
+        canvas.drawFastHLine(lineX, sy + r.h / 2,
+                             MENU_CONTENT_X + MENU_FULL_W - lineX,
+                             hudCol(COLOR_BORDER, ng));
+      }
+    } else if (r.kind == MROW_DRIVE_SESSION) {
+      drawDriveSessionBlock(sy);
+    } else if (r.kind == MROW_PAIR) {
+      if (r.leftItem >= 0) {
+        drawMenuItem(st.menuTab, r.leftItem, MENU_CONTENT_X, sy, MENU_HALF_W,
+                     r.h);
+      }
+      if (r.rightItem >= 0) {
+        drawMenuItem(st.menuTab, r.rightItem, MENU_RIGHT_X, sy, MENU_HALF_W,
+                     r.h);
+      }
+    } else if (r.kind == MROW_FULL || r.kind == MROW_SLIDER) {
+      if (r.leftItem >= 0) {
+        drawMenuItem(st.menuTab, r.leftItem, MENU_CONTENT_X, sy, MENU_FULL_W,
+                     r.h);
+      }
+    }
+  };
 
-      char dtcVal[32];
-      snprintf(dtcVal, sizeof(dtcVal), "DTC:%u W%u B%u P%u",
-               (unsigned)st.dtcCount, st.wdtResetCount, st.brownoutCount,
-               st.panicResetCount);
-      const bool hasFlt =
-          (st.dtcCount > 0 || st.wdtResetCount || st.brownoutCount ||
-           st.panicResetCount || st.pmicFaultCount);
-      drawMenuTile(304, 210, 286, 74, st.menuFocusIdx == SYS_IDX_CLEAR_FAULTS,
-                   COLOR_WHITE, hasFlt ? COLOR_RED_BG : COLOR_EMERALD_BG,
-                   isEs ? "BORRAR FALLOS" : "CLEAR FAULTS", dtcVal,
-                   hasFlt ? COLOR_RED : COLOR_EMERALD_BRIGHT, ng, MICON_TRASH,
-                   hasFlt ? COLOR_RED : COLOR_EMERALD_BRIGHT, COLOR_EMERALD);
-
-      drawMenuTile(
-          10, 290, 580, 74, st.menuFocusIdx == SYS_IDX_SLEEP, COLOR_WHITE,
-          s_sleepConfirmArmed ? COLOR_RED : COLOR_RED_BG,
-          hudTr(s_sleepConfirmArmed ? STR_CONFIRM_SLEEP : STR_SET_D_SLEEP,
-                lang),
-          hudTr(s_sleepConfirmArmed ? STR_TAP_AGAIN_SLEEP : STR_SLEEP_SUB,
-                lang),
-          s_sleepConfirmArmed ? COLOR_WHITE : COLOR_RED, ng, MICON_POWER,
-          s_sleepConfirmArmed ? COLOR_WHITE : COLOR_RED, COLOR_RED);
-    } else if (sysPage == 1) {
-      const char *p1Titles[8] = {
-          hudTr(STR_DBG_C, lang), hudTr(STR_DBG_D, lang),
-          hudTr(STR_DBG_1, lang), hudTr(STR_DBG_6, lang),
-          hudTr(STR_DBG_7, lang), hudTr(STR_DBG_9, lang),
-          hudTr(STR_DBG_0, lang), hudTr(STR_DBG_A, lang)};
-      char p1Vals[8][32];
-      if (s_touchCal.valid)
-        snprintf(p1Vals[0], 32, "CAL [%d..%d]", s_touchCal.xMin,
-                 s_touchCal.xMax);
-      else
-        snprintf(p1Vals[0], 32,
-                 isEs ? "DEFECTO (TOCA CAL)" : "DEFAULT (TAP TO CAL)");
-
-      if (s_lastRawTouchX >= 0)
-        snprintf(p1Vals[1], 32, "RAW:%d,%d", s_lastRawTouchX, s_lastRawTouchY);
-      else
-        snprintf(p1Vals[1], 32,
-                 s_touchCal.valid
-                     ? (isEs ? "RESTAURAR 600x450" : "RESTORE 600x450")
-                     : (isEs ? "FÁBRICA 600x450" : "FACTORY 600x450"));
-
-      snprintf(p1Vals[2], 32, "%s",
-               st.demoSimOn ? (isEs ? "ON (SIMULADOR)" : "ON (BENCH SIM)")
-                            : (isEs ? "OFF (SENSORES)" : "OFF (SENSORS)"));
-      snprintf(p1Vals[3], 32, "%s",
-               s_alarmDemoLoopOn ? (isEs ? "BUCLE ALARMAS" : "ALARM LOOP")
-                                 : simNames[sIdx]);
-      snprintf(p1Vals[4], 32, "%s", aidStr);
-      if (st.audioProbeDone && !st.audioOk)
-        snprintf(p1Vals[5], 32, "%s",
-                 isEs ? "SIN MIC · TEST" : "NO MIC · TEST");
-      else if (st.clapFlashActive)
-        snprintf(p1Vals[5], 32, "CLAP! %.0fdB", (double)st.micDbFs);
-      else if (st.audioOk)
-        snprintf(p1Vals[5], 32, "MIC OK · %.0fdB", (double)st.micDbFs);
-      else
-        snprintf(p1Vals[5], 32, "%s",
-                 isEs ? "TEST VOZ + MIC" : "TEST VOICE + MIC");
-      snprintf(p1Vals[6], 32,
-               dbgSt.type == TYPE_TRACK
-                   ? (isEs ? "ZONA FRENO 150m" : "150m BRAKE ZONE")
-                   : (isEs ? "BARRIDO LEDS RPM" : "SHIFT LIGHT SWEEP"));
-      snprintf(p1Vals[7], 32, isEs ? "4s 23-LEDS GAMMA" : "4s 23-LED GAMMA");
-
-      const MenuIconId p1Icons[8] = {
-          MICON_TOUCH,
-          MICON_TOUCH,
-          MICON_RPM,
-          MICON_WARN,
-          MICON_LEDS,
-          (st.audioProbeDone && !st.audioOk) ? MICON_AUDIO_MUTE : MICON_AUDIO,
-          MICON_RPM,
-          MICON_LEDS};
-      const uint16_t p1Bgs[8] = {
-          (uint16_t)(s_touchCal.valid ? COLOR_EMERALD_BG : COLOR_CYAN_BG),
-          (uint16_t)COLOR_CYAN_BG,
-          (uint16_t)(st.demoSimOn ? COLOR_EMERALD_BG : COLOR_CYAN_BG),
-          (uint16_t)((st.vehSimPreset == VEH_SIM_NORM && !s_alarmDemoLoopOn)
-                         ? COLOR_EMERALD_BG
-                         : COLOR_RED_BG),
-          (uint16_t)((st.manualAbs || st.manualEsc || st.manualTc ||
-                      st.chassisAidDemoOn)
-                         ? COLOR_EMERALD_BG
-                         : COLOR_CYAN_BG),
-          (uint16_t)((st.audioProbeDone && !st.audioOk)
-                         ? COLOR_RED_BG
-                         : (st.clapFlashActive ? COLOR_PURPLE_BG
-                                               : COLOR_EMERALD_BG)),
-          (uint16_t)COLOR_CYAN_BG,
-          (uint16_t)COLOR_CYAN_BG};
-      for (int k = 0; k < 8; k++) {
-        int idx = 7 + k;
-        int row = k / 2, col = k % 2;
-        bool focus = (st.menuFocusIdx == idx);
-        uint16_t valCol =
-            (p1Bgs[k] == COLOR_RED_BG)
-                ? COLOR_RED
-                : ((p1Bgs[k] == COLOR_PURPLE_BG)
-                       ? COLOR_PURPLE
-                       : ((p1Bgs[k] == COLOR_EMERALD_BG) ? COLOR_EMERALD_BRIGHT
-                                                         : COLOR_CYAN));
-        int bx = 10 + col * 294;
-        int by = 50 + row * 80;
-        const char *p1Dis = hudSettingDisabledReason(st, TAB_SYSTEM, idx);
-        drawMenuTile(bx, by, 286, 74, focus, COLOR_WHITE, p1Bgs[k], p1Titles[k],
-                     p1Vals[k], valCol, ng, p1Icons[k], valCol, valCol,
-                     p1Dis != nullptr, p1Dis);
-        if (idx == SYS_IDX_AUDIO_TEST) {
-          const int vx = bx + 56;
-          const int vy = by + 64;
-          const int vw = 216;
-          canvas.fillRoundRect(vx, vy, vw, 5, 2, hudCol(COLOR_BG, ng));
-          if (st.audioOk) {
-            float norm = constrain((st.micDbFs + 60.0f) / 56.0f, 0.0f, 1.0f);
-            int fw = (int)lroundf((float)(vw - 2) * norm);
-            if (fw > 0) {
-              uint16_t barCol =
-                  st.clapFlashActive
-                      ? COLOR_PURPLE
-                      : ((st.micDbFs > -12.0f)
-                             ? COLOR_RED
-                             : ((st.micDbFs > -24.0f) ? COLOR_AMBER
-                                                      : COLOR_EMERALD_BRIGHT));
-              canvas.fillRoundRect(vx + 1, vy + 1, fw, 3, 1,
-                                   hudCol(barCol, ng));
-            }
-          }
+  const uint32_t cHash = calcMenuContentHash(st);
+  const bool haveSurf =
+      ensureMenuSurfBuf((uint16_t)max<int16_t>(1, lay.contentHeight));
+  if (haveSurf) {
+    const bool needRebuild =
+        (!s_menuSurf.valid || s_menuSurf.tab != st.menuTab ||
+         s_menuSurf.contentH != (uint16_t)lay.contentHeight ||
+         s_menuSurf.contentHash != cHash);
+    if (needRebuild) {
+      // Render entire tab content ONCE into PSRAM surface in 450px bands
+      const uint16_t *cBuf = (const uint16_t *)canvas.getBuffer();
+      for (int bandY = 0; bandY < lay.contentHeight; bandY += SCREEN_HEIGHT) {
+        const int bandH = min<int>(SCREEN_HEIGHT, lay.contentHeight - bandY);
+        canvas.setClipRect(0, 0, SCREEN_WIDTH, bandH);
+        canvas.fillRect(0, 0, SCREEN_WIDTH, bandH, COLOR_BG);
+        for (uint8_t i = 0; i < lay.rowCount; i++) {
+          const MenuRowDef &r = lay.rows[i];
+          const int sy = (int)r.y - bandY;
+          if (sy + (int)r.h <= 0 || sy >= bandH)
+            continue;
+          drawRowAt(r, sy);
+        }
+        canvas.clearClipRect();
+        if (cBuf) {
+          memcpy(s_menuSurf.buf + (size_t)bandY * SCREEN_WIDTH, cBuf,
+                 (size_t)bandH * SCREEN_WIDTH * sizeof(uint16_t));
         }
       }
-    } else if (sysPage == 2) {
-      // Page 2: HD107S Current Cap Slider | Ignition Auto-Sleep | SY6970 VREG |
-      // SY6970 BAT_COMP | SY6970 Max Fast-Charge
-      const uint8_t capPct =
-          constrain(g_granularCfg.ledHwCapPct, (uint8_t)30, (uint8_t)100);
-      char capTxt[20];
-      snprintf(capTxt, sizeof(capTxt), "%u%%", (unsigned)capPct);
-      const uint8_t capBarPct =
-          (uint8_t)constrain(((int)capPct - 30) * 100 / 70, 0, 100);
-      const uint16_t capCol =
-          (capPct > 75) ? COLOR_AMBER : COLOR_EMERALD_BRIGHT;
-      const uint16_t capBg = (capPct > 75) ? COLOR_AMBER_BG : COLOR_EMERALD_BG;
-      drawSetupSliderRow(50, st.menuFocusIdx == SYS_IDX_LED_HW_CAP,
-                         isEs ? "LÍMITE CORRIENTE LED" : "HD107S CURRENT CAP",
-                         capTxt, capBarPct, capCol, capBg, MICON_LEDS);
-
-      char ignVal[16];
-      const bool ignOn = (g_granularCfg.ignSleepDelaySec > 0);
-      if (!ignOn)
-        snprintf(ignVal, sizeof(ignVal), "OFF");
-      else
-        snprintf(ignVal, sizeof(ignVal), "%u s",
-                 (unsigned)g_granularCfg.ignSleepDelaySec);
-      drawMenuTile(10, 130, 286, 74, st.menuFocusIdx == SYS_IDX_IGN_SLEEP,
-                   COLOR_WHITE, ignOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
-                   isEs ? "REPOSO CONTACTO" : "IGN AUTO-SLEEP", ignVal,
-                   ignOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_POWER,
-                   ignOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD);
-
-      const bool vr410 = g_granularCfg.pmicVreg410;
-      drawMenuTile(304, 130, 286, 74, st.menuFocusIdx == SYS_IDX_PMIC_VREG,
-                   COLOR_WHITE, vr410 ? COLOR_CYAN_BG : COLOR_EMERALD_BG,
-                   isEs ? "VOLTAJE CARGA" : "SY6970 VREG",
-                   vr410 ? "4.10 V (LONG LIFE)" : "4.20 V (100%)",
-                   vr410 ? COLOR_CYAN : COLOR_EMERALD_BRIGHT, ng, MICON_PMU,
-                   vr410 ? COLOR_CYAN : COLOR_EMERALD_BRIGHT, COLOR_CYAN);
-
-      char compVal[16];
-      snprintf(compVal, sizeof(compVal), "%u mOhm",
-               (unsigned)g_granularCfg.pmicBatCompMohm);
-      drawMenuTile(10, 210, 286, 74, st.menuFocusIdx == SYS_IDX_PMIC_COMP,
-                   COLOR_WHITE, COLOR_CYAN_BG,
-                   isEs ? "COMP. IR SY6970" : "SY6970 BAT COMP", compVal,
-                   COLOR_CYAN, ng, MICON_PMU, COLOR_CYAN, COLOR_CYAN);
-
-      char chgMaVal[20];
-      snprintf(chgMaVal, sizeof(chgMaVal), "%u mA",
-               (unsigned)g_granularCfg.pmicMaxChgMa);
-      const bool highChg = (g_granularCfg.pmicMaxChgMa > 1024U);
-      drawMenuTile(304, 210, 286, 74, st.menuFocusIdx == SYS_IDX_PMIC_MAX_CHG,
-                   COLOR_WHITE, highChg ? COLOR_AMBER_BG : COLOR_EMERALD_BG,
-                   isEs ? "CARGA MÁX SY6970" : "SY6970 MAX CHG", chgMaVal,
-                   highChg ? COLOR_AMBER : COLOR_EMERALD_BRIGHT, ng, MICON_PMU,
-                   highChg ? COLOR_AMBER : COLOR_EMERALD_BRIGHT, COLOR_EMERALD);
-    } else {
-      // Page 3: GNSS Driving MINELEV | MINCNO | SBAS | EKF gnssLagMs
-      const char *elevDis =
-          hudSettingDisabledReason(st, TAB_SYSTEM, SYS_IDX_GNSS_ELEV);
-      char elevVal[16];
-      snprintf(elevVal, sizeof(elevVal), "%u deg",
-               (unsigned)g_granularCfg.gnssMinElevDeg);
-      drawMenuTile(10, 50, 286, 74, st.menuFocusIdx == SYS_IDX_GNSS_ELEV,
-                   COLOR_WHITE, COLOR_CYAN_BG,
-                   isEs ? "ELEV. MÍN GNSS" : "GNSS MIN ELEV", elevVal,
-                   COLOR_CYAN, ng, MICON_GNSS, COLOR_CYAN, COLOR_CYAN,
-                   elevDis != nullptr, elevDis);
-
-      const char *cnoDis =
-          hudSettingDisabledReason(st, TAB_SYSTEM, SYS_IDX_GNSS_CNO);
-      char cnoVal[20];
-      snprintf(cnoVal, sizeof(cnoVal), "%u dB-Hz",
-               (unsigned)g_granularCfg.gnssMinCnoDb);
-      drawMenuTile(304, 50, 286, 74, st.menuFocusIdx == SYS_IDX_GNSS_CNO,
-                   COLOR_WHITE, COLOR_CYAN_BG,
-                   isEs ? "C/N0 MÍN GNSS" : "GNSS MIN C/N0", cnoVal, COLOR_CYAN,
-                   ng, MICON_GNSS, COLOR_CYAN, COLOR_CYAN, cnoDis != nullptr,
-                   cnoDis);
-
-      const char *sbasDis =
-          hudSettingDisabledReason(st, TAB_SYSTEM, SYS_IDX_GNSS_SBAS);
-      const bool sbasOn = g_granularCfg.gnssSbasOn;
-      drawMenuTile(10, 130, 286, 74, st.menuFocusIdx == SYS_IDX_GNSS_SBAS,
-                   COLOR_WHITE, sbasOn ? COLOR_EMERALD_BG : COLOR_AMBER_BG,
-                   "GNSS SBAS", sbasOn ? "ON (EGNOS/WAAS)" : "OFF",
-                   sbasOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, ng, MICON_GNSS,
-                   sbasOn ? COLOR_EMERALD_BRIGHT : COLOR_AMBER, COLOR_EMERALD,
-                   sbasDis != nullptr, sbasDis);
-
-      char lagVal[20];
-      const bool lagAuto = (g_granularCfg.ekfGnssLagMs == 0);
-      if (lagAuto) {
-        snprintf(lagVal, sizeof(lagVal), "AUTO (55-92ms)");
-      } else {
-        snprintf(lagVal, sizeof(lagVal), "%u ms",
-                 (unsigned)g_granularCfg.ekfGnssLagMs);
-      }
-      drawMenuTile(304, 130, 286, 74, st.menuFocusIdx == SYS_IDX_EKF_LAG,
-                   COLOR_WHITE, lagAuto ? COLOR_EMERALD_BG : COLOR_CYAN_BG,
-                   "EKF GNSS LAG", lagVal,
-                   lagAuto ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, ng, MICON_IMU,
-                   lagAuto ? COLOR_EMERALD_BRIGHT : COLOR_CYAN, COLOR_CYAN);
+      s_menuSurf.valid = true;
+      s_menuSurf.tab = st.menuTab;
+      s_menuSurf.contentH = (uint16_t)lay.contentHeight;
+      s_menuSurf.contentHash = cHash;
     }
-    drawMenuPageBar(sysPage, 4);
+    blitMenuScrollViewport((uint16_t *)canvas.getBuffer(), lay, scrollPx, maxS,
+                           ng);
+  } else {
+    // Fallback if PSRAM is exhausted: clipped direct render
+    canvas.setClipRect(0, viewTop, SCREEN_WIDTH, viewH);
+    for (uint8_t i = 0; i < lay.rowCount; i++) {
+      const MenuRowDef &r = lay.rows[i];
+      const int sy = (int)viewTop + (int)r.y - (int)scrollPx;
+      if (sy + (int)r.h < (int)viewTop || sy > (int)viewBot)
+        continue;
+      drawRowAt(r, sy);
+    }
+    canvas.clearClipRect();
+    if (maxS > 2.0f) {
+      const int trkY = viewTop + 4;
+      const int trkH = viewH - 8;
+      canvas.fillRoundRect(MENU_SCROLLBAR_X, trkY, 4, trkH, 2,
+                           hudCol(PAL_SURFACE, ng));
+      const float visFrac =
+          constrain((float)viewH / (float)max<int16_t>(1, lay.contentHeight),
+                    0.14f, 1.0f);
+      const int thumbH = max(22, (int)lroundf((float)trkH * visFrac));
+      const float prog = constrain(scrollY / maxS, 0.0f, 1.0f);
+      const int thumbY = trkY + (int)lroundf((float)(trkH - thumbH) * prog);
+      const uint16_t thumbCol =
+          hudCol((s_menuScroll.dragging || fabsf(s_menuScroll.velY) > 15.0f)
+                     ? COLOR_CYAN
+                     : COLOR_GRAY,
+                 ng);
+      canvas.fillRoundRect(MENU_SCROLLBAR_X, thumbY, 4, thumbH, 2, thumbCol);
+    }
   }
+
+  // 2. Fixed Top Tab Bar (y=0..42)
+  canvas.fillRect(0, 0, SCREEN_WIDTH, MENU_SEC_BAR_Y - 1, COLOR_BG);
+  const char *tabs[4] = {isEs ? "MODOS" : "DRIVE", isEs ? "COCHE" : "CAR",
+                         isEs ? "PANT." : "HUD", isEs ? "SIST." : "SYSTEM"};
+  const MenuIconId tabIcons[4] = {MICON_FLAG, MICON_GAUGE, MICON_SLIDERS,
+                                  MICON_GEAR};
+  for (int t = 0; t < 4; t++) {
+    const bool act = ((int)st.menuTab == t);
+    const uint16_t tBg = hudCol(act ? COLOR_AMBER : COLOR_PANEL, ng);
+    const uint16_t tFg = act ? COLOR_BG : hudCol(COLOR_GRAY, ng);
+    const int tx0 = t * 128;
+    canvas.fillRect(tx0, 0, 126, MENU_TAB_BAR_H, tBg);
+    drawMenuIcon(canvas, tabIcons[t], tx0 + 15, 21, 7, tFg, tBg);
+    const HudAaFont &tf = hudPickFitFont(FONT_UI_MD, tabs[t], 92);
+    hudDrawAaText(canvas, tf, tabs[t], tx0 + 75,
+                  (MENU_TAB_BAR_H - tf.capHeight) / 2, tFg, tBg, 1);
+  }
+  const uint16_t exBg = hudCol(COLOR_RED, ng);
+  const char *exLbl = hudTr(STR_EXIT, lang);
+  canvas.fillRect(512, 0, 88, MENU_TAB_BAR_H, exBg);
+  const uint16_t exFg = hudCol(COLOR_WHITE, ng);
+  canvas.drawLine(520, 15, 530, 25, exFg);
+  canvas.drawLine(521, 15, 531, 25, exFg);
+  canvas.drawLine(520, 25, 530, 15, exFg);
+  canvas.drawLine(521, 25, 531, 15, exFg);
+  hudDrawAaText(canvas, hudPickFitFont(FONT_UI_LG, exLbl, 56), exLbl, 563,
+                (MENU_TAB_BAR_H - FONT_UI_LG.capHeight) / 2, exFg, exBg, 1);
+  canvas.drawFastHLine(0, 43, SCREEN_WIDTH, hudCol(COLOR_BORDER, ng));
+
+  // 3. Slim Quick-Jump & Scroll-Spy Section Pill Bar (y=45..73)
+  const uint8_t actSec = menuActiveSectionIdx(lay, scrollY);
+  drawMenuSectionPillBar(st, lay, actSec, ng);
+
+  // 4. Pinned Bottom Car Profile Switcher for CAR tab (y=376..428)
+  if (st.menuTab == TAB_VEHICLE) {
+    canvas.fillRect(0, MENU_VIEW_BOT_CAR + 1, SCREEN_WIDTH,
+                    430 - (MENU_VIEW_BOT_CAR + 1), COLOR_BG);
+    canvas.drawFastHLine(0, MENU_VIEW_BOT_CAR + 1, SCREEN_WIDTH,
+                         hudCol(COLOR_BORDER, ng));
+    const int by = 377, bh = 50;
+    const int cw = 188, cGap = 8;
+    for (uint8_t ci = 0; ci < CAR_PROFILE_COUNT; ci++) {
+      const int cx = 10 + (int)ci * (cw + cGap);
+      const bool isAct = (s_activeCarProfile == ci);
+      const bool slotEv =
+          isAct ? st.evMode
+                : (s_carProfiles[ci].valid ? s_carProfiles[ci].evMode
+                                           : (ci == 1));
+      const uint16_t cBg = hudCol(
+          isAct ? (slotEv ? COLOR_EMERALD_BG : COLOR_CYAN_BG) : COLOR_PANEL,
+          ng);
+      const uint16_t cBrd = hudCol(
+          isAct ? (slotEv ? COLOR_EMERALD_BRIGHT : COLOR_CYAN) : COLOR_BORDER,
+          ng);
+      const uint16_t cFg = hudCol(
+          isAct ? (slotEv ? COLOR_EMERALD_BRIGHT : COLOR_WHITE) : COLOR_GRAY,
+          ng);
+      canvas.fillRoundRect(cx, by, cw, bh, 8, cBg);
+      canvas.drawRoundRect(cx, by, cw, bh, 8, cBrd);
+      if (isAct) {
+        canvas.drawRoundRect(cx + 1, by + 1, cw - 2, bh - 2, 7, cBrd);
+      }
+      char cLbl[16];
+      snprintf(cLbl, sizeof(cLbl), "%s %u", isEs ? "COCHE" : "CAR",
+               (unsigned)(ci + 1U));
+      const char *cSub = slotEv ? "EV" : "ICE";
+      hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, cLbl, cw - 12), cLbl,
+                    cx + cw / 2, by + 7, cFg, cBg, 1);
+      hudDrawAaText(canvas, FONT_UI_SM, cSub, cx + cw / 2, by + 31,
+                    hudCol(isAct ? COLOR_AMBER : PAL_MUTED, ng), cBg, 1);
+    }
+  }
+
+  // 5. Fixed Bottom Status Strip (y=431..449)
+  canvas.drawFastHLine(0, 430, SCREEN_WIDTH, hudCol(COLOR_BORDER, ng));
+  drawHudStatusStrip(st, 431, 19, COLOR_BG);
+
+  s_menuSurf.lastSecIdx = actSec;
+  s_menuSurf.lastBlitScrollPx = scrollPx;
+  s_menuSurf.chromeSynced = true;
 }
 
 struct HudDisplayNote {
@@ -14244,7 +16238,7 @@ static void resolveHoldPreview(const HUDState &hs, const char *&outTitle,
       outTitle = hudTr(STR_HOLD_PREV_ITEM, lang);
       outAccent = COLOR_EMERALD;
     } else if (hs.activeHoldBtn == 1) {
-      if (hs.menuTab == TAB_STAGES) {
+      if (hs.menuTab == TAB_STAGES && hs.menuFocusIdx < STAGE_COUNT) {
         outTitle = hudTr(STR_HOLD_LOAD_STAGE, lang);
         outAccent = COLOR_AMBER;
       } else if (hs.menuTab == TAB_SYSTEM && hs.menuFocusIdx == SYS_IDX_SLEEP) {
@@ -14253,7 +16247,8 @@ static void resolveHoldPreview(const HUDState &hs, const char *&outTitle,
       } else if (hs.menuTab == TAB_HUD && hs.menuFocusIdx == HUD_IDX_VOLUME) {
         outTitle = hudTr(STR_HOLD_CYCLE_VOL, lang);
         outAccent = COLOR_CYAN;
-      } else if (hs.menuTab == TAB_VEHICLE || hs.menuTab == TAB_HUD) {
+      } else if (hs.menuTab == TAB_STAGES || hs.menuTab == TAB_VEHICLE ||
+                 hs.menuTab == TAB_HUD) {
         outTitle = hudTr(STR_HOLD_APPLY_SET, lang);
         outAccent = COLOR_AMBER;
       } else {
@@ -15901,11 +17896,9 @@ static void renderPitStintLapsTable(const HUDState &st) {
     char bStr[16];
     hud_pure::formatLapTimeMs(bestSec, bStr, sizeof(bStr));
     snprintf(sumBuf, sizeof(sumBuf),
-             isEs ? "VTAS %u (%u OK) · MEJ %s [%s] · %.0f %s"
-                  : "LAPS %u (%u OK) · BEST %s [%s] · %.0f %s",
-             (unsigned)snapCount, (unsigned)validCnt, bStr, bestTag,
-             (double)fmtSpeed(maxSpd, st.unitsImperial),
-             speedUnitStr(st.unitsImperial));
+             isEs ? "VTAS %u (%u OK) · MEJ %s [%s] · TOCA=CAMBIAR PILOTO"
+                  : "LAPS %u (%u OK) · BEST %s [%s] · TAP ROW=REASSIGN",
+             (unsigned)snapCount, (unsigned)validCnt, bStr, bestTag);
   } else {
     snprintf(sumBuf, sizeof(sumBuf),
              isEs ? "VTAS %u · ESPERANDO VUELTAS COMPLETADAS"
@@ -15986,7 +17979,13 @@ static void renderPitStintLapsTable(const HUDState &st) {
 
       const int tyMid = ry + (42 - (int)FONT_UI_MD.capHeight) / 2;
       hudDrawAaText(canvas, FONT_UI_MD, lNum, 16, tyMid, cyn, rowBg, 0);
-      hudDrawAaText(canvas, FONT_UI_MD, r.driverTag, 60, tyMid, wht, rowBg, 0);
+      const uint16_t drvSigCol =
+          hudCol(hud_pure::driverSignatureColor565(r.driverIdx), ng);
+      const uint16_t drvTxtCol = hud_pure::driverSignatureText565(r.driverIdx);
+      canvas.fillRoundRect(56, ry + 8, 48, 26, 4, drvSigCol);
+      hudDrawAaText(canvas, FONT_UI_SUB, r.driverTag, 80,
+                    ry + 8 + (26 - (int)FONT_UI_SUB.capHeight) / 2, drvTxtCol,
+                    drvSigCol, 1);
       hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, tStr, 96), tStr, 112,
                     tyMid, timeCol, rowBg, 0);
       hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, dStr, 76), dStr, 214,
@@ -16356,9 +18355,16 @@ static void renderPitOverlay(const HUDState &st) {
                         pBg, 1);
 
           char drvLbl[28];
-          snprintf(drvLbl, sizeof(drvLbl), "[%s] %s", rd.tag, rd.name);
-          hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, drvLbl, 210), drvLbl,
-                        64, ry + 10, hudCol(COLOR_WHITE, ng), rBg, 0);
+          snprintf(drvLbl, sizeof(drvLbl), "%s", rd.name);
+          const uint16_t dSigCol =
+              hudCol(hud_pure::driverSignatureColor565(dIdx), ng);
+          const uint16_t dSigTxt = hud_pure::driverSignatureText565(dIdx);
+          canvas.fillRoundRect(62, ry + 6, 48, 26, 4, dSigCol);
+          hudDrawAaText(canvas, FONT_UI_SUB, rd.tag, 86,
+                        ry + 6 + (26 - (int)FONT_UI_SUB.capHeight) / 2,
+                        dSigTxt, dSigCol, 1);
+          hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, drvLbl, 168), drvLbl,
+                        118, ry + 10, hudCol(COLOR_WHITE, ng), rBg, 0);
 
           char lapCntTxt[16], tStr[16], gapStr[36];
           snprintf(lapCntTxt, sizeof(lapCntTxt), "%u%s", (unsigned)rd.validLaps,
@@ -16380,20 +18386,38 @@ static void renderPitOverlay(const HUDState &st) {
         }
       }
 
-      // Split Footer (y=382..440): DELTA TARGET toggle (left) + NEXT DRIVER
-      // (right)
+      // Split Footer (y=382..440): 3-Way DELTA TARGET toggle (left) + NEXT
+      // DRIVER (right)
+      const uint8_t dtMode1 = st.deltaTargetMode;
       uint16_t dBg = hudCol(
-          st.friendsChaseLeader ? COLOR_PURPLE_BG : COLOR_EMERALD_BG, ng);
-      uint16_t dBrd =
-          hudCol(st.friendsChaseLeader ? COLOR_PURPLE : COLOR_EMERALD, ng);
+          dtMode1 == (uint8_t)hud_pure::DELTA_TGT_LEADER
+              ? COLOR_PURPLE_BG
+              : (dtMode1 == (uint8_t)hud_pure::DELTA_TGT_AUTO_RIVAL
+                     ? COLOR_CYAN_BG
+                     : COLOR_EMERALD_BG),
+          ng);
+      uint16_t dBrd = hudCol(
+          dtMode1 == (uint8_t)hud_pure::DELTA_TGT_LEADER
+              ? COLOR_PURPLE
+              : (dtMode1 == (uint8_t)hud_pure::DELTA_TGT_AUTO_RIVAL
+                     ? COLOR_CYAN
+                     : COLOR_EMERALD),
+          ng);
       canvas.fillRoundRect(12, 382, 282, 54, 8, dBg);
       canvas.drawRoundRect(12, 382, 282, 54, 8, dBrd);
       char dBtnTxt[36];
-      snprintf(dBtnTxt, sizeof(dBtnTxt),
-               st.friendsChaseLeader
-                   ? (isEs ? "DELTA: VS P1 [%s]" : "DELTA: VS P1 [%s]")
-                   : (isEs ? "DELTA: SU MEJOR" : "DELTA: VS OWN PB"),
-               st.track.overallBestTag);
+      if (dtMode1 == (uint8_t)hud_pure::DELTA_TGT_LEADER) {
+        snprintf(dBtnTxt, sizeof(dBtnTxt),
+                 isEs ? "DELTA: VS P1 [%s]" : "DELTA: VS P1 [%s]",
+                 st.track.overallBestTag);
+      } else if (dtMode1 == (uint8_t)hud_pure::DELTA_TGT_AUTO_RIVAL) {
+        snprintf(dBtnTxt, sizeof(dBtnTxt),
+                 isEs ? "DELTA: RIVAL [%s]" : "DELTA: RIVAL [%s]",
+                 st.track.activeRivalTag);
+      } else {
+        snprintf(dBtnTxt, sizeof(dBtnTxt),
+                 isEs ? "DELTA: SU MEJOR" : "DELTA: OWN PB");
+      }
       const HudAaFont &df = hudPickFitFont(FONT_UI_MD, dBtnTxt, 264);
       hudDrawAaText(canvas, df, dBtnTxt, 153, 382 + (54 - df.capHeight) / 2,
                     dBrd, dBg, 1);
@@ -16423,27 +18447,29 @@ static void renderPitOverlay(const HUDState &st) {
           hud_pure::stepCreatedDriver(created, createdCnt, actIdx, +1);
       const DriverProfile &nextDrv = st.drivers[nextIdx % MAX_DRIVER_PROFILES];
 
-      // Full-screen tappable active driver card (y=46..374)
-      const uint16_t cardBg = hudCol(COLOR_EMERALD_BG, ng);
-      const uint16_t cardBrd = hudCol(COLOR_EMERALD_BRIGHT, ng);
+      // Full-screen tappable active driver card (y=46..374) with signature
+      // color border + tag badge so everyone immediately knows who's driving!
+      const uint16_t sigCol =
+          hudCol(hud_pure::driverSignatureColor565(actIdx), ng);
+      const uint16_t sigTxt = hud_pure::driverSignatureText565(actIdx);
+      const uint16_t cardBg = hudCol(COLOR_PANEL, ng);
       canvas.fillRoundRect(10, 46, 580, 328, 12, cardBg);
-      canvas.drawRoundRect(10, 46, 580, 328, 12, cardBrd);
-      canvas.drawRoundRect(11, 47, 578, 326, 11, cardBrd);
+      canvas.drawRoundRect(10, 46, 580, 328, 12, sigCol);
+      canvas.drawRoundRect(11, 47, 578, 326, 11, sigCol);
 
       // Top metadata strip: [TAG] pill + 1/N index (left), active best/laps
       // (right)
-      const uint16_t tagBg = hudCol(COLOR_EMERALD, ng);
-      canvas.fillRoundRect(24, 58, 72, 30, 6, tagBg);
+      canvas.fillRoundRect(24, 58, 72, 30, 6, sigCol);
       hudDrawAaText(canvas, FONT_UI_MD, curDrv.tag, 60,
-                    58 + (30 - (int)FONT_UI_MD.capHeight) / 2, COLOR_BG, tagBg,
+                    58 + (30 - (int)FONT_UI_MD.capHeight) / 2, sigTxt, sigCol,
                     1);
 
       char idxBuf[28];
       snprintf(idxBuf, sizeof(idxBuf), "%s %u/%u", isEs ? "PILOTO" : "DRIVER",
                (unsigned)(curPos + 1U), (unsigned)createdCnt);
       hudDrawAaText(canvas, FONT_UI_MD, idxBuf, 108,
-                    58 + (30 - (int)FONT_UI_MD.capHeight) / 2,
-                    hudCol(COLOR_EMERALD_BRIGHT, ng), cardBg, 0);
+                    58 + (30 - (int)FONT_UI_MD.capHeight) / 2, sigCol, cardBg,
+                    0);
 
       char rStatBuf[36], bStr[16];
       if (curDrv.bestLapSec > 0.1f) {
@@ -16511,20 +18537,38 @@ static void renderPitOverlay(const HUDState &st) {
                       hudCol(COLOR_GRAY, ng), nxtBg, 1);
       }
 
-      // Footer bar (y=382..436): DELTA TARGET (left) + STANDINGS & UNLOCK HINT
-      // (right)
+      // Footer bar (y=382..436): 3-Way DELTA TARGET (left) + STANDINGS &
+      // UNLOCK HINT (right)
+      const uint8_t dtMode0 = st.deltaTargetMode;
       uint16_t dBg = hudCol(
-          st.friendsChaseLeader ? COLOR_PURPLE_BG : COLOR_EMERALD_BG, ng);
-      uint16_t dBrd =
-          hudCol(st.friendsChaseLeader ? COLOR_PURPLE : COLOR_EMERALD, ng);
+          dtMode0 == (uint8_t)hud_pure::DELTA_TGT_LEADER
+              ? COLOR_PURPLE_BG
+              : (dtMode0 == (uint8_t)hud_pure::DELTA_TGT_AUTO_RIVAL
+                     ? COLOR_CYAN_BG
+                     : COLOR_EMERALD_BG),
+          ng);
+      uint16_t dBrd = hudCol(
+          dtMode0 == (uint8_t)hud_pure::DELTA_TGT_LEADER
+              ? COLOR_PURPLE
+              : (dtMode0 == (uint8_t)hud_pure::DELTA_TGT_AUTO_RIVAL
+                     ? COLOR_CYAN
+                     : COLOR_EMERALD),
+          ng);
       canvas.fillRoundRect(12, 382, 282, 54, 8, dBg);
       canvas.drawRoundRect(12, 382, 282, 54, 8, dBrd);
       char dBtnTxt[36];
-      snprintf(dBtnTxt, sizeof(dBtnTxt),
-               st.friendsChaseLeader
-                   ? (isEs ? "DELTA: VS P1 [%s]" : "DELTA: VS P1 [%s]")
-                   : (isEs ? "DELTA: SU MEJOR" : "DELTA: VS OWN PB"),
-               st.track.overallBestTag);
+      if (dtMode0 == (uint8_t)hud_pure::DELTA_TGT_LEADER) {
+        snprintf(dBtnTxt, sizeof(dBtnTxt),
+                 isEs ? "DELTA: VS P1 [%s]" : "DELTA: VS P1 [%s]",
+                 st.track.overallBestTag);
+      } else if (dtMode0 == (uint8_t)hud_pure::DELTA_TGT_AUTO_RIVAL) {
+        snprintf(dBtnTxt, sizeof(dBtnTxt),
+                 isEs ? "DELTA: RIVAL [%s]" : "DELTA: RIVAL [%s]",
+                 st.track.activeRivalTag);
+      } else {
+        snprintf(dBtnTxt, sizeof(dBtnTxt),
+                 isEs ? "DELTA: SU MEJOR" : "DELTA: OWN PB");
+      }
       const HudAaFont &df = hudPickFitFont(FONT_UI_MD, dBtnTxt, 264);
       hudDrawAaText(canvas, df, dBtnTxt, 153, 382 + (54 - df.capHeight) / 2,
                     dBrd, dBg, 1);
@@ -16574,19 +18618,22 @@ static void renderPitOverlay(const HUDState &st) {
         bool isAct = (i == (int)st.activeDriverIdx);
         bool isFoc = (i == st.pitFocusIdx);
         const DriverProfile &d = st.drivers[i];
-        uint16_t dBg = hudCol(isAct ? COLOR_EMERALD_BG
+        const uint16_t drvSig =
+            hudCol(hud_pure::driverSignatureColor565((uint8_t)i), ng);
+        const uint16_t drvTxt =
+            hud_pure::driverSignatureText565((uint8_t)i);
+        uint16_t dBg = hudCol(isAct ? COLOR_PANEL_ALT
                                     : (isFoc ? COLOR_CYAN_BG : COLOR_PANEL),
                               ng);
         canvas.fillRoundRect(bx, by, 286, 52, 7, dBg);
         canvas.drawRoundRect(bx, by, 286, 52, 7,
-                             hudCol(isAct ? COLOR_EMERALD_BRIGHT
-                                          : (isFoc ? COLOR_CYAN : COLOR_BORDER),
-                                    ng));
+                             isAct ? drvSig
+                                   : hudCol(isFoc ? COLOR_CYAN : COLOR_BORDER,
+                                            ng));
 
-        uint16_t tagBg = hudCol(isAct ? COLOR_EMERALD : COLOR_DARK_GRAY, ng);
-        canvas.fillRoundRect(bx + 8, by + 6, 54, 22, 5, tagBg);
-        hudDrawAaText(canvas, FONT_UI_SM, d.tag, bx + 35, by + 11,
-                      isAct ? COLOR_BG : COLOR_WHITE, tagBg, 1);
+        canvas.fillRoundRect(bx + 8, by + 6, 54, 22, 5, drvSig);
+        hudDrawAaText(canvas, FONT_UI_SM, d.tag, bx + 35, by + 11, drvTxt,
+                      drvSig, 1);
 
         hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, d.name, 206), d.name,
                       bx + 70, by + 8, hudCol(COLOR_WHITE, ng), dBg, 0);
@@ -16648,16 +18695,19 @@ static void renderPitOverlay(const HUDState &st) {
     RecceEngine &re = RecceEngine::instance();
     const uint8_t flt = (st.pitTrackFilter <= 6) ? st.pitTrackFilter : 0;
     const bool isRecceSub = (flt == 6);
+    const bool inTrackGroup = (!isRecceSub && s_pitOpenTrackGroup[0] != '\0');
     const uint8_t nFlt =
-        isRecceSub ? hudStageBrowserCount() : tm.filteredTrackCount(flt);
+        isRecceSub ? hudStageBrowserCount()
+                   : (inTrackGroup
+                          ? tm.groupLayoutCount(flt, s_pitOpenTrackGroup)
+                          : tm.groupedBrowserCount(flt));
     const int totalPages = max(1, (int)((nFlt + 5) / 6));
     const int curPage =
         (nFlt > 0) ? constrain((int)st.pitFocusIdx / 6, 0, totalPages - 1) : 0;
 
     // 2-Row Large Category Filter Buttons (y=44..130):
     // Row 1 (y=44..84, 138x40): ALL | ESP | FIA | IMSA  (Closed Loops)
-    // Row 2 (y=90..130, 186x40): WEC | CUSTOM | STAGES  (Open-Loop Stages +
-    // Recce)
+    // Row 2 (y=90..130, 186x40): WEC | CUSTOM | STAGES  (or Group Back Banner)
     const char *fLbls[7] = {hudTr(STR_PIT_FLT_ALL, lang),
                             hudTr(STR_PIT_FLT_SPAIN, lang),
                             "FIA",
@@ -16668,14 +18718,15 @@ static void renderPitOverlay(const HUDState &st) {
     static const int16_t fRectX[7] = {12, 158, 304, 450, 12, 206, 402};
     static const int16_t fRectY[7] = {44, 44, 44, 44, 90, 90, 90};
     static const int16_t fRectW[7] = {138, 138, 138, 138, 186, 188, 186};
-    for (int f = 0; f < 7; f++) {
+    const int fEnd = inTrackGroup ? 4 : 7;
+    for (int f = 0; f < fEnd; f++) {
       const int fx = fRectX[f];
       const int fy = fRectY[f];
       const int fw = fRectW[f];
       const int fh = 40;
       bool on = (flt == f);
       uint8_t fCnt =
-          (f == 6) ? hudStageBrowserCount() : tm.filteredTrackCount((uint8_t)f);
+          (f == 6) ? hudStageBrowserCount() : tm.groupedBrowserCount((uint8_t)f);
       char pillTxt[24];
       snprintf(pillTxt, sizeof(pillTxt), "%s (%u)", fLbls[f], (unsigned)fCnt);
       uint16_t fBg = hudCol(
@@ -16699,6 +18750,25 @@ static void renderPitOverlay(const HUDState &st) {
                                        : (f == 5 ? COLOR_AMBER : COLOR_WHITE),
                                 ng),
                     fBg, 1);
+    }
+    if (inTrackGroup) {
+      // Group navigation header bar (y=90..130): [< BACK] + Group Title
+      uint16_t bkBg = hudCol(COLOR_CYAN_BG, ng);
+      uint16_t bkBrd = hudCol(COLOR_CYAN, ng);
+      canvas.fillRoundRect(12, 90, 126, 40, 7, bkBg);
+      canvas.drawRoundRect(12, 90, 126, 40, 7, bkBrd);
+      hudDrawAaText(canvas, FONT_UI_MD, isEs ? "< VOLVER" : "< BACK", 75, 102,
+                    hudCol(COLOR_CYAN, ng), bkBg, 1);
+      uint16_t ghBg = hudCol(COLOR_PANEL, ng);
+      canvas.fillRoundRect(146, 90, 442, 40, 7, ghBg);
+      canvas.drawRoundRect(146, 90, 442, 40, 7, hudCol(COLOR_EMERALD, ng));
+      char ghTxt[44];
+      snprintf(ghTxt, sizeof(ghTxt), "%s · %u %s", s_pitOpenTrackGroup,
+               (unsigned)nFlt, isEs ? "TRAZADOS" : "LAYOUTS");
+      const HudAaFont &ghf = hudPickFitFont(FONT_UI_MD, ghTxt, 424);
+      hudDrawAaText(canvas, ghf, ghTxt, 367,
+                    90 + (40 - (int)ghf.capHeight) / 2,
+                    hudCol(COLOR_WHITE, ng), ghBg, 1);
     }
 
     // Track or Open-Loop Stage + Recce Cards: 3 rows x 2 columns (6 cards/page,
@@ -16812,8 +18882,9 @@ static void renderPitOverlay(const HUDState &st) {
             hudDrawAaText(canvas, FONT_UI_SM, gTag, bx + bw - 10, by + 35,
                           hudCol(COLOR_PURPLE, ng), tBg, 2);
           }
-        } else {
-          int16_t realIdx = tm.filteredTrackIndex(flt, (uint8_t)pos);
+        } else if (inTrackGroup) {
+          int16_t realIdx =
+              tm.groupLayoutTrackIndex(flt, s_pitOpenTrackGroup, (uint8_t)pos);
           if (realIdx < 0)
             continue;
           const TrackListEntry &e = tm.trackEntry((uint8_t)realIdx);
@@ -16828,42 +18899,111 @@ static void renderPitOverlay(const HUDState &st) {
           if (isAct || isFoc) {
             canvas.drawRoundRect(bx + 1, by + 1, bw - 2, bh - 2, 6, tBrd);
           }
-          char shortName[28];
-          hudFormatShortTrackName(e.name, e.seriesMask, e.isCustom, shortName,
-                                  sizeof(shortName));
-          static const HudAaFont *const trkNameFonts[] = {&FONT_UI_MD,
-                                                          &FONT_UI_SM};
-          const HudAaFont &tnf =
-              hudPickFitFont(shortName, bw - 20, trkNameFonts, 2);
-          hudDrawAaText(canvas, tnf, shortName, bx + 10, by + 8,
+          const char *dispTitle = e.layout[0] ? e.layout : e.name;
+          static const HudAaFont *const layFonts[] = {&FONT_UI_MD, &FONT_UI_SM};
+          const HudAaFont &lnf = hudPickFitFont(dispTitle, bw - 20, layFonts, 2);
+          hudDrawAaText(canvas, lnf, dispTitle, bx + 10, by + 8,
                         hudCol(COLOR_WHITE, ng), tBg, 0);
-
-          char tagLine[24] = "";
-          if (e.isCustom || (e.seriesMask & TRACK_CAT_CUSTOM))
-            strncat(tagLine, e.isStage ? "STG " : "CUST ",
-                    sizeof(tagLine) - strlen(tagLine) - 1);
-          if (e.seriesMask & TRACK_CAT_SPAIN)
-            strncat(tagLine, "ESP ", sizeof(tagLine) - strlen(tagLine) - 1);
-          if (e.seriesMask & TRACK_CAT_FIA)
-            strncat(tagLine, "FIA ", sizeof(tagLine) - strlen(tagLine) - 1);
-          if (e.seriesMask & TRACK_CAT_IMSA)
-            strncat(tagLine, "IMSA ", sizeof(tagLine) - strlen(tagLine) - 1);
-          if (e.seriesMask & TRACK_CAT_WEC)
-            strncat(tagLine, "WEC ", sizeof(tagLine) - strlen(tagLine) - 1);
-          size_t tl = strlen(tagLine);
-          if (tl > 0 && tagLine[tl - 1] == ' ')
-            tagLine[tl - 1] = '\0';
-
           char trkMeta[28];
           snprintf(trkMeta, sizeof(trkMeta), "%.2fKM · S%u", (double)e.lengthKm,
                    (unsigned)e.sectorCount);
           hudDrawAaText(canvas, FONT_UI_SM, trkMeta, bx + 10, by + 35,
                         hudCol(isAct ? COLOR_EMERALD : COLOR_GRAY, ng), tBg, 0);
-          if (tagLine[0]) {
-            hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, tagLine, 126),
-                          tagLine, bx + bw - 10, by + 35,
-                          hudCol(e.isCustom ? COLOR_AMBER : COLOR_CYAN, ng),
-                          tBg, 2);
+          const char *dirTag =
+              (strstr(dispTitle, "REV") != nullptr) ? "CCW" : "CW";
+          hudDrawAaText(canvas, FONT_UI_SM,
+                        isAct ? (isEs ? "ACTIVO" : "ACTIVE") : dirTag,
+                        bx + bw - 10, by + 35,
+                        hudCol(isAct ? COLOR_EMERALD : COLOR_CYAN, ng), tBg, 2);
+        } else {
+          TrackBrowserItem item = {};
+          if (!tm.groupedBrowserItem(flt, (uint8_t)pos, st.activeTrackId, item))
+            continue;
+          if (item.isGroup) {
+            bool isAct = item.hasActiveTrack;
+            uint16_t tBg = hudCol(isAct ? COLOR_EMERALD_BG
+                                        : (isFoc ? COLOR_CYAN_BG : COLOR_PANEL),
+                                  ng);
+            uint16_t tBrd = hudCol(
+                isAct ? COLOR_EMERALD : (isFoc ? COLOR_CYAN : COLOR_AMBER), ng);
+            canvas.fillRoundRect(bx, by, bw, bh, 7, tBg);
+            canvas.drawRoundRect(bx, by, bw, bh, 7, tBrd);
+            if (isAct || isFoc) {
+              canvas.drawRoundRect(bx + 1, by + 1, bw - 2, bh - 2, 6, tBrd);
+            }
+            static const HudAaFont *const grpFonts[] = {&FONT_UI_MD,
+                                                        &FONT_UI_SM};
+            const HudAaFont &gnf =
+                hudPickFitFont(item.groupName, bw - 20, grpFonts, 2);
+            hudDrawAaText(canvas, gnf, item.groupName, bx + 10, by + 8,
+                          hudCol(COLOR_WHITE, ng), tBg, 0);
+            char lenMeta[28];
+            if (fabsf(item.maxLenKm - item.minLenKm) >= 0.02f) {
+              snprintf(lenMeta, sizeof(lenMeta), "%.2f-%.2fKM",
+                       (double)item.minLenKm, (double)item.maxLenKm);
+            } else {
+              snprintf(lenMeta, sizeof(lenMeta), "%.2fKM",
+                       (double)item.maxLenKm);
+            }
+            hudDrawAaText(canvas, FONT_UI_SM, lenMeta, bx + 10, by + 35,
+                          hudCol(isAct ? COLOR_EMERALD : COLOR_GRAY, ng), tBg,
+                          0);
+            char cntTag[24];
+            snprintf(cntTag, sizeof(cntTag), "%u %s >",
+                     (unsigned)item.layoutCount, isEs ? "TRAZ." : "LAYOUTS");
+            hudDrawAaText(canvas, FONT_UI_SM, cntTag, bx + bw - 10, by + 35,
+                          hudCol(COLOR_AMBER, ng), tBg, 2);
+          } else {
+            const TrackListEntry &e = tm.trackEntry((uint8_t)item.trackIdx);
+            bool isAct = (strcmp(e.id, st.activeTrackId) == 0);
+            uint16_t tBg = hudCol(isAct ? COLOR_EMERALD_BG
+                                        : (isFoc ? COLOR_CYAN_BG : COLOR_PANEL),
+                                  ng);
+            uint16_t tBrd = hudCol(
+                isAct ? COLOR_EMERALD : (isFoc ? COLOR_CYAN : COLOR_BORDER), ng);
+            canvas.fillRoundRect(bx, by, bw, bh, 7, tBg);
+            canvas.drawRoundRect(bx, by, bw, bh, 7, tBrd);
+            if (isAct || isFoc) {
+              canvas.drawRoundRect(bx + 1, by + 1, bw - 2, bh - 2, 6, tBrd);
+            }
+            char shortName[28];
+            hudFormatShortTrackName(e.name, e.seriesMask, e.isCustom, shortName,
+                                    sizeof(shortName));
+            static const HudAaFont *const trkNameFonts[] = {&FONT_UI_MD,
+                                                            &FONT_UI_SM};
+            const HudAaFont &tnf =
+                hudPickFitFont(shortName, bw - 20, trkNameFonts, 2);
+            hudDrawAaText(canvas, tnf, shortName, bx + 10, by + 8,
+                          hudCol(COLOR_WHITE, ng), tBg, 0);
+
+            char tagLine[24] = "";
+            if (e.isCustom || (e.seriesMask & TRACK_CAT_CUSTOM))
+              strncat(tagLine, e.isStage ? "STG " : "CUST ",
+                      sizeof(tagLine) - strlen(tagLine) - 1);
+            if (e.seriesMask & TRACK_CAT_SPAIN)
+              strncat(tagLine, "ESP ", sizeof(tagLine) - strlen(tagLine) - 1);
+            if (e.seriesMask & TRACK_CAT_FIA)
+              strncat(tagLine, "FIA ", sizeof(tagLine) - strlen(tagLine) - 1);
+            if (e.seriesMask & TRACK_CAT_IMSA)
+              strncat(tagLine, "IMSA ", sizeof(tagLine) - strlen(tagLine) - 1);
+            if (e.seriesMask & TRACK_CAT_WEC)
+              strncat(tagLine, "WEC ", sizeof(tagLine) - strlen(tagLine) - 1);
+            size_t tl = strlen(tagLine);
+            if (tl > 0 && tagLine[tl - 1] == ' ')
+              tagLine[tl - 1] = '\0';
+
+            char trkMeta[28];
+            snprintf(trkMeta, sizeof(trkMeta), "%.2fKM · S%u",
+                     (double)e.lengthKm, (unsigned)e.sectorCount);
+            hudDrawAaText(canvas, FONT_UI_SM, trkMeta, bx + 10, by + 35,
+                          hudCol(isAct ? COLOR_EMERALD : COLOR_GRAY, ng), tBg,
+                          0);
+            if (tagLine[0]) {
+              hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, tagLine, 126),
+                            tagLine, bx + bw - 10, by + 35,
+                            hudCol(e.isCustom ? COLOR_AMBER : COLOR_CYAN, ng),
+                            tBg, 2);
+            }
           }
         }
       }
@@ -17306,6 +19446,9 @@ static void renderBootPostScreen(const HUDState &hs, bool earlyInit = false) {
                ng);
     canvas.fillRoundRect(barX + 2, barY + 2, fillW, barH - 4, 5, fillCol);
   }
+
+  // Bottom Status Strip (y=412..436): FS % | BAT % | BUILD_TAG
+  drawHudStatusStrip(hs, 412, 24, COLOR_BG);
 }
 
 static void pushSimpleBootIconSplash() {
@@ -17358,15 +19501,29 @@ static void stepBootPowerPhaseLocked(float dt) {
 }
 
 static inline bool noteUserActivityResetTimeoutLocked() {
-  S.screenIdleSec = 0.0f;
-  if (S.screenTimedOut) {
-    S.screenTimedOut = false;
-    return true;
-  }
-  return false;
+  hud_pure::ChargePopupState chgSt = hudGetChargePopupSnap();
+  const bool swallowed =
+      hud_pure::onChargeUserActivity(chgSt, S.screenTimedOut, S.screenIdleSec);
+  hudSetChargePopupSnap(chgSt);
+  return swallowed;
 }
 
 static void stepScreenTimeoutLocked(float dt, bool fingerDragging = false) {
+  const uint32_t nowMs = millis();
+  const float tmoSec =
+      (float)constrain((int)g_granularCfg.screenTimeoutSec, 30, 300);
+  hud_pure::ChargePopupState chgSt = hudGetChargePopupSnap();
+  const bool handledChg = hud_pure::stepChargePopupExpiry(
+      chgSt, nowMs, S.screenTimedOut, S.screenIdleSec);
+  hudSetChargePopupSnap(chgSt);
+  if (handledChg) {
+    return;
+  }
+  if (hudIsTransferUiActive(nowMs)) {
+    S.screenIdleSec = 0.0f;
+    S.screenTimedOut = false;
+    return;
+  }
   if (S.screenSleepMode == SCR_SLEEP_OFF) {
     S.screenIdleSec = 0.0f;
     S.screenTimedOut = false;
@@ -17387,8 +19544,6 @@ static void stepScreenTimeoutLocked(float dt, bool fingerDragging = false) {
     S.screenTimedOut = false;
     return;
   }
-  const float tmoSec =
-      (float)constrain((int)g_granularCfg.screenTimeoutSec, 30, 300);
   S.screenIdleSec = min(tmoSec, S.screenIdleSec + dt);
   if (S.screenIdleSec >= tmoSec) {
     S.screenTimedOut = true;
@@ -18620,7 +20775,12 @@ static uint32_t calcUnifiedHeaderKey(const HUDState &hs, const StageDef &st,
                       ((uint32_t)hs.lapNum << 16) |
                       ((uint32_t)hs.activeStintNum << 24));
   h = vpFnvMix(h, ((uint32_t)hs.battPct) | (hs.isCharging ? 0x100U : 0U) |
-                      (hs.vbusPresent ? 0x200U : 0U));
+                      (hs.vbusPresent ? 0x200U : 0U) |
+                      ((uint32_t)hs.activeDriverIdx << 12) |
+                      ((uint32_t)hs.track.projRankPos << 16) |
+                      ((uint32_t)(uint8_t)hs.track.projRankDelta << 20) |
+                      ((uint32_t)hs.deltaTargetMode << 28));
+  h = vpFnvStr(h, hs.track.activeRivalTag, 4);
   if (hs.cam.recording ||
       (!hs.ubloxOnline && hs.gnssBootProbeDone && !hs.demoSimOn)) {
     h = vpFnvMix(h, (uint32_t)((nowMs / 600UL) & 1UL) | 0xA000U);
@@ -18808,17 +20968,49 @@ static void drawUnifiedDrivingHeader(const HUDState &hs, const StageDef &st,
     rx = bx0 - 6;
   }
 
-  // FAR-LEFT SLOT: 3-LETTER GREEN DRIVER PILL (TRACK) OR RALLY/DRAG BADGE
+  // LIVE PROJECTED POSITION PILL (Track Mode: P1! / ^P2 / P3 when >=2 ranked)
+  if (st.type == TYPE_TRACK && hs.track.projRankPos > 0 &&
+      hs.track.totalRankedDrivers >= 2 && rx > 320) {
+    char prTxt[12];
+    if (hs.track.projRankPos == 1) {
+      snprintf(prTxt, sizeof(prTxt), "P1!");
+    } else if (hs.track.projRankDelta > 0) {
+      snprintf(prTxt, sizeof(prTxt), "^P%u", (unsigned)hs.track.projRankPos);
+    } else {
+      snprintf(prTxt, sizeof(prTxt), "P%u", (unsigned)hs.track.projRankPos);
+    }
+    const int pw = constrain(hudTextWidth(FONT_UI_SUB, prTxt) + 18, 44, 68);
+    const int px0 = rx - pw;
+    const bool isP1 = (hs.track.projRankPos == 1);
+    const bool climbing = (hs.track.projRankDelta > 0);
+    const uint16_t prBg = hudCol(
+        isP1 ? PAL_PURPLE : (climbing ? PAL_GREEN : PAL_SURFACE), ng);
+    const uint16_t prFg =
+        isP1 ? hudCol(PAL_PRIMARY, ng)
+             : (climbing ? PAL_BG : hudCol(PAL_PRIMARY, ng));
+    canvas.fillRoundRect(px0, pillY, pw, pillH, 6, prBg);
+    if (!isP1 && !climbing) {
+      canvas.drawRoundRect(px0, pillY, pw, pillH, 6, hudCol(PAL_BORDER, ng));
+    }
+    hudDrawAaText(canvas, FONT_UI_SUB, prTxt, px0 + pw / 2,
+                  pillY + (pillH - (int)FONT_UI_SUB.capHeight) / 2, prFg, prBg,
+                  1);
+    rx = px0 - 6;
+  }
+
+  // FAR-LEFT SLOT: SIGNATURE-COLORED 3-LETTER DRIVER PILL (TRACK) OR RALLY/DRAG
   int titleStartX = 14;
   if (st.type == TYPE_TRACK) {
-    const DriverProfile &drv =
-        hs.drivers[hs.activeDriverIdx % MAX_DRIVER_PROFILES];
+    const uint8_t dIdx = hs.activeDriverIdx % MAX_DRIVER_PROFILES;
+    const DriverProfile &drv = hs.drivers[dIdx];
     char drvTag[4] = "DRV";
     if (drv.tag[0]) {
       strlcpy(drvTag, drv.tag, sizeof(drvTag));
     }
     const int px = 12, py = 24, pw = 96, ph = 44;
-    const uint16_t pBg = hudCol(PAL_DRIVER_BG, ng);
+    const uint16_t pBg =
+        hudCol(hud_pure::driverSignatureColor565(dIdx), ng);
+    const uint16_t pFg = hud_pure::driverSignatureText565(dIdx);
     canvas.fillRoundRect(px, py, pw, ph, 8, pBg);
     if (s_handoverPromptActive && hs.speedKph < 10.0f) {
       const uint16_t hoBrd = hudCol(PAL_AMBER, ng);
@@ -18827,7 +21019,7 @@ static void drawUnifiedDrivingHeader(const HUDState &hs, const StageDef &st,
     }
     const HudAaFont &df = hudPickFitFont(FONT_UI_XL, drvTag, pw - 16);
     hudDrawAaText(canvas, df, drvTag, px + pw / 2,
-                  py + (ph - (int)df.capHeight) / 2, PAL_BG, pBg, 1);
+                  py + (ph - (int)df.capHeight) / 2, pFg, pBg, 1);
     titleStartX = px + pw + 12;
   } else if (isHillClimbActive(hs, st)) {
     // Live Road Grade % Pill (Green uphill, Amber steep >=8%, Cyan downhill)
@@ -18892,9 +21084,22 @@ static void drawUnifiedDrivingHeader(const HUDState &hs, const StageDef &st,
     if (st.type == TYPE_TRACK) {
       strlcpy(topTitle, hs.activeTrackName[0] ? hs.activeTrackName : st.name,
               sizeof(topTitle));
-      snprintf(subMeta, sizeof(subMeta), "L%02u · S%u",
-               (unsigned)max<uint16_t>(1, hs.lapNum),
-               (unsigned)max<uint16_t>(1, hs.activeStintNum));
+      const bool showRivalTag =
+          (hs.deltaTargetMode != (uint8_t)hud_pure::DELTA_TGT_OWN &&
+           hs.track.activeRivalIdx < MAX_DRIVER_PROFILES &&
+           hs.track.activeRivalIdx !=
+               (hs.activeDriverIdx % MAX_DRIVER_PROFILES) &&
+           hs.track.activeRivalTag[0] &&
+           strcmp(hs.track.activeRivalTag, "---") != 0);
+      if (showRivalTag) {
+        snprintf(subMeta, sizeof(subMeta), "L%02u · VS %s",
+                 (unsigned)max<uint16_t>(1, hs.lapNum),
+                 hs.track.activeRivalTag);
+      } else {
+        snprintf(subMeta, sizeof(subMeta), "L%02u · S%u",
+                 (unsigned)max<uint16_t>(1, hs.lapNum),
+                 (unsigned)max<uint16_t>(1, hs.activeStintNum));
+      }
     } else if (isHillClimbActive(hs, st)) {
       const bool hasTrkTitle = hs.activeTrackName[0] &&
                                strcmp(hs.activeTrackName, "FREE TRACK") != 0;
@@ -19025,7 +21230,7 @@ static void drawPitPreflightBar(const HUDState &hs, const StageDef &st,
   hudDrawAaText(canvas, f2, c2, 296, y + (h - (int)f2.capHeight) / 2, c2Fg,
                 surf, 1);
 
-  // Chip 3: Active Driver Selector (x=404..590, w=186 — crisp FONT_UI_LG!)
+  // Chip 3: Active Driver Selector (signature-colored!) (x=404..590, w=186)
   char c3[20];
   if (s_handoverPromptActive) {
     snprintf(c3, sizeof(c3), "%s", isEs ? "CAMBIAR?" : "SWITCH?");
@@ -19033,14 +21238,17 @@ static void drawPitPreflightBar(const HUDState &hs, const StageDef &st,
     snprintf(c3, sizeof(c3), "%s: %s", isEs ? "PIL" : "DRV",
              drv.tag[0] ? drv.tag : "DRV");
   }
-  const uint16_t dBg = hudCol(PAL_DRIVER_BG, ng);
+  const uint8_t pfDrvIdx = hs.activeDriverIdx % MAX_DRIVER_PROFILES;
+  const uint16_t dBg =
+      hudCol(hud_pure::driverSignatureColor565(pfDrvIdx), ng);
+  const uint16_t dFg = hud_pure::driverSignatureText565(pfDrvIdx);
   canvas.fillRoundRect(404, y, 186, h, 7, dBg);
   if (s_handoverPromptActive) {
     canvas.drawRoundRect(404, y, 186, h, 7, hudCol(PAL_AMBER, ng));
     canvas.drawRoundRect(405, y + 1, 184, h - 2, 6, hudCol(PAL_AMBER, ng));
   }
   const HudAaFont &f3 = hudPickFitFont(FONT_UI_LG, c3, 172);
-  hudDrawAaText(canvas, f3, c3, 497, y + (h - (int)f3.capHeight) / 2, PAL_BG,
+  hudDrawAaText(canvas, f3, c3, 497, y + (h - (int)f3.capHeight) / 2, dFg,
                 dBg, 1);
 }
 
@@ -19144,7 +21352,7 @@ static void renderQuickLegendOverlay(const HUDState &hs) {
 }
 
 // ============================================================================
-// AUTOMATIC PIT-IN STINT SUMMARY CARD (RESUMEN DE TANDA — ZERO OVERLAPS)
+// "PASS THE HUD" STINT CARD & HANDOVER OVERLAY (ZERO OVERLAPS)
 // ============================================================================
 static void renderPitStintRecapOverlay(const HUDState &hs) {
   const bool ng = hs.nightStageOn;
@@ -19153,86 +21361,345 @@ static void renderPitStintRecapOverlay(const HUDState &hs) {
   const uint16_t brd = hudCol(PAL_BORDER, ng);
   const uint16_t wht = hudCol(PAL_PRIMARY, ng);
   const uint16_t mut = hudCol(PAL_MUTED, ng);
+  const uint16_t cardBg = hudCol(PAL_BG, ng);
 
+  const uint8_t dIdx = s_pitRecapDrvIdx % MAX_DRIVER_PROFILES;
   const bool isCarBest = (s_pitRecapBestSec > 0.0f &&
                           (s_pitRecapOverallSec <= 0.0f ||
                            s_pitRecapBestSec <= s_pitRecapOverallSec + 0.005f));
   const uint16_t accent = hudCol(isCarBest ? PAL_PURPLE : PAL_GREEN, ng);
 
-  // Modal Container (x=28..572, y=38..412, w=544, h=374)
-  canvas.fillRoundRect(28, 38, 544, 374, 14, surf);
-  canvas.drawRoundRect(28, 38, 544, 374, 14, accent);
-  canvas.drawRoundRect(29, 39, 542, 372, 13, accent);
+  // Compute current rank after this stint for the Rank Movement badge
+  float allBests[MAX_DRIVER_PROFILES];
+  for (uint8_t i = 0; i < MAX_DRIVER_PROFILES; i++) {
+    allBests[i] = hs.drivers[i].bestLapSec;
+  }
+  const hud_pure::ProjectedRankResult rk =
+      hud_pure::computeProjectedRank(allBests, MAX_DRIVER_PROFILES, dIdx, 0.0f);
+  const uint8_t endPos = rk.currentPos;
 
-  // Header Row (y=54..98)
-  const uint16_t dBg = hudCol(PAL_DRIVER_BG, ng);
-  canvas.fillRoundRect(48, 54, 92, 42, 8, dBg);
-  const HudAaFont &df = hudPickFitFont(FONT_UI_XL, s_pitRecapDrvTag, 80);
-  hudDrawAaText(canvas, df, s_pitRecapDrvTag, 94,
-                54 + (42 - (int)df.capHeight) / 2, PAL_BG, dBg, 1);
+  // Modal Container (x=22..578, y=24..426, w=556, h=402)
+  canvas.fillRoundRect(22, 24, 556, 402, 14, surf);
+  canvas.drawRoundRect(22, 24, 556, 402, 14, accent);
+  canvas.drawRoundRect(23, 25, 554, 400, 13, accent);
 
-  const char *rTitle = isEs ? "RESUMEN DE TANDA" : "STINT RECAP";
-  const HudAaFont &rtf = hudPickFitFont(FONT_UI_XL, rTitle, 392);
-  hudDrawAaText(canvas, rtf, rTitle, 156, 54, wht, surf, 0);
+  // Header Row (y=38..84): Signature Driver Pill + Title + Rank Move Pill
+  const uint16_t dBg = hudCol(hud_pure::driverSignatureColor565(dIdx), ng);
+  const uint16_t dFg = hud_pure::driverSignatureText565(dIdx);
+  canvas.fillRoundRect(38, 38, 86, 44, 8, dBg);
+  const HudAaFont &df = hudPickFitFont(FONT_UI_XL, s_pitRecapDrvTag, 76);
+  hudDrawAaText(canvas, df, s_pitRecapDrvTag, 81,
+                38 + (44 - (int)df.capHeight) / 2, dFg, dBg, 1);
+
+  const char *rTitle = isEs ? "PASA EL HUD" : "PASS THE HUD";
+  const HudAaFont &rtf = hudPickFitFont(FONT_UI_LG, rTitle, 250);
+  hudDrawAaText(canvas, rtf, rTitle, 136, 40, wht, surf, 0);
   const char *rTrk = hs.activeTrackName[0] ? hs.activeTrackName : "TRACK";
-  hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, rTrk, 392), rTrk, 156, 86,
+  hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, rTrk, 250), rTrk, 136, 67,
                 mut, surf, 0);
-  canvas.drawFastHLine(48, 106, 504, brd);
 
-  // Hero Best Lap Zone (y=114..234 — strictly height+width fitted & clipped)
+  // Rank Movement Pill (top-right x=414..562, y=40..80)
+  char rankPill[20];
+  uint16_t rpBg = hudCol(COLOR_DARK_GRAY, ng);
+  uint16_t rpFg = wht;
+  if (isCarBest || endPos == 1) {
+    snprintf(rankPill, sizeof(rankPill),
+             (s_pitRecapStartRank > 1) ? "P%u -> P1!" : "P1!",
+             (unsigned)s_pitRecapStartRank);
+    rpBg = hudCol(PAL_PURPLE, ng);
+    rpFg = wht;
+  } else if (endPos > 0 && s_pitRecapStartRank > endPos) {
+    snprintf(rankPill, sizeof(rankPill), "P%u -> P%u ^",
+             (unsigned)s_pitRecapStartRank, (unsigned)endPos);
+    rpBg = hudCol(PAL_GREEN, ng);
+    rpFg = PAL_BG;
+  } else if (endPos > 0) {
+    snprintf(rankPill, sizeof(rankPill), "P%u / %u", (unsigned)endPos,
+             (unsigned)max<uint8_t>(endPos, rk.totalRanked));
+    rpBg = cardBg;
+    rpFg = hudCol(COLOR_CYAN, ng);
+  } else {
+    snprintf(rankPill, sizeof(rankPill), "%u %s", (unsigned)s_pitRecapLaps,
+             isEs ? "VTAS" : "LAPS");
+    rpBg = cardBg;
+    rpFg = mut;
+  }
+  canvas.fillRoundRect(412, 40, 150, 40, 8, rpBg);
+  if (rpBg == cardBg) {
+    canvas.drawRoundRect(412, 40, 150, 40, 8, brd);
+  }
+  const HudAaFont &rpf = hudPickFitFont(FONT_UI_MD, rankPill, 138);
+  hudDrawAaText(canvas, rpf, rankPill, 487, 40 + (40 - (int)rpf.capHeight) / 2,
+                rpFg, rpBg, 1);
+  canvas.drawFastHLine(38, 92, 524, brd);
+
+  // Hero Best Lap Zone (y=98..206)
   char bestStr[20] = "--:--.--";
   if (s_pitRecapBestSec > 0.0f) {
     hud_pure::formatLapTimeMs(s_pitRecapBestSec, bestStr, sizeof(bestStr));
   }
-  hudDrawAaText(canvas, FONT_UI_SM, isEs ? "MEJOR VUELTA" : "BEST LAP",
-                SCREEN_WIDTH / 2, 116, mut, surf, 1);
+  const char *hiBadge = s_pitRecapTookP1
+                            ? (isEs ? "MEJOR VUELTA · ¡NUEVO P1!"
+                                    : "STINT BEST · NEW P1!")
+                            : (s_pitRecapNewPb
+                                   ? (isEs ? "MEJOR VUELTA · ¡NUEVO PB!"
+                                           : "STINT BEST · NEW PB!")
+                                   : (isEs ? "MEJOR VUELTA TANDA"
+                                           : "STINT BEST LAP"));
+  hudDrawAaText(canvas, FONT_UI_SM, hiBadge, SCREEN_WIDTH / 2, 100,
+                (s_pitRecapTookP1 || s_pitRecapNewPb) ? accent : mut, surf, 1);
   static const HudAaFont *const recapHeroFonts[] = {&FONT_NUM_XL, &FONT_NUM_LG,
                                                     &FONT_NUM_MD, &FONT_UI_XL};
-  const HudAaFont &bf = pickTabularNumFont(bestStr, 496, 84, recapHeroFonts, 4);
-  const int bY = 138 + (94 - (int)bf.capHeight) / 2;
+  const HudAaFont &bf = pickTabularNumFont(bestStr, 512, 78, recapHeroFonts, 4);
+  const int bY = 122 + (82 - (int)bf.capHeight) / 2;
   drawTabularNumText(canvas, bf, bestStr, SCREEN_WIDTH / 2, bY, accent, surf,
-                     40, 136, 520, 98);
+                     38, 120, 524, 86);
 
-  // 2 Stat Cards (y=244..340, h=96 — generous room so numbers never clip)
-  const uint16_t cardBg = hudCol(PAL_BG, ng);
-  canvas.fillRoundRect(48, 244, 236, 96, 8, cardBg);
-  canvas.drawRoundRect(48, 244, 236, 96, 8, brd);
-  canvas.fillRoundRect(300, 244, 252, 96, 8, cardBg);
-  canvas.drawRoundRect(300, 244, 252, 96, 8, brd);
+  // 3 Compact Stat Cards (y=210..286, h=76): LAPS | GAP TO P1 | HIGHLIGHT
+  canvas.fillRoundRect(38, 210, 146, 76, 8, cardBg);
+  canvas.drawRoundRect(38, 210, 146, 76, 8, brd);
+  canvas.fillRoundRect(194, 210, 182, 76, 8, cardBg);
+  canvas.drawRoundRect(194, 210, 182, 76, 8, brd);
+  canvas.fillRoundRect(386, 210, 176, 76, 8, cardBg);
+  canvas.drawRoundRect(386, 210, 176, 76, 8, brd);
 
   char lapsBuf[16];
   snprintf(lapsBuf, sizeof(lapsBuf), "%u", (unsigned)s_pitRecapLaps);
-  hudDrawAaText(canvas, FONT_UI_SUB, isEs ? "VUELTAS" : "TIMED LAPS", 166, 254,
-                mut, cardBg, 1);
-  static const HudAaFont *const lapStatFonts[] = {&FONT_NUM_SM, &FONT_UI_XL,
-                                                  &FONT_UI_LG};
-  const HudAaFont &lf = pickTabularNumFont(lapsBuf, 212, 48, lapStatFonts, 3);
-  hudDrawAaText(canvas, lf, lapsBuf, 166, 276 + (58 - (int)lf.capHeight) / 2,
+  hudDrawAaText(canvas, FONT_UI_SUB, isEs ? "VUELTAS" : "LAPS", 111, 217, mut,
+                cardBg, 1);
+  const HudAaFont &lf = hudPickFitFont(FONT_UI_XL, lapsBuf, 130);
+  hudDrawAaText(canvas, lf, lapsBuf, 111, 238 + (42 - (int)lf.capHeight) / 2,
                 wht, cardBg, 1);
 
   char gapBuf[24];
   uint16_t gapCol = accent;
   if (isCarBest) {
-    snprintf(gapBuf, sizeof(gapBuf), isEs ? "¡MEJOR COCHE!" : "CAR BEST!");
+    snprintf(gapBuf, sizeof(gapBuf), isEs ? "¡LÍDER P1!" : "P1 LEADER");
     gapCol = hudCol(PAL_PURPLE, ng);
   } else {
     const float gap = max(0.0f, s_pitRecapBestSec - s_pitRecapOverallSec);
     snprintf(gapBuf, sizeof(gapBuf), "+%.2fs", (double)gap);
     gapCol = hudCol(PAL_AMBER, ng);
   }
-  hudDrawAaText(canvas, FONT_UI_SUB,
-                isEs ? "DIF. VS MEJOR COCHE" : "GAP TO CAR BEST", 426, 254, mut,
-                cardBg, 1);
-  const HudAaFont &gf = hudPickFitFont(FONT_UI_XL, gapBuf, 232);
-  hudDrawAaText(canvas, gf, gapBuf, 426, 276 + (58 - (int)gf.capHeight) / 2,
+  hudDrawAaText(canvas, FONT_UI_SUB, isEs ? "VS P1" : "GAP TO P1", 285, 217,
+                mut, cardBg, 1);
+  const HudAaFont &gf = hudPickFitFont(FONT_UI_XL, gapBuf, 168);
+  hudDrawAaText(canvas, gf, gapBuf, 285, 238 + (42 - (int)gf.capHeight) / 2,
                 gapCol, cardBg, 1);
 
-  // Bottom hint (y=356..400 — fitted inside 516px)
-  const char *hTxt = isEs ? "TOCA PARA CERRAR · AUTO-CIERRA AL MOVERSE"
-                          : "TAP TO DISMISS · AUTO-CLOSES WHEN MOVING";
-  const HudAaFont &hintF = hudPickFitFont(FONT_UI_SM, hTxt, 516);
-  hudDrawAaText(canvas, hintF, hTxt, SCREEN_WIDTH / 2,
-                356 + (42 - (int)hintF.capHeight) / 2, mut, surf, 1);
+  char topSpdBuf[24];
+  snprintf(topSpdBuf, sizeof(topSpdBuf), "%.0f %s",
+           (double)fmtSpeed(s_pitRecapTopSpeedKph, hs.unitsImperial),
+           speedUnitStr(hs.unitsImperial));
+  hudDrawAaText(canvas, FONT_UI_SUB,
+                isEs ? "VEL. MÁX" : "TOP SPEED", 474, 217, mut, cardBg, 1);
+  const HudAaFont &sf = hudPickFitFont(FONT_UI_LG, topSpdBuf, 162);
+  hudDrawAaText(canvas, sf, topSpdBuf, 474, 238 + (42 - (int)sf.capHeight) / 2,
+                hudCol(COLOR_CYAN, ng), cardBg, 1);
+
+  // Theoretical Best + Peak G Bar (y=294..332, x=38..562)
+  const DriverProfile &recDrv = hs.drivers[dIdx];
+  const float bestForTheo =
+      (recDrv.bestLapSec > 0.0f) ? recDrv.bestLapSec : s_pitRecapBestSec;
+  const hud_pure::TheoreticalBestResult theo =
+      hud_pure::computeTheoreticalBestLap(recDrv.bestSec, 3, bestForTheo);
+  char theoBuf[56];
+  if (theo.valid) {
+    char theoTime[16] = "";
+    hud_pure::formatLapTimeCs(theo.theoreticalBestSec, theoTime,
+                              sizeof(theoTime));
+    snprintf(theoBuf, sizeof(theoBuf), "THEO %s (-%.2fs) · %.2fG", theoTime,
+             (double)theo.potentialGainSec, (double)s_pitRecapPeakG);
+  } else {
+    snprintf(theoBuf, sizeof(theoBuf), "%s %.2fG · %s",
+             isEs ? "PICO" : "PEAK", (double)s_pitRecapPeakG,
+             isEs ? "AUTO-CIERRA AL MOVERSE" : "AUTO-CLOSES ON ROLLOUT");
+  }
+  canvas.fillRoundRect(38, 294, 524, 38, 7, cardBg);
+  canvas.drawRoundRect(38, 294, 524, 38, 7,
+                       theo.valid ? hudCol(COLOR_CYAN, ng) : brd);
+  const HudAaFont &tf = hudPickFitFont(FONT_UI_MD, theoBuf, 504);
+  hudDrawAaText(canvas, tf, theoBuf, SCREEN_WIDTH / 2,
+                294 + (38 - (int)tf.capHeight) / 2,
+                theo.valid ? hudCol(COLOR_CYAN, ng) : mut, cardBg, 1);
+
+  // 3 Big Action Buttons (y=344..410, h=66):
+  // Left: NEXT FRIEND > (x=38..244) | Mid: WRONG DRIVER? (x=254..440) | Right:
+  // CLOSE (x=450..562)
+  const uint16_t nxtBg = hudCol(COLOR_EMERALD_FILL, ng);
+  canvas.fillRoundRect(38, 344, 206, 66, 8, nxtBg);
+  canvas.drawRoundRect(38, 344, 206, 66, 8, hudCol(COLOR_EMERALD_BRIGHT, ng));
+  const char *nxtLbl = isEs ? "SIG. AMIGO >" : "NEXT FRIEND >";
+  const HudAaFont &nxf = hudPickFitFont(FONT_UI_MD, nxtLbl, 192);
+  hudDrawAaText(canvas, nxf, nxtLbl, 141, 344 + (66 - (int)nxf.capHeight) / 2,
+                COLOR_WHITE, nxtBg, 1);
+
+  const uint16_t wrgBg = hudCol(COLOR_AMBER_BG, ng);
+  const uint16_t wrgBrd = hudCol(PAL_AMBER, ng);
+  canvas.fillRoundRect(254, 344, 186, 66, 8, wrgBg);
+  canvas.drawRoundRect(254, 344, 186, 66, 8, wrgBrd);
+  const char *wrgLbl = isEs ? "¿OTRO PILOTO?" : "WRONG DRIVER?";
+  const HudAaFont &wrf = hudPickFitFont(FONT_UI_MD, wrgLbl, 174);
+  hudDrawAaText(canvas, wrf, wrgLbl, 347, 344 + (66 - (int)wrf.capHeight) / 2,
+                wrgBrd, wrgBg, 1);
+
+  canvas.fillRoundRect(450, 344, 112, 66, 8, cardBg);
+  canvas.drawRoundRect(450, 344, 112, 66, 8, brd);
+  const char *clLbl = isEs ? "CERRAR" : "CLOSE";
+  const HudAaFont &clf = hudPickFitFont(FONT_UI_MD, clLbl, 100);
+  hudDrawAaText(canvas, clf, clLbl, 506, 344 + (66 - (int)clf.capHeight) / 2,
+                wht, cardBg, 1);
+}
+
+// ============================================================================
+// REASSIGN LAP / STINT TO ANOTHER FRIEND PICKER MODAL
+// ============================================================================
+static void renderReassignDriverOverlay(const HUDState &hs) {
+  const bool ng = hs.nightStageOn;
+  const bool isEs = (hs.uiLang == LANG_ES);
+  const uint16_t bg = hudCol(PAL_BG, ng);
+  const uint16_t surf = hudCol(PAL_SURFACE, ng);
+  const uint16_t brd = hudCol(PAL_BORDER, ng);
+  const uint16_t wht = hudCol(PAL_PRIMARY, ng);
+  const uint16_t mut = hudCol(PAL_MUTED, ng);
+  const uint16_t amb = hudCol(PAL_AMBER, ng);
+
+  canvas.fillScreen(bg);
+
+  // Header (y=0..48)
+  canvas.fillRect(0, 0, SCREEN_WIDTH, 48, surf);
+  canvas.drawFastHLine(0, 48, SCREEN_WIDTH, brd);
+  char hdr[52];
+  const DriverProfile &fromDrv =
+      hs.drivers[s_reassignFromDrvIdx % MAX_DRIVER_PROFILES];
+  if (s_reassignLapHistIdx >= 0) {
+    uint16_t lNum = 0;
+    portENTER_CRITICAL(&s_stintLapMux);
+    if (s_stintLapHist && s_reassignLapHistIdx < (int16_t)s_stintLapCount) {
+      lNum = s_stintLapHist[s_reassignLapHistIdx].lapNum;
+    }
+    portEXIT_CRITICAL(&s_stintLapMux);
+    snprintf(hdr, sizeof(hdr),
+             isEs ? "MOVER VTA L%02u ([%s]) A:" : "REASSIGN L%02u ([%s]) TO:",
+             (unsigned)lNum, fromDrv.tag[0] ? fromDrv.tag : "DRV");
+  } else {
+    snprintf(hdr, sizeof(hdr),
+             isEs ? "MOVER TANDA DE [%s] A:" : "REASSIGN [%s] STINT TO:",
+             fromDrv.tag[0] ? fromDrv.tag : "DRV");
+  }
+  const HudAaFont &hf = hudPickFitFont(FONT_UI_LG, hdr, 466);
+  hudDrawAaText(canvas, hf, hdr, 14, (48 - (int)hf.capHeight) / 2, amb, surf,
+                0);
+
+  const uint16_t clBg = hudCol(COLOR_RED_BG, ng);
+  canvas.fillRoundRect(488, 8, 100, 32, 6, clBg);
+  canvas.drawRoundRect(488, 8, 100, 32, 6, hudCol(PAL_RED, ng));
+  const char *clTxt = isEs ? "CANCELAR" : "CANCEL";
+  const HudAaFont &cf = hudPickFitFont(FONT_UI_SM, clTxt, 90);
+  hudDrawAaText(canvas, cf, clTxt, 538, 8 + (32 - (int)cf.capHeight) / 2, wht,
+                clBg, 1);
+
+  // Build up to 8 candidate friends (prefer created drivers; show first 8 slots)
+  uint8_t cand[8] = {};
+  uint8_t candCnt = 0;
+  uint8_t created[MAX_DRIVER_PROFILES] = {};
+  const uint8_t createdCnt = hudBuildFriendsCreatedDrivers(hs, created);
+  for (uint8_t i = 0; i < createdCnt && candCnt < 8; i++) {
+    cand[candCnt++] = created[i];
+  }
+  for (uint8_t i = 0; i < MAX_DRIVER_PROFILES && candCnt < 8; i++) {
+    bool dup = false;
+    for (uint8_t j = 0; j < candCnt; j++) {
+      if (cand[j] == i) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup)
+      cand[candCnt++] = i;
+  }
+
+  // 2x4 Grid of Drivers (y=60..372, each tile 284x70)
+  for (uint8_t slot = 0; slot < candCnt; slot++) {
+    const uint8_t dIdx = cand[slot];
+    const DriverProfile &d = hs.drivers[dIdx];
+    const int col = slot % 2;
+    const int row = slot / 2;
+    const int bx = 12 + col * 292;
+    const int by = 60 + row * 78;
+    const bool isSame = (dIdx == (s_reassignFromDrvIdx % MAX_DRIVER_PROFILES));
+    const uint16_t sigCol = hudCol(hud_pure::driverSignatureColor565(dIdx), ng);
+    const uint16_t sigTxt = hud_pure::driverSignatureText565(dIdx);
+    const uint16_t tileBg = isSame ? bg : surf;
+    canvas.fillRoundRect(bx, by, 284, 70, 8, tileBg);
+    canvas.drawRoundRect(bx, by, 284, 70, 8, isSame ? brd : sigCol);
+
+    canvas.fillRoundRect(bx + 10, by + 15, 62, 40, 6, sigCol);
+    const HudAaFont &tf = hudPickFitFont(FONT_UI_LG, d.tag, 54);
+    hudDrawAaText(canvas, tf, d.tag, bx + 41,
+                  by + 15 + (40 - (int)tf.capHeight) / 2, sigTxt, sigCol, 1);
+
+    hudDrawAaText(canvas, hudPickFitFont(FONT_UI_LG, d.name, 194), d.name,
+                  bx + 82, by + 12, isSame ? mut : wht, tileBg, 0);
+    char sub[32];
+    if (isSame) {
+      snprintf(sub, sizeof(sub), "%s",
+               isEs ? "PILOTO ACTUAL" : "CURRENT OWNER");
+    } else if (d.bestLapSec > 0.1f) {
+      char bs[16];
+      hud_pure::formatLapTimeMs(d.bestLapSec, bs, sizeof(bs));
+      snprintf(sub, sizeof(sub), "PB %s · %u%s", bs, (unsigned)d.validLaps,
+               isEs ? "V" : "L");
+    } else {
+      snprintf(sub, sizeof(sub), "%s",
+               isEs ? "TOCA PARA MOVER AQUÍ" : "TAP TO MOVE HERE");
+    }
+    hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, sub, 194), sub, bx + 82,
+                  by + 44, isSame ? mut : hudCol(COLOR_CYAN, ng), tileBg, 0);
+  }
+
+  const char *foot =
+      isEs ? "ACTUALIZA TABLA, MEJORES VUELTAS Y ARCHIVO USB/SHEETS"
+           : "UPDATES LEADERBOARD, PBs & USB/SHEETS LOG AUTOMATICALLY";
+  hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SM, foot, 576), foot,
+                SCREEN_WIDTH / 2, 400, mut, bg, 1);
+}
+
+static void handleReassignDriverTapLocked(int16_t tx, int16_t ty) {
+  if (ty <= 52 || ty >= 384) {
+    s_reassignPickerOpen = false;
+    AudioEngine::instance().enqueueTone(1400, 18, 0.18f, 1, 0, false);
+    return;
+  }
+  uint8_t cand[8] = {};
+  uint8_t candCnt = 0;
+  uint8_t created[MAX_DRIVER_PROFILES] = {};
+  const uint8_t createdCnt = hudBuildFriendsCreatedDrivers(S, created);
+  for (uint8_t i = 0; i < createdCnt && candCnt < 8; i++) {
+    cand[candCnt++] = created[i];
+  }
+  for (uint8_t i = 0; i < MAX_DRIVER_PROFILES && candCnt < 8; i++) {
+    bool dup = false;
+    for (uint8_t j = 0; j < candCnt; j++) {
+      if (cand[j] == i) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup)
+      cand[candCnt++] = i;
+  }
+  const int col = (tx >= 300) ? 1 : 0;
+  const int row = (ty - 60) / 78;
+  const int slot = row * 2 + col;
+  if (row >= 0 && row < 4 && slot >= 0 && slot < (int)candCnt) {
+    const uint8_t targetIdx = cand[slot];
+    if (targetIdx != (s_reassignFromDrvIdx % MAX_DRIVER_PROFILES)) {
+      reassignLapsToDriverLocked(s_reassignFromDrvIdx, targetIdx,
+                                 s_reassignLapHistIdx);
+    }
+    s_reassignPickerOpen = false;
+  }
 }
 // ============================================================================
 // INTERACTIVE CAR MOUNT POSITION PICKER (OFF-TRACK & LEVER-ARM OFFSET)
@@ -20676,6 +23143,12 @@ static void renderDisplayScene(const HUDState &hs,
     renderGpsDebugOverlay(hs);
     return;
   }
+  if (s_reassignPickerOpen) {
+    clearSatBadgeHitRect();
+    s_vpCache.valid = false;
+    renderReassignDriverOverlay(hs);
+    return;
+  }
   if (hs.pitOverlayOpen) {
     clearSatBadgeHitRect();
     s_vpCache.valid = false;
@@ -20828,12 +23301,18 @@ static void renderDisplayScene(const HUDState &hs,
   evaluateVehicleSensorAlerts(hs, alerts, alertCount);
 
   const bool showPreflightNow = shouldShowPitPreflight(hs, st);
+  const uint32_t ovNowMs = millis();
+  const hud_pure::ChargePopupState ovChgSnap = hudGetChargePopupSnap();
   const bool hasOverlayNow =
       hs.alarmPopupVisible || hs.ignSleepActive || s_pitRecapOpen ||
       (hs.runState == STATE_FINISHED) ||
       (!HUD_TESTING_DISABLE_ERRORS && hs.storageFullWarn) ||
+      hs.autoDetectTrackReady ||
+      (hs.track.overtakeBannerSec > 0.0f) ||
       (hs.farFromTrackWarn && !hs.farFromTrackDismissed) || (alertCount > 0) ||
-      (hs.toastText[0] && millis() < hs.toastExpireMs) ||
+      (hs.toastText[0] && ovNowMs < hs.toastExpireMs) ||
+      hudGetLapSyncMarkerSnapshot(ovNowMs, nullptr, 0) ||
+      (!ovChgSnap.ledOnly && hud_pure::isChargePopupActive(ovChgSnap, ovNowMs)) ||
       (hs.activeHoldBtn >= 0) || (hs.friendsUnlockHoldMs >= 1500UL) ||
       (hs.activeView == 1 && st.type == TYPE_TRACK &&
        hs.track.brakeBoardActive);
@@ -21653,11 +24132,30 @@ static void renderDisplayScene(const HUDState &hs,
     } else {
       snprintf(deltaStr, sizeof(deltaStr), "%+.2f", (double)shownDeltaText);
       curHeroKey = vpFnvMix(curHeroKey, 0x30U | (holdOn ? 0x40U : 0U) |
-                                            (chasingOverall ? 0x80U : 0U));
+                                            (chasingOverall ? 0x80U : 0U) |
+                                            (hs.friendsModeLocked ? 0x100U : 0U));
       curHeroKey = vpFnvStr(curHeroKey, deltaStr, 20);
       if (holdOn) {
         curHeroKey =
             vpFnvMix(curHeroKey, (uint32_t)lroundf(hs.lastFinishSec * 1000.0f));
+      }
+      if (hs.friendsModeLocked && st.type == TYPE_TRACK) {
+        const float fBestRef = (hs.track.overallBestLapSec > 0.1f)
+                                   ? hs.track.overallBestLapSec
+                                   : hs.track.bestLapSec;
+        const float fLastRef =
+            holdOn ? hs.track.prevLastLapSec : hs.lastFinishSec;
+        const float fCurPred = holdOn ? hs.lastFinishSec : hs.track.predLapSec;
+        const int32_t fBestQ =
+            (fBestRef > 0.1f && fCurPred > 0.1f)
+                ? (int32_t)lroundf((fCurPred - fBestRef) * 100.0f)
+                : 999999;
+        const int32_t fLastQ =
+            (fLastRef > 0.1f && fCurPred > 0.1f)
+                ? (int32_t)lroundf((fCurPred - fLastRef) * 100.0f)
+                : 999999;
+        curHeroKey = vpFnvMix(curHeroKey, (uint32_t)fBestQ);
+        curHeroKey = vpFnvMix(curHeroKey, (uint32_t)fLastQ);
       }
     }
     curHeroKey =
@@ -21771,33 +24269,107 @@ static void renderDisplayScene(const HUDState &hs,
         // Active Delta or 6-Second Finish-Line Freeze (strictly bounded &
         // clipped!)
         if (holdOn) {
-          char hBan[48], hTime[16];
+          char hBan[64], hTime[16];
           hud_pure::formatLapTimeMs(hs.lastFinishSec, hTime, sizeof(hTime));
           const char *resTag =
               (hs.track.lapHoldKind == 2)
-                  ? (isEs ? "MEJOR COCHE" : "CAR BEST")
+                  ? (hs.friendsModeLocked
+                         ? (isEs ? "¡NUEVO P1!" : "NEW P1!")
+                         : (isEs ? "MEJOR COCHE" : "CAR BEST"))
                   : ((hs.track.lapHoldKind == 1)
                          ? (isEs ? "TU MEJOR PB" : "PERSONAL BEST")
                          : (isEs ? "VUELTA" : "LAP DONE"));
           snprintf(hBan, sizeof(hBan), "L%02u  %s  ·  %s",
                    (unsigned)hs.track.lapHoldNo, hTime, resTag);
           const uint16_t hBg = hudCol(PAL_SURFACE, ng);
-          canvas.fillRoundRect(80, 84, 440, 30, 6, hBg);
-          canvas.drawRoundRect(80, 84, 440, 30, 6, brdCol);
-          const HudAaFont &hbf = hudPickFitFont(FONT_UI_MD, hBan, 424);
+          canvas.fillRoundRect(60, 82, 480, 28, 6, hBg);
+          canvas.drawRoundRect(60, 82, 480, 28, 6, brdCol);
+          const HudAaFont &hbf = hudPickFitFont(FONT_UI_MD, hBan, 464);
           hudDrawAaText(canvas, hbf, hBan, SCREEN_WIDTH / 2,
-                        84 + (30 - (int)hbf.capHeight) / 2, textCol, hBg, 1);
+                        82 + (28 - (int)hbf.capHeight) / 2, textCol, hBg, 1);
         }
 
-        const int areaTop = holdOn ? 118 : 84;
-        const int areaBot = 240;
-        const int areaSpan = areaBot - areaTop;
-        const HudAaFont &df =
-            pickTabularNumFont(deltaStr, 568, areaSpan - 6, heroDeltaFonts, 5);
-        const int deltaY = areaTop + (areaSpan - (int)df.capHeight) / 2;
-        drawTabularNumText(canvas, df, deltaStr, SCREEN_WIDTH / 2, deltaY,
-                           hs.colorFillOn ? PAL_PRIMARY : textCol, boxBg, 4,
-                           areaTop, SCREEN_WIDTH - 8, areaSpan);
+        if (hs.friendsModeLocked && st.type == TYPE_TRACK) {
+          // Friends Mode BIG side-by-side dual deltas: VS BEST (left) | VS LAST
+          // (right), sized as large as fits in each 288px half.
+          const float fBestRef = (hs.track.overallBestLapSec > 0.1f)
+                                     ? hs.track.overallBestLapSec
+                                     : hs.track.bestLapSec;
+          const float fLastRef =
+              holdOn ? hs.track.prevLastLapSec : hs.lastFinishSec;
+          const float fCurPred =
+              holdOn ? hs.lastFinishSec : hs.track.predLapSec;
+          const bool hasBestD = (fBestRef > 0.1f && fCurPred > 0.1f);
+          const bool hasLastD = (fLastRef > 0.1f && fCurPred > 0.1f);
+          const float dBest = hasBestD ? (fCurPred - fBestRef) : 0.0f;
+          const float dLast = hasLastD ? (fCurPred - fLastRef) : 0.0f;
+
+          char bestStr[16], lastStr[16];
+          if (hasBestD)
+            snprintf(bestStr, sizeof(bestStr), "%+.2f", (double)dBest);
+          else
+            snprintf(bestStr, sizeof(bestStr), "-.--");
+          if (hasLastD)
+            snprintf(lastStr, sizeof(lastStr), "%+.2f", (double)dLast);
+          else
+            snprintf(lastStr, sizeof(lastStr), "-.--");
+
+          const uint16_t bCol =
+              !hasBestD ? hudCol(PAL_MUTED, ng)
+                        : hudCol(dBest <= -pThresh
+                                     ? PAL_PURPLE
+                                     : (dBest <= 0.0f ? PAL_GREEN : PAL_RED),
+                                 ng);
+          const uint16_t lCol =
+              !hasLastD ? hudCol(PAL_MUTED, ng)
+                        : hudCol(dLast <= 0.0f ? PAL_GREEN : PAL_RED, ng);
+
+          const int areaTop = holdOn ? 114 : 82;
+          const int areaBot = 242;
+          const int lblY = areaTop + 2;
+          const int numTop = areaTop + 24;
+          const int numSpan = areaBot - numTop;
+
+          // Center divider between BEST and LAST halves
+          canvas.drawFastVLine(300, areaTop + 4, areaBot - areaTop - 8,
+                               hudCol(PAL_BORDER, ng));
+
+          // Column headers (compact so the numbers get maximum height)
+          const char *bLbl = isEs ? "VS MEJOR" : "VS BEST";
+          const char *lLbl = isEs ? "VS ÚLTIMA" : "VS LAST";
+          hudDrawAaText(canvas, FONT_UI_SM, bLbl, 150, lblY,
+                        hs.colorFillOn ? PAL_PRIMARY : hudCol(PAL_MUTED, ng),
+                        boxBg, 1);
+          hudDrawAaText(canvas, FONT_UI_SM, lLbl, 450, lblY,
+                        hs.colorFillOn ? PAL_PRIMARY : hudCol(PAL_MUTED, ng),
+                        boxBg, 1);
+
+          // Pick largest tabular font that fits each 286px-wide half
+          static const HudAaFont *const dualDeltaFonts[] = {
+              &FONT_NUM_HERO, &FONT_NUM_XL, &FONT_NUM_LG, &FONT_NUM_MD,
+              &FONT_NUM_SM};
+          const HudAaFont &bf =
+              pickTabularNumFont(bestStr, 286, numSpan - 2, dualDeltaFonts, 5);
+          const int bY = numTop + (numSpan - (int)bf.capHeight) / 2;
+          drawTabularNumText(canvas, bf, bestStr, 150, bY, bCol, boxBg, 6,
+                             numTop, 288, numSpan);
+
+          const HudAaFont &lf =
+              pickTabularNumFont(lastStr, 286, numSpan - 2, dualDeltaFonts, 5);
+          const int lY = numTop + (numSpan - (int)lf.capHeight) / 2;
+          drawTabularNumText(canvas, lf, lastStr, 450, lY, lCol, boxBg, 306,
+                             numTop, 288, numSpan);
+        } else {
+          const int areaTop = holdOn ? 116 : 84;
+          const int areaBot = 240;
+          const int areaSpan = areaBot - areaTop;
+          const HudAaFont &df = pickTabularNumFont(deltaStr, 568, areaSpan - 6,
+                                                   heroDeltaFonts, 5);
+          const int deltaY = areaTop + (areaSpan - (int)df.capHeight) / 2;
+          drawTabularNumText(canvas, df, deltaStr, SCREEN_WIDTH / 2, deltaY,
+                             hs.colorFillOn ? PAL_PRIMARY : textCol, boxBg, 4,
+                             areaTop, SCREEN_WIDTH - 8, areaSpan);
+        }
 
         if (showPreflightNow) {
           drawPitPreflightBar(hs, st, boxBg);
@@ -22080,7 +24652,24 @@ static void renderDisplayScene(const HUDState &hs,
     else
       snprintf(lastBuf, sizeof(lastBuf), "--:--.--");
 
-    if (st.type == TYPE_TRACK) {
+    if (st.type == TYPE_TRACK && hs.friendsModeLocked) {
+      const float fBestRef = (hs.track.overallBestLapSec > 0.1f)
+                                 ? hs.track.overallBestLapSec
+                                 : hs.track.bestLapSec;
+      const float fLastRef =
+          holdOn ? hs.track.prevLastLapSec : hs.lastFinishSec;
+      const float fCurPred = holdOn ? hs.lastFinishSec : hs.track.predLapSec;
+      char dBestBuf[16] = "--.--", dLastBuf[16] = "--.--";
+      if (fBestRef > 0.1f && fCurPred > 0.1f)
+        snprintf(dBestBuf, sizeof(dBestBuf), "%+.2f",
+                 (double)(fCurPred - fBestRef));
+      if (fLastRef > 0.1f && fCurPred > 0.1f)
+        snprintf(dLastBuf, sizeof(dLastBuf), "%+.2f",
+                 (double)(fCurPred - fLastRef));
+      snprintf(metaStr, sizeof(metaStr), "%s %s (%s) · %s %s (%s)",
+               isEs ? "MEJ" : "BEST", bestBuf, dBestBuf,
+               isEs ? "ÚLT" : "LAST", lastBuf, dLastBuf);
+    } else if (st.type == TYPE_TRACK) {
       snprintf(metaStr, sizeof(metaStr), "%s %s  ·  %s %s  ·  L%02u · S%u",
                isEs ? "MEJ" : "BEST", bestBuf, isEs ? "ÚLT" : "LAST", lastBuf,
                (unsigned)max<uint16_t>(1, hs.lapNum),
@@ -22781,10 +25370,36 @@ static void renderDisplayScene(const HUDState &hs,
   }
 #endif
 
-  // Far-From-Track Warning Banner (below Unified Header on Views 0..1)
-  if (hs.farFromTrackWarn && !hs.farFromTrackDismissed && !hs.menuOpen &&
+  // Auto-Detect Nearby Circuit Banner (1-tap load, takes priority over generic
+  // Far-From-Track warning when stationary near a known circuit!)
+  if (hs.autoDetectTrackReady && hs.autoDetectTrackId[0] && !hs.menuOpen &&
       !hs.bleOverlayOpen && !hs.pitOverlayOpen && !hs.alarmPopupVisible &&
       !hs.timeslipOpen && hs.activeView <= 3) {
+    int wy = (hs.activeView <= 1) ? 79 : 44;
+    if (!HUD_TESTING_DISABLE_ERRORS && hs.storageFullWarn) {
+      wy += 42;
+    }
+    char adMsg[64];
+    snprintf(adMsg, sizeof(adMsg),
+             isEs ? "%s (%.1fkm) · TOCA CARGAR" : "%s (%.1fkm) · TAP TO LOAD",
+             hs.autoDetectTrackName, (double)hs.autoDetectTrackDistKm);
+    const uint16_t adBg = hudCol(COLOR_EMERALD_BG, ng);
+    const uint16_t adBrd = hudCol(COLOR_EMERALD_BRIGHT, ng);
+    canvas.fillRoundRect(20, wy, 502, 38, 8, adBg);
+    canvas.drawRoundRect(20, wy, 502, 38, 8, adBrd);
+    const HudAaFont &adf = hudPickFitFont(FONT_UI_MD, adMsg, 486);
+    hudDrawAaText(canvas, adf, adMsg, 271,
+                  wy + (38 - (int)adf.capHeight) / 2, adBrd, adBg, 1);
+    // Dismiss 'X' pill on right (x=528..580)
+    const uint16_t xBg = hudCol(PAL_SURFACE, ng);
+    canvas.fillRoundRect(528, wy, 52, 38, 8, xBg);
+    canvas.drawRoundRect(528, wy, 52, 38, 8, hudCol(PAL_BORDER, ng));
+    hudDrawAaText(canvas, FONT_UI_MD, "X", 554,
+                  wy + (38 - (int)FONT_UI_MD.capHeight) / 2,
+                  hudCol(PAL_MUTED, ng), xBg, 1);
+  } else if (hs.farFromTrackWarn && !hs.farFromTrackDismissed && !hs.menuOpen &&
+             !hs.bleOverlayOpen && !hs.pitOverlayOpen &&
+             !hs.alarmPopupVisible && !hs.timeslipOpen && hs.activeView <= 3) {
     int wy = (hs.activeView <= 1) ? 79 : 44;
     if (!HUD_TESTING_DISABLE_ERRORS && hs.storageFullWarn) {
       wy += 42;
@@ -22809,6 +25424,48 @@ static void renderDisplayScene(const HUDState &hs,
     hudDrawAaText(canvas, fftf, fftMsg, SCREEN_WIDTH / 2,
                   wy + (38 - (int)fftf.capHeight) / 2, hudCol(COLOR_AMBER, ng),
                   fftBg, 1);
+  }
+
+  // Celebratory Overtake Banner on S/F Crossing (3.5s)
+  if (st.type == TYPE_TRACK && hs.track.overtakeBannerSec > 0.0f &&
+      hs.track.overtakeNewPos > 0 && !hs.menuOpen && !hs.pitOverlayOpen &&
+      !hs.alarmPopupVisible && !s_pitRecapOpen && hs.activeView <= 1) {
+    const bool isP1 = (hs.track.overtakeNewPos == 1);
+    const uint16_t ovBg = hudCol(isP1 ? COLOR_PURPLE_BG : COLOR_EMERALD_BG, ng);
+    const uint16_t ovBrd = hudCol(isP1 ? PAL_PURPLE : PAL_GREEN, ng);
+    char ovTxt[56];
+    if (isP1 && hs.track.overtakeBeatenTag[0]) {
+      if (!isEs) {
+        snprintf(ovTxt, sizeof(ovTxt), "NEW P1! BEAT %s BY %.2fs",
+                 hs.track.overtakeBeatenTag,
+                 (double)hs.track.overtakeMarginSec);
+      } else {
+        snprintf(ovTxt, sizeof(ovTxt), "¡NUEVO P1! -%.2fs A %s",
+                 (double)hs.track.overtakeMarginSec,
+                 hs.track.overtakeBeatenTag);
+      }
+    } else if (hs.track.overtakeBeatenTag[0]) {
+      if (isEs) {
+        snprintf(ovTxt, sizeof(ovTxt), "^ P%u! -%.2fs A %s",
+                 (unsigned)hs.track.overtakeNewPos,
+                 (double)hs.track.overtakeMarginSec,
+                 hs.track.overtakeBeatenTag);
+      } else {
+        snprintf(ovTxt, sizeof(ovTxt), "^ P%u! BEAT %s BY %.2fs",
+                 (unsigned)hs.track.overtakeNewPos,
+                 hs.track.overtakeBeatenTag,
+                 (double)hs.track.overtakeMarginSec);
+      }
+    } else {
+      snprintf(ovTxt, sizeof(ovTxt), isEs ? "¡SUBISTE A P%u!" : "UP TO P%u!",
+               (unsigned)hs.track.overtakeNewPos);
+    }
+    canvas.fillRoundRect(40, 80, 520, 34, 8, ovBg);
+    canvas.drawRoundRect(40, 80, 520, 34, 8, ovBrd);
+    canvas.drawRoundRect(41, 81, 518, 32, 7, ovBrd);
+    const HudAaFont &ovf = hudPickFitFont(FONT_UI_MD, ovTxt, 502);
+    hudDrawAaText(canvas, ovf, ovTxt, SCREEN_WIDTH / 2,
+                  80 + (34 - (int)ovf.capHeight) / 2, ovBrd, ovBg, 1);
   }
 
   // Sensor Alert Cue Pill (Views 0..3) & Out-of-Range Popup Modal
@@ -23640,9 +26297,203 @@ static void renderImuCalOverlay(const HUDState &hs) {
   }
 }
 
+static void renderLapSyncMarkerOverlay(const HUDState &hs, uint32_t nowMs) {
+  if (hs.menuOpen || hs.powerPhase != PHASE_RUN)
+    return;
+  char code[20] = "";
+  if (!hudGetLapSyncMarkerSnapshot(nowMs, code, sizeof(code)))
+    return;
+  portENTER_CRITICAL(&hudFastMux());
+  if (s_lapSyncShownFrames < 250U)
+    s_lapSyncShownFrames++;
+  portEXIT_CRITICAL(&hudFastMux());
+  // High-contrast optical slate pill centered at top for camera frame sync
+  const HudAaFont &f = FONT_UI_MD;
+  const int pw = constrain(hudTextWidth(f, code) + 28, 148, 224);
+  const int ph = 32;
+  const int px = (SCREEN_WIDTH - pw) / 2;
+  const int py = 6;
+  canvas.fillRoundRect(px - 2, py - 2, pw + 4, ph + 4, 7, COLOR_CYAN);
+  canvas.fillRoundRect(px, py, pw, ph, 5, COLOR_WHITE);
+  canvas.drawRoundRect(px, py, pw, ph, 5, COLOR_BG);
+  canvas.drawRoundRect(px + 1, py + 1, pw - 2, ph - 2, 4, COLOR_BG);
+  hudDrawAaText(canvas, f, code, px + pw / 2,
+                py + (ph - (int)f.capHeight) / 2, COLOR_BG, COLOR_WHITE, 1);
+}
+
+static void drawTransferOverlayCard(const HUDState &hs, const HudXferUiSnap &xf,
+                                    uint32_t nowMs) {
+  const bool ng = hs.nightStageOn;
+  const bool isEs = (hs.uiLang == LANG_ES);
+  const bool isUsb =
+      (xf.kind == XFER_UI_USB_RX || xf.kind == XFER_UI_USB_TX);
+  const bool isRx =
+      (xf.kind == XFER_UI_USB_RX || xf.kind == XFER_UI_BLE_RX);
+
+  uint16_t accent = hudCol(COLOR_CYAN, ng);
+  if (xf.doneOk)
+    accent = hudCol(COLOR_EMERALD_BRIGHT, ng);
+  else if (xf.doneErr)
+    accent = hudCol(COLOR_RED, ng);
+  else if (xf.saving)
+    accent = hudCol(COLOR_AMBER, ng);
+
+  const uint16_t cardBg = hudCol(COLOR_PANEL, ng);
+  const int cx = 42, cy = 86, cw = 516, ch = 276;
+  canvas.fillRoundRect(cx, cy, cw, ch, 16, cardBg);
+  canvas.drawRoundRect(cx, cy, cw, ch, 16, accent);
+  canvas.drawRoundRect(cx + 1, cy + 1, cw - 2, ch - 2, 15, accent);
+
+  // Top transport pill
+  const char *busTag = isUsb ? "USB SERIAL" : "BLE SYNC";
+  canvas.fillRoundRect(SCREEN_WIDTH / 2 - 68, cy + 16, 136, 26, 13, COLOR_BG);
+  canvas.drawRoundRect(SCREEN_WIDTH / 2 - 68, cy + 16, 136, 26, 13, accent);
+  hudDrawAaText(canvas, FONT_UI_SUB, busTag, SCREEN_WIDTH / 2, cy + 23, accent,
+                COLOR_BG, 1);
+
+  // Main state title
+  const char *title = nullptr;
+  if (xf.doneOk) {
+    title = isEs ? "DESCARGA COMPLETA" : "TRANSFER COMPLETE";
+  } else if (xf.doneErr) {
+    title = isEs ? "ERROR TRANSFERENCIA" : "TRANSFER ERROR";
+  } else if (xf.saving) {
+    title = isEs ? "GUARDANDO EN FLASH..." : "SAVING TO FLASH...";
+  } else if (isRx) {
+    title = isEs ? "DESCARGANDO PISTA..." : "DOWNLOADING TRACK...";
+  } else {
+    title = isEs ? "ENVIANDO DATOS..." : "SENDING DATA...";
+  }
+  hudDrawAaText(canvas, hudPickFitFont(FONT_UI_XL, title, cw - 40), title,
+                SCREEN_WIDTH / 2, cy + 58, hudCol(COLOR_WHITE, ng), cardBg, 1);
+
+  // File name
+  const char *fn = xf.fileName[0] ? xf.fileName : "track.json";
+  hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, fn, cw - 48), fn,
+                SCREEN_WIDTH / 2, cy + 114, accent, cardBg, 1);
+
+  // Progress bar
+  const int bx = cx + 34, by = cy + 156, bw = cw - 68, bh = 24;
+  canvas.fillRoundRect(bx, by, bw, bh, 12, COLOR_BG);
+  canvas.drawRoundRect(bx, by, bw, bh, 12, hudCol(COLOR_BORDER, ng));
+  if (xf.bytesTotal > 0 || xf.doneOk) {
+    const float frac =
+        xf.doneOk
+            ? 1.0f
+            : constrain((float)xf.bytesDone / (float)max<uint32_t>(1U, xf.bytesTotal),
+                        0.0f, 1.0f);
+    const int fw = max(14, (int)lroundf((float)(bw - 4) * frac));
+    canvas.fillRoundRect(bx + 2, by + 2, fw, bh - 4, 10, accent);
+  } else {
+    // Animated indeterminate progress sweep for streaming BLE PUT
+    const int segW = 110;
+    const int span = max(1, bw - 4 - segW);
+    const int pos = (int)((nowMs / 8UL) % (uint32_t)(span * 2));
+    const int ox = (pos <= span) ? pos : (span * 2 - pos);
+    canvas.fillRoundRect(bx + 2 + ox, by + 2, segW, bh - 4, 10, accent);
+  }
+
+  // Percentage + KB readout
+  char statsBuf[48];
+  if (xf.bytesTotal > 0) {
+    const int pct =
+        xf.doneOk ? 100
+                  : constrain((int)lroundf((float)xf.bytesDone * 100.0f /
+                                           (float)xf.bytesTotal),
+                              0, 100);
+    snprintf(statsBuf, sizeof(statsBuf), "%d%% · %.1f / %.1f KB", pct,
+             (double)xf.bytesDone / 1024.0, (double)xf.bytesTotal / 1024.0);
+  } else if (xf.bytesDone > 0) {
+    snprintf(statsBuf, sizeof(statsBuf), "%.1f KB",
+             (double)xf.bytesDone / 1024.0);
+  } else {
+    snprintf(statsBuf, sizeof(statsBuf), "%s",
+             isEs ? "CONECTANDO..." : "CONNECTING...");
+  }
+  hudDrawAaText(canvas, FONT_UI_MD, statsBuf, SCREEN_WIDTH / 2, cy + 196,
+                hudCol(COLOR_WHITE, ng), cardBg, 1);
+
+  // Detail footer
+  const char *det =
+      xf.detail[0] ? xf.detail
+                   : (isEs ? "No desconectes el HUD" : "Do not disconnect HUD");
+  hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SUB, det, cw - 48), det,
+                SCREEN_WIDTH / 2, cy + 236, hudCol(COLOR_MUTED, ng), cardBg, 1);
+}
+
+static void hudRenderTransferOverlayImmediate() {
+  if (!s_canvasReady)
+    return;
+  HudXferUiSnap xf;
+  const uint32_t nowMs = millis();
+  if (!hudGetTransferUiSnap(nowMs, xf))
+    return;
+  if (S.screenTimedOut) {
+    DisplayFastEngine::instance().waitIdle();
+    amoled.disp_wakeup();
+    delay(40);
+    S.screenTimedOut = false;
+    S.screenIdleSec = 0.0f;
+  }
+  uint8_t oledPct = constrain(S.scrBrightPct, (uint8_t)15, (uint8_t)100);
+  s_pendingAmoledBrt = (uint8_t)constrain(
+      (int)lroundf((float)oledPct * 255.0f / 100.0f), 38, 255);
+  canvas.fillScreen(COLOR_BG);
+  drawTransferOverlayCard(S, xf, nowMs);
+  s_vpCache.valid = false;
+  s_canvasHasLiveFrame = false;
+  pushCanvasToAmoled();
+  DisplayFastEngine::instance().waitIdle();
+}
+
+static void drawOnChargeBannerOverlay(const HUDState &hs, uint32_t nowMs) {
+  const hud_pure::ChargePopupState chgSt = hudGetChargePopupSnap();
+  if (chgSt.ledOnly || !hud_pure::isChargePopupActive(chgSt, nowMs))
+    return;
+  const bool ng = hs.nightStageOn;
+  const bool isEs = (hs.uiLang == LANG_ES);
+  const bool isFull = (hs.chgStatus == 3 && hs.vbusPresent);
+  // Compact top-center charging banner when plugged in while HUD is active
+  const uint16_t accent =
+      hudCol(isFull ? COLOR_CYAN
+                    : (hs.battPct <= 20 ? COLOR_AMBER : COLOR_EMERALD_BRIGHT),
+             ng);
+  const int bw = 340, bh = 56;
+  const int bx = (SCREEN_WIDTH - bw) / 2;
+  const int by = 52;
+  canvas.fillRoundRect(bx, by, bw, bh, 12, COLOR_BG);
+  canvas.drawRoundRect(bx, by, bw, bh, 12, accent);
+  canvas.drawRoundRect(bx + 1, by + 1, bw - 2, bh - 2, 11, accent);
+
+  // Small battery icon on left of banner
+  const int ix = bx + 16, iy = by + 15, iw = 40, ih = 24;
+  canvas.drawRoundRect(ix, iy, iw, ih, 4, hudCol(COLOR_WHITE, ng));
+  canvas.fillRect(ix + iw, iy + 7, 4, 10, hudCol(COLOR_WHITE, ng));
+  const int fw = constrain(((iw - 6) * (int)hs.battPct) / 100, 3, iw - 6);
+  canvas.fillRoundRect(ix + 3, iy + 3, fw, ih - 6, 2, accent);
+
+  char msg[40];
+  snprintf(msg, sizeof(msg), "%s · %u%%",
+           isFull ? (isEs ? "CARGA COMPLETA" : "BATTERY FULL")
+                  : (isEs ? "CARGANDO" : "CHARGING"),
+           (unsigned)hs.battPct);
+  hudDrawAaText(canvas, hudPickFitFont(FONT_UI_MD, msg, bw - 82), msg,
+                ix + iw + 16, by + 18, accent, COLOR_BG, 0);
+}
+
 void renderDisplayFrame(const HUDState &hs, const HudDisplayNote &preNote) {
   if (!s_canvasReady)
     return;
+  const uint32_t nowMs = millis();
+  HudXferUiSnap xfSnap;
+  if (hudGetTransferUiSnap(nowMs, xfSnap)) {
+    canvas.fillScreen(COLOR_BG);
+    drawTransferOverlayCard(hs, xfSnap, nowMs);
+    s_vpCache.valid = false;
+    s_canvasHasLiveFrame = false;
+    pushCanvasToAmoled();
+    return;
+  }
   if (s_touchCalStep > 0) {
     renderTouchCalOverlay();
     s_canvasHasLiveFrame = false;
@@ -23657,7 +26508,6 @@ void renderDisplayFrame(const HUDState &hs, const HudDisplayNote &preNote) {
     return;
   }
   HudSevereAlertState sevSnap;
-  const uint32_t nowMs = millis();
   if (getHudSevereAlertSnapshot(nowMs, sevSnap)) {
     renderSevereAlertOverlay(hs, sevSnap, nowMs);
     s_vpCache.valid = false;
@@ -23667,10 +26517,451 @@ void renderDisplayFrame(const HUDState &hs, const HudDisplayNote &preNote) {
   }
   renderDisplayScene(hs, preNote);
   renderHudToast(hs);
+  renderLapSyncMarkerOverlay(hs, nowMs);
+  drawOnChargeBannerOverlay(hs, nowMs);
   drawHoldPreviewOverlay(hs);
   drawLedTestOverlay(hs);
+  if (s_showModeActive) {
+    const bool ng = hs.nightStageOn;
+    const bool isEs = (hs.uiLang == LANG_ES);
+    static const char *const kSceneEn[SHOW_MODE_SCENE_COUNT] = {
+        "AUTO-DETECT CIRCUIT",    "AUTO-RIVAL + PROJ ^P2",
+        "CHRONO + PROJ P1!",      "OVERTAKE + LED WAVE",
+        "NEW P1 + PURPLE WAVE",   "PASS THE HUD CARD",
+        "REASSIGN WRONG DRIVER",  "FRIENDS STANDINGS",
+        "COLOR LAPS & SWAP"};
+    static const char *const kSceneEs[SHOW_MODE_SCENE_COUNT] = {
+        "AUTO-DETECTAR CIRCUITO", "AUTO-RIVAL + PROY ^P2",
+        "CRONO + PROY P1!",       "ADELANTAMIENTO + LED",
+        "NUEVO P1 + OLA MORADA",  "TARJETA PASA EL HUD",
+        "CAMBIAR PILOTO VTA",     "CLASIF. AMIGOS",
+        "VUELTAS Y CAMBIO"};
+    const uint8_t sc = s_showModeScene % SHOW_MODE_SCENE_COUNT;
+    const char *scName = isEs ? kSceneEs[sc] : kSceneEn[sc];
+    const uint16_t barBg = hudCol(PAL_BG, ng);
+    const uint16_t barBrd = hudCol(COLOR_PURPLE, ng);
+    // Compact top-most micro-ribbon (y=0..22) so zero lower UI buttons collide!
+    canvas.fillRect(0, 0, SCREEN_WIDTH, 22, barBg);
+    canvas.drawFastHLine(0, 21, SCREEN_WIDTH, barBrd);
+    const float frac =
+        constrain(s_showModeElapsedSec / SHOW_MODE_SCENE_DUR_SEC, 0.0f, 1.0f);
+    const int progW = (int)lroundf((float)SCREEN_WIDTH * frac);
+    if (progW > 0) {
+      canvas.fillRect(0, 19, progW, 3, hudCol(COLOR_EMERALD_BRIGHT, ng));
+    }
+    char leftLbl[48];
+    snprintf(leftLbl, sizeof(leftLbl), "SHOW %u/%u · %s", (unsigned)(sc + 1U),
+             (unsigned)SHOW_MODE_SCENE_COUNT, scName);
+    hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SUB, leftLbl, 412), leftLbl,
+                  8, 3, hudCol(COLOR_CYAN, ng), barBg, 0);
+    const char *rHint =
+        s_showModePaused
+            ? (isEs ? "PAUSA | TOCA=SIG | X" : "PAUSED | TAP=NEXT | X")
+            : (isEs ? "< ANT | SIG > | SALIR" : "< PREV | NEXT > | EXIT");
+    hudDrawAaText(canvas, hudPickFitFont(FONT_UI_SUB, rHint, 174), rHint, 592,
+                  3, hudCol(COLOR_AMBER, ng), barBg, 2);
+  }
   s_canvasHasLiveFrame = true;
   pushCanvasToAmoled();
+}
+
+static void applyTrackShowSceneLocked(uint8_t sceneIdx, float tInScene) {
+  sceneIdx %= SHOW_MODE_SCENE_COUNT;
+  s_showModeScene = sceneIdx;
+
+  // Reset modal flags cleanly before applying the scene
+  S.menuOpen = false;
+  S.bleOverlayOpen = false;
+  S.gpsDebugOpen = false;
+  S.timeslipOpen = false;
+  S.recce.active = false;
+  S.alarmPopupVisible = false;
+  S.pitOverlayOpen = false;
+  S.friendsModeLocked = false;
+  S.friendsOverlayTab = 0;
+  s_pitLapsViewOpen = false;
+  s_pitRecapOpen = false;
+  s_reassignPickerOpen = false;
+  s_handoverPromptActive = false;
+  S.autoDetectTrackReady = false;
+  S.farFromTrackWarn = false;
+  S.track.overtakeBannerSec = 0.0f;
+  S.track.lapHoldSec = 0.0f;
+  S.track.lapHoldKind = 0;
+  S.toastText[0] = '\0';
+  S.toastExpireMs = 0;
+
+  S.stageIdx = 0;
+  S.freeStageType = TYPE_TRACK;
+  S.demoSimOn = true;
+  S.gpsFixOk = true;
+  S.ubloxOnline = true;
+  S.satsUsed = 18;
+  S.satsTracked = 24;
+  S.hdop = 0.8f;
+  strlcpy(S.activeTrackName, "CIRCUITO KOTARR", sizeof(S.activeTrackName));
+  S.activeStintNum = 2;
+  S.lapNum = 4;
+
+  // Seed 4 realistic color-coded friends
+  auto seedDrv = [](DriverProfile &d, const char *name, const char *tag,
+                    float best, float s1, float s2, float s3, uint16_t laps) {
+    strlcpy(d.name, name, sizeof(d.name));
+    strlcpy(d.tag, tag, sizeof(d.tag));
+    d.bestLapSec = best;
+    d.bestSec[0] = s1;
+    d.bestSec[1] = s2;
+    d.bestSec[2] = s3;
+    d.validLaps = laps;
+    d.stintCount = 2;
+    d.stintLapNum = laps + 1;
+  };
+  for (uint8_t i = 0; i < MAX_DRIVER_PROFILES; i++) {
+    S.drivers[i] = DriverProfile();
+    snprintf(S.drivers[i].name, sizeof(S.drivers[i].name), "DRIVER %u",
+             (unsigned)(i + 1));
+    snprintf(S.drivers[i].tag, sizeof(S.drivers[i].tag), "D%02u",
+             (unsigned)(i + 1));
+  }
+  seedDrv(S.drivers[0], "JUAN", "JUA", 65.12f, 21.10f, 23.20f, 20.82f, 4);
+  seedDrv(S.drivers[1], "ALEX", "ALE", 64.52f, 20.92f, 22.95f, 20.65f, 6);
+  seedDrv(S.drivers[2], "MARCOS", "MAR", 64.78f, 21.05f, 23.02f, 20.71f, 5);
+  seedDrv(S.drivers[3], "CARLOS", "CAR", 65.94f, 21.45f, 23.51f, 20.98f, 3);
+  seedDrv(S.drivers[4], "SOFIA", "SOF", 66.20f, 21.60f, 23.60f, 21.00f, 2);
+  seedDrv(S.drivers[5], "DIEGO", "DIE", 0.0f, 0.0f, 0.0f, 0.0f, 0);
+
+  S.activeDriverIdx = 0; // JUAN (Emerald)
+  S.track.bestLapSec = S.drivers[0].bestLapSec;
+  S.track.overallBestLapSec = S.drivers[1].bestLapSec;
+  strlcpy(S.track.overallBestTag, "ALE", sizeof(S.track.overallBestTag));
+  for (int i = 0; i < 3; i++) {
+    S.track.bestSec[i] = S.drivers[0].bestSec[i];
+    S.track.overallBestSec[i] = S.drivers[1].bestSec[i];
+  }
+  S.track.curLapFlag = LAP_VALID;
+  S.track.totalRankedDrivers = 5;
+
+  // Populate demo stint lap history
+  portENTER_CRITICAL(&s_stintLapMux);
+  if (s_stintLapHist) {
+    s_stintLapCount = 0;
+    s_stintLapScroll = 0;
+    auto pushL = [&](uint16_t ln, uint8_t dIdx, const char *tg, float sec,
+                     float s1, float s2, float s3, float top, LapFlag fl) {
+      if (s_stintLapCount >= STINT_LAP_HISTORY_CAP)
+        return;
+      StintLapRecord r = {};
+      r.lapNum = ln;
+      r.driverIdx = dIdx;
+      strlcpy(r.driverTag, tg, sizeof(r.driverTag));
+      r.lapSec = sec;
+      r.sec[0] = s1;
+      r.sec[1] = s2;
+      r.sec[2] = s3;
+      r.topSpeedKph = top;
+      r.flag = fl;
+      s_stintLapHist[s_stintLapCount++] = r;
+    };
+    pushL(1, 1, "ALE", 64.52f, 20.92f, 22.95f, 20.65f, 144.0f, LAP_VALID);
+    pushL(2, 2, "MAR", 64.78f, 21.05f, 23.02f, 20.71f, 142.0f, LAP_VALID);
+    pushL(3, 3, "CAR", 65.94f, 21.45f, 23.51f, 20.98f, 139.0f, LAP_VALID);
+    pushL(4, 0, "JUA", 65.12f, 21.10f, 23.20f, 20.82f, 145.0f, LAP_VALID);
+    pushL(5, 0, "JUA", 64.21f, 20.85f, 22.80f, 20.56f, 148.0f, LAP_VALID);
+  }
+  portEXIT_CRITICAL(&s_stintLapMux);
+
+  const float u = constrain(tInScene / SHOW_MODE_SCENE_DUR_SEC, 0.0f, 1.0f);
+
+  switch (sceneIdx) {
+  case 0: // Auto-Detect Circuit on Arrival (stationary pre-flight + 1-tap green banner)
+    S.activeView = 0;
+    S.runState = STATE_IDLE;
+    S.speedKph = 0.0f;
+    S.displaySpeedKph = 0.0f;
+    S.rpm = 900;
+    S.gear = 0;
+    S.deltaSec = 0.0f;
+    strlcpy(S.activeTrackName, "FREE TRACK", sizeof(S.activeTrackName));
+    S.autoDetectTrackReady = true;
+    strlcpy(S.autoDetectTrackId, "ES_KOTARR", sizeof(S.autoDetectTrackId));
+    strlcpy(S.autoDetectTrackName, "CIRCUITO KOTARR",
+            sizeof(S.autoDetectTrackName));
+    S.autoDetectTrackDistKm = 0.4f;
+    s_handoverPromptActive = true;
+    break;
+
+  case 1: // Live Auto-Rival (VS MAR) + Projected Climb ^P2 on Delta View
+    S.activeView = 0;
+    S.runState = STATE_RUNNING;
+    S.deltaTargetMode = (uint8_t)hud_pure::DELTA_TGT_AUTO_RIVAL;
+    S.friendsChaseLeader = true;
+    S.track.activeRivalIdx = 2;
+    strlcpy(S.track.activeRivalTag, "MAR", sizeof(S.track.activeRivalTag));
+    S.speedKph = 118.0f + 22.0f * sinf(u * 3.14159f);
+    S.displaySpeedKph = S.speedKph;
+    S.rpm = 5600 + (uint16_t)(900.0f * sinf(u * 3.14159f));
+    S.gear = 4;
+    S.elapsedSec = 31.4f + tInScene;
+    S.deltaSec = -0.12f - 0.34f * u; // Pulling ahead of MAR!
+    S.track.predLapSec = 64.78f + S.deltaSec;
+    S.track.curRankPos = 3;
+    S.track.projRankPos = 2;
+    S.track.projRankDelta = 1;
+    S.track.curSec[0] = 20.98f;
+    S.track.curSecState[0] = 1;
+    break;
+
+  case 2: // Pushing for P1! (Purple pill) on Chrono View
+    S.activeView = 1;
+    S.runState = STATE_RUNNING;
+    S.deltaTargetMode = (uint8_t)hud_pure::DELTA_TGT_AUTO_RIVAL;
+    S.friendsChaseLeader = true;
+    S.track.activeRivalIdx = 1;
+    strlcpy(S.track.activeRivalTag, "ALE", sizeof(S.track.activeRivalTag));
+    S.speedKph = 136.0f + 14.0f * u;
+    S.displaySpeedKph = S.speedKph;
+    S.rpm = 6200 + (uint16_t)(550.0f * u);
+    S.gear = 5;
+    S.elapsedSec = 48.2f + tInScene;
+    S.deltaSec = -0.31f - 0.14f * u;
+    S.track.predLapSec = 64.52f + S.deltaSec;
+    S.track.curRankPos = 3;
+    S.track.projRankPos = 1;
+    S.track.projRankDelta = 2;
+    S.track.curSec[0] = 20.85f;
+    S.track.curSecState[0] = 2;
+    S.track.curSec[1] = 22.80f;
+    S.track.curSecState[1] = 2;
+    S.track.lastCrossedIdx = 1;
+    break;
+
+  case 3: // Overtake Celebration (Beat Marcos -> P2 + Emerald LED Wave!)
+    S.activeView = 0;
+    S.runState = STATE_RUNNING;
+    S.deltaTargetMode = (uint8_t)hud_pure::DELTA_TGT_AUTO_RIVAL;
+    S.track.activeRivalIdx = 1;
+    strlcpy(S.track.activeRivalTag, "ALE", sizeof(S.track.activeRivalTag));
+    S.speedKph = 142.0f;
+    S.displaySpeedKph = 142.0f;
+    S.rpm = 6450;
+    S.gear = 5;
+    S.elapsedSec = 1.8f + tInScene;
+    S.lastFinishSec = 64.54f;
+    S.deltaSec = -0.24f;
+    S.track.predLapSec = 64.54f;
+    S.track.curRankPos = 2;
+    S.track.projRankPos = 2;
+    S.track.projRankDelta = 0;
+    S.track.overtakeBannerSec = max(0.5f, 3.5f - tInScene * 0.5f);
+    S.track.overtakeNewPos = 2;
+    S.track.overtakeGain = 1;
+    strlcpy(S.track.overtakeBeatenTag, "MAR", sizeof(S.track.overtakeBeatenTag));
+    S.track.overtakeMarginSec = 0.24f;
+    break;
+
+  case 4: // NEW P1 Celebration (Beat Alex -> P1 + Purple LED Wave!)
+    S.activeView = 0;
+    S.runState = STATE_RUNNING;
+    S.deltaTargetMode = (uint8_t)hud_pure::DELTA_TGT_LEADER;
+    S.track.activeRivalIdx = 0;
+    strlcpy(S.track.activeRivalTag, "JUA", sizeof(S.track.activeRivalTag));
+    S.drivers[0].bestLapSec = 64.21f;
+    S.track.bestLapSec = 64.21f;
+    S.track.overallBestLapSec = 64.21f;
+    strlcpy(S.track.overallBestTag, "JUA", sizeof(S.track.overallBestTag));
+    S.speedKph = 148.0f;
+    S.displaySpeedKph = 148.0f;
+    S.rpm = 6700;
+    S.gear = 5;
+    S.elapsedSec = 2.1f + tInScene;
+    S.lastFinishSec = 64.21f;
+    S.deltaSec = -0.31f;
+    S.track.predLapSec = 64.21f;
+    S.track.curRankPos = 1;
+    S.track.projRankPos = 1;
+    S.track.projRankDelta = 0;
+    S.track.lapHoldSec = 3.5f;
+    S.track.lapHoldKind = 2;
+    S.track.lapHoldNo = 5;
+    S.track.overtakeBannerSec = max(0.5f, 3.5f - tInScene * 0.5f);
+    S.track.overtakeNewPos = 1;
+    S.track.overtakeGain = 2;
+    strlcpy(S.track.overtakeBeatenTag, "ALE", sizeof(S.track.overtakeBeatenTag));
+    S.track.overtakeMarginSec = 0.31f;
+    break;
+
+  case 5: // "Pass the HUD" Stint Card (Rank Move P3 -> P1!, 3 Action Buttons)
+    S.activeView = 0;
+    S.runState = STATE_IDLE;
+    S.speedKph = 0.0f;
+    S.displaySpeedKph = 0.0f;
+    S.drivers[0].bestLapSec = 64.21f;
+    S.drivers[0].bestSec[0] = 20.85f;
+    S.drivers[0].bestSec[1] = 22.80f;
+    S.drivers[0].bestSec[2] = 20.20f; // Theo 63.85 (-0.36s)
+    S.track.bestLapSec = 64.21f;
+    S.track.overallBestLapSec = 64.21f;
+    s_pitRecapDrvIdx = 0;
+    strlcpy(s_pitRecapDrvTag, "JUA", sizeof(s_pitRecapDrvTag));
+    s_pitRecapStartRank = 3;
+    s_pitRecapLaps = 5;
+    s_pitRecapBestSec = 64.21f;
+    s_pitRecapOverallSec = 64.21f;
+    s_pitRecapTopSpeedKph = 148.0f;
+    s_pitRecapPeakG = 1.24f;
+    s_pitRecapNewPb = true;
+    s_pitRecapTookP1 = true;
+    s_pitRecapOpen = true;
+    break;
+
+  case 6: // Wrong Driver? Reassign Stint Picker Modal
+    S.runState = STATE_IDLE;
+    S.speedKph = 0.0f;
+    s_reassignFromDrvIdx = 0;
+    s_reassignLapHistIdx = -1;
+    s_reassignPickerOpen = true;
+    break;
+
+  case 7: // Friends Standings Leaderboard + 3-Way Auto-Rival Toggle
+    S.runState = STATE_IDLE;
+    S.speedKph = 0.0f;
+    S.drivers[0].bestLapSec = 64.21f;
+    S.track.overallBestLapSec = 64.21f;
+    strlcpy(S.track.overallBestTag, "JUA", sizeof(S.track.overallBestTag));
+    S.friendsModeLocked = true;
+    S.pitOverlayOpen = true;
+    S.pitTab = PIT_TAB_DRIVERS;
+    S.friendsOverlayTab = 1;
+    S.friendsSummaryReady = true;
+    S.friendsLastSummaryDriverIdx = 0;
+    S.friendsStintLaps = 5;
+    S.friendsStintBestSec = 64.21f;
+    S.friendsStintTopSpeedKph = 148.0f;
+    S.friendsStintMaxG = 1.24f;
+    S.deltaTargetMode = (uint8_t)hud_pure::DELTA_TGT_AUTO_RIVAL;
+    strlcpy(S.track.activeRivalTag, "ALE", sizeof(S.track.activeRivalTag));
+    break;
+
+  case 8: // Color-Coded Stint Laps Table (Tap Row = Reassign)
+    S.runState = STATE_IDLE;
+    S.speedKph = 0.0f;
+    S.pitOverlayOpen = true;
+    s_pitLapsViewOpen = true;
+    break;
+  }
+}
+
+static void startTrackShowModeLocked() {
+  if (s_showModeActive)
+    return;
+  if (!s_showModeBackup) {
+    s_showModeBackup =
+        (ShowModeBackup *)ps_malloc(sizeof(ShowModeBackup));
+    if (!s_showModeBackup) {
+      s_showModeBackup =
+          (ShowModeBackup *)malloc(sizeof(ShowModeBackup));
+    }
+  }
+  if (!s_showModeBackup) {
+    showHudToast("SHOW MODE: LOW RAM", COLOR_RED, 1400);
+    return;
+  }
+  s_showModeBackup->hud = S;
+  portENTER_CRITICAL(&s_stintLapMux);
+  s_showModeBackup->lapCount = s_stintLapCount;
+  s_showModeBackup->lapScroll = s_stintLapScroll;
+  if (s_stintLapHist && s_stintLapCount > 0) {
+    memcpy(s_showModeBackup->laps, s_stintLapHist,
+           min<uint8_t>(s_stintLapCount, STINT_LAP_HISTORY_CAP) *
+               sizeof(StintLapRecord));
+  }
+  portEXIT_CRITICAL(&s_stintLapMux);
+  s_showModeBackup->pitRecapOpen = s_pitRecapOpen;
+  s_showModeBackup->pitRecapDismissed = s_pitRecapDismissed;
+  s_showModeBackup->pitRecapLaps = s_pitRecapLaps;
+  s_showModeBackup->pitRecapBestSec = s_pitRecapBestSec;
+  s_showModeBackup->pitRecapOverallSec = s_pitRecapOverallSec;
+  strlcpy(s_showModeBackup->pitRecapDrvTag, s_pitRecapDrvTag,
+          sizeof(s_showModeBackup->pitRecapDrvTag));
+  s_showModeBackup->pitRecapDrvIdx = s_pitRecapDrvIdx;
+  s_showModeBackup->pitRecapStartRank = s_pitRecapStartRank;
+  s_showModeBackup->pitRecapTopSpeedKph = s_pitRecapTopSpeedKph;
+  s_showModeBackup->pitRecapPeakG = s_pitRecapPeakG;
+  s_showModeBackup->pitRecapNewPb = s_pitRecapNewPb;
+  s_showModeBackup->pitRecapTookP1 = s_pitRecapTookP1;
+  s_showModeBackup->pitLapsViewOpen = s_pitLapsViewOpen;
+  s_showModeBackup->handoverPromptActive = s_handoverPromptActive;
+
+  s_showModeActive = true;
+  s_showModePaused = false;
+  s_showModeScene = 0;
+  s_showModeElapsedSec = 0.0f;
+  applyTrackShowSceneLocked(0, 0.0f);
+  AudioEngine::instance().enqueueTone(1500, 45, 0.25f, 1, 20, false);
+  AudioEngine::instance().enqueueTone(1950, 70, 0.28f, 1, 0, false);
+}
+
+static void stopTrackShowModeLocked(bool showToast = true) {
+  if (!s_showModeActive)
+    return;
+  s_showModeActive = false;
+  s_showModePaused = false;
+  s_showModeScene = 0;
+  s_showModeElapsedSec = 0.0f;
+  if (s_showModeBackup) {
+    S = s_showModeBackup->hud;
+    portENTER_CRITICAL(&s_stintLapMux);
+    s_stintLapCount = s_showModeBackup->lapCount;
+    s_stintLapScroll = s_showModeBackup->lapScroll;
+    if (s_stintLapHist && s_stintLapCount > 0) {
+      memcpy(s_stintLapHist, s_showModeBackup->laps,
+             min<uint8_t>(s_stintLapCount, STINT_LAP_HISTORY_CAP) *
+                 sizeof(StintLapRecord));
+    }
+    portEXIT_CRITICAL(&s_stintLapMux);
+    s_pitRecapOpen = s_showModeBackup->pitRecapOpen;
+    s_pitRecapDismissed = s_showModeBackup->pitRecapDismissed;
+    s_pitRecapLaps = s_showModeBackup->pitRecapLaps;
+    s_pitRecapBestSec = s_showModeBackup->pitRecapBestSec;
+    s_pitRecapOverallSec = s_showModeBackup->pitRecapOverallSec;
+    strlcpy(s_pitRecapDrvTag, s_showModeBackup->pitRecapDrvTag,
+            sizeof(s_pitRecapDrvTag));
+    s_pitRecapDrvIdx = s_showModeBackup->pitRecapDrvIdx;
+    s_pitRecapStartRank = s_showModeBackup->pitRecapStartRank;
+    s_pitRecapTopSpeedKph = s_showModeBackup->pitRecapTopSpeedKph;
+    s_pitRecapPeakG = s_showModeBackup->pitRecapPeakG;
+    s_pitRecapNewPb = s_showModeBackup->pitRecapNewPb;
+    s_pitRecapTookP1 = s_showModeBackup->pitRecapTookP1;
+    s_pitLapsViewOpen = s_showModeBackup->pitLapsViewOpen;
+    s_handoverPromptActive = s_showModeBackup->handoverPromptActive;
+  }
+  s_reassignPickerOpen = false;
+  s_vpCache.valid = false;
+  if (showToast) {
+    AudioEngine::instance().enqueueTone(1350, 24, 0.20f, 1, 0, false);
+    showHudToast(S.uiLang == LANG_ES ? "MODO SHOW FINALIZADO"
+                                     : "SHOW MODE EXITED",
+                 COLOR_CYAN, 1100);
+  }
+}
+
+static void stepTrackShowModeLocked(float dtSec) {
+  if (!s_showModeActive)
+    return;
+  if (!s_showModePaused) {
+    s_showModeElapsedSec += dtSec;
+    if (s_showModeElapsedSec >= SHOW_MODE_SCENE_DUR_SEC) {
+      s_showModeElapsedSec = 0.0f;
+      s_showModeScene = (uint8_t)((s_showModeScene + 1U) % SHOW_MODE_SCENE_COUNT);
+      if (s_showModeScene == 3 || s_showModeScene == 4) {
+        AudioEngine::instance().enqueueTone(1320, 50, 0.25f, 1, 20, false);
+        AudioEngine::instance().enqueueTone(1760, 80, 0.30f, 1, 0, false);
+      } else {
+        AudioEngine::instance().enqueueTone(1550, 16, 0.16f, 1, 0, false);
+      }
+    }
+  }
+  applyTrackShowSceneLocked(s_showModeScene, s_showModeElapsedSec);
 }
 
 // ============================================================================
@@ -23723,7 +27014,7 @@ static void hudSetGnssRateModeLocked(GnssRateMode mode, bool showToast = true) {
 
 static inline int hudMenuMaxItems(MenuTab tab) {
   if (tab == TAB_STAGES)
-    return STAGE_COUNT;
+    return DRV_ITEM_COUNT;
   if (tab == TAB_VEHICLE)
     return VEH_MENU_TOTAL_ITEMS;
   if (tab == TAB_HUD)
@@ -24016,6 +27307,161 @@ static void hudCycleAudioModeLocked() {
                1000);
 }
 
+static bool menuSliderApplyNormLocked(MenuTab tab, int itemIdx, float norm,
+                                      bool toastOrPreview) {
+  norm = constrain(norm, 0.0f, 1.0f);
+  if (tab == TAB_STAGES && itemIdx == DRV_IDX_CODRIVER_LEAD) {
+    const int rawT = constrain((int)lroundf(15.0f + norm * 30.0f), 15, 45);
+    const uint8_t tgt =
+        (uint8_t)constrain(15 + ((rawT - 15 + 1) / 2) * 2, 15, 45);
+    if (toastOrPreview || g_granularCfg.codriverLookaheadTenths != tgt) {
+      hudSetCodriverLeadTenthsLocked(tgt, toastOrPreview);
+    }
+    return true;
+  }
+  if (tab == TAB_VEHICLE) {
+    if (itemIdx == VEH_IDX_DRV_KW_RPM) {
+      if (S.evMode) {
+        const uint16_t tgt = (uint16_t)constrain(
+            ((int)lroundf(50.0f + norm * 750.0f) + 5) / 10 * 10, 50, 800);
+        if (toastOrPreview || S.evMaxDriveKw != tgt)
+          hudSetEvDriveKwLocked(tgt, toastOrPreview);
+      } else {
+        const uint16_t tgt = (uint16_t)constrain(
+            ((int)lroundf(4500.0f + norm * 6500.0f) + 125) / 250 * 250, 4500,
+            11000);
+        if (toastOrPreview || S.redlineRpm != tgt)
+          hudSetRedlineRpmLocked(tgt, toastOrPreview);
+      }
+      return true;
+    }
+    if (itemIdx == VEH_IDX_REG_KW_SHF) {
+      if (S.evMode) {
+        const uint16_t tgt = (uint16_t)constrain(
+            ((int)lroundf(20.0f + norm * 280.0f) + 2) / 5 * 5, 20, 300);
+        if (toastOrPreview || S.evMaxRegenKw != tgt)
+          hudSetEvRegenKwLocked(tgt, toastOrPreview);
+      } else {
+        const uint8_t tgt = (uint8_t)constrain(
+            ((int)lroundf(70.0f + norm * 24.0f) + 1) / 2 * 2, 70, 94);
+        if (toastOrPreview || S.shiftStartPct != tgt)
+          hudSetShiftStartPctLocked(tgt, toastOrPreview);
+      }
+      return true;
+    }
+    if (itemIdx == VEH_IDX_EV_MASS) {
+      const uint16_t tgt =
+          hud_granular::clampEvMassKg((int)lroundf(800.0f + norm * 2200.0f));
+      if (toastOrPreview || S.evMassKg != tgt)
+        hudSetEvMassKgLocked(tgt, toastOrPreview);
+      return true;
+    }
+  }
+  if (tab == TAB_HUD) {
+    const int pct =
+        ((constrain((int)lroundf(norm * 100.0f), 0, 100) + 2) / 5) * 5;
+    if (itemIdx == HUD_IDX_OLED_BRT) {
+      const int tgt = max(5, pct);
+      if (toastOrPreview || (int)S.scrBrightPct != tgt)
+        hudSetOledBrightLocked(tgt, toastOrPreview);
+      return true;
+    }
+    if (itemIdx == HUD_IDX_LED_BRT) {
+      if (toastOrPreview || (int)S.ledBrightPct != pct)
+        hudSetLedBrightLocked(pct, toastOrPreview);
+      return true;
+    }
+    if (itemIdx == HUD_IDX_VOLUME) {
+      if (toastOrPreview || (int)S.audioVolumePct != pct)
+        hudSetAudioVolumeLocked(pct, toastOrPreview);
+      return true;
+    }
+  }
+  if (tab == TAB_SYSTEM && itemIdx == SYS_IDX_LED_HW_CAP) {
+    const int rawC = constrain((int)lroundf(30.0f + norm * 70.0f), 30, 100);
+    const uint8_t tgt = (uint8_t)constrain(((rawC + 2) / 5) * 5, 30, 100);
+    if (toastOrPreview || g_granularCfg.ledHwCapPct != tgt)
+      hudSetLedHwCapPctLocked(tgt, toastOrPreview);
+    return true;
+  }
+  return false;
+}
+
+static bool menuSliderStepLocked(MenuTab tab, int itemIdx, int dir) {
+  const int s = (dir >= 0) ? 1 : -1;
+  if (tab == TAB_STAGES && itemIdx == DRV_IDX_CODRIVER_LEAD) {
+    hudSetCodriverLeadTenthsLocked(
+        (int)g_granularCfg.codriverLookaheadTenths + s * 2);
+    return true;
+  }
+  if (tab == TAB_VEHICLE) {
+    if (itemIdx == VEH_IDX_DRV_KW_RPM) {
+      if (S.evMode)
+        hudSetEvDriveKwLocked((int)S.evMaxDriveKw + s * 10);
+      else
+        hudSetRedlineRpmLocked((int)S.redlineRpm + s * 250);
+      return true;
+    }
+    if (itemIdx == VEH_IDX_REG_KW_SHF) {
+      if (S.evMode)
+        hudSetEvRegenKwLocked((int)S.evMaxRegenKw + s * 5);
+      else
+        hudSetShiftStartPctLocked((int)S.shiftStartPct + s * 2);
+      return true;
+    }
+    if (itemIdx == VEH_IDX_EV_MASS) {
+      hudSetEvMassKgLocked((int)S.evMassKg + s * 25);
+      return true;
+    }
+  }
+  if (tab == TAB_HUD) {
+    if (itemIdx == HUD_IDX_OLED_BRT) {
+      hudSetOledBrightLocked((int)S.scrBrightPct + s * 5);
+      return true;
+    }
+    if (itemIdx == HUD_IDX_LED_BRT) {
+      hudSetLedBrightLocked((int)S.ledBrightPct + s * 5);
+      return true;
+    }
+    if (itemIdx == HUD_IDX_VOLUME) {
+      hudSetAudioVolumeLocked((int)S.audioVolumePct + s * 5);
+      return true;
+    }
+  }
+  if (tab == TAB_SYSTEM && itemIdx == SYS_IDX_LED_HW_CAP) {
+    hudSetLedHwCapPctLocked((int)g_granularCfg.ledHwCapPct + s * 5);
+    return true;
+  }
+  return false;
+}
+
+static bool menuHitTestSliderTrackLocked(int16_t tx, int16_t ty,
+                                         MenuTab &outTab, int &outItem) {
+  if (!S.menuOpen || (S.menuTab == TAB_STAGES && S.menuFocusIdx == STAGE_COUNT))
+    return false;
+  if (tx < 314 || tx > 528)
+    return false;
+  MenuLayout lay;
+  buildMenuLayout(S, S.menuTab, lay);
+  if (ty < lay.viewTop || ty > lay.viewBottom)
+    return false;
+  const uint8_t tIdx = (uint8_t)S.menuTab % MENU_TAB_COUNT;
+  const int contentY = (int)(ty - lay.viewTop) + (int)lroundf(s_menuScroll.y[tIdx]);
+  for (uint8_t i = 0; i < lay.rowCount; i++) {
+    const MenuRowDef &r = lay.rows[i];
+    if (r.kind != MROW_SLIDER || r.leftItem < 0)
+      continue;
+    if (contentY >= r.y && contentY <= (r.y + r.h)) {
+      if (hudSettingDisabledReason(S, S.menuTab, r.leftItem) != nullptr)
+        return false;
+      outTab = S.menuTab;
+      outItem = r.leftItem;
+      return true;
+    }
+  }
+  return false;
+}
+
 static void maybeAutoScanPhoneTabLocked() {
   if (S.bleTab == BLE_TAB_PHONE && S.phone.state == PHN_UNPAIRED &&
       S.phone.candidateCount == 0 &&
@@ -24101,6 +27547,11 @@ void executeShortTap(uint8_t btnIdx) {
   }
   if (s_quickLegendOpen) {
     s_quickLegendOpen = false;
+    AudioEngine::instance().enqueueTone(1450, 18, 0.20f, 1, 0, false);
+    return;
+  }
+  if (s_reassignPickerOpen) {
+    s_reassignPickerOpen = false;
     AudioEngine::instance().enqueueTone(1450, 18, 0.20f, 1, 0, false);
     return;
   }
@@ -24230,19 +27681,28 @@ void executeShortTap(uint8_t btnIdx) {
       } else if (S.pitTab == PIT_TAB_DRIVERS) {
         S.pitFocusIdx = (S.pitFocusIdx + 1) % MAX_DRIVER_PROFILES;
       } else if (S.pitTab == PIT_TAB_TRACKS) {
+        TrackSessionManager &tm = TrackSessionManager::instance();
         uint8_t cnt =
             (S.pitTrackFilter == 6)
                 ? max((uint8_t)1, hudStageBrowserCount())
                 : max((uint8_t)1,
-                      TrackSessionManager::instance().filteredTrackCount(
-                          S.pitTrackFilter));
+                      s_pitOpenTrackGroup[0]
+                          ? tm.groupLayoutCount(S.pitTrackFilter,
+                                                s_pitOpenTrackGroup)
+                          : tm.groupedBrowserCount(S.pitTrackFilter));
         S.pitFocusIdx = (int8_t)((S.pitFocusIdx + 1) % cnt);
       }
       return;
     }
     if (S.menuOpen) {
-      int maxItems = hudMenuMaxItems(S.menuTab);
-      S.menuFocusIdx = (S.menuFocusIdx + 1) % maxItems;
+      if (S.menuTab == TAB_STAGES && S.menuFocusIdx == STAGE_COUNT) {
+        S.menuFocusIdx = 0;
+        menuResetScrollLocked(TAB_STAGES, false);
+      } else {
+        S.menuFocusIdx =
+            menuStepFocusableItemLocked(S, S.menuTab, S.menuFocusIdx, +1);
+        menuScrollFocusIntoViewLocked(S.menuTab, S.menuFocusIdx, false);
+      }
       return;
     }
     if (S.timeslipOpen) {
@@ -24334,12 +27794,29 @@ void executeShortTap(uint8_t btnIdx) {
               }
             }
           }
-        } else {
-          int16_t realIdx = TrackSessionManager::instance().filteredTrackIndex(
-              S.pitTrackFilter, (uint8_t)max((int8_t)0, S.pitFocusIdx));
+        } else if (s_pitOpenTrackGroup[0] != '\0') {
+          int16_t realIdx =
+              TrackSessionManager::instance().groupLayoutTrackIndex(
+                  S.pitTrackFilter, s_pitOpenTrackGroup,
+                  (uint8_t)max((int8_t)0, S.pitFocusIdx));
           if (realIdx >= 0) {
             TrackSessionManager::instance().requestSelectTrackByIndex(
                 (uint8_t)realIdx);
+          }
+        } else {
+          TrackBrowserItem item = {};
+          if (TrackSessionManager::instance().groupedBrowserItem(
+                  S.pitTrackFilter, (uint8_t)max((int8_t)0, S.pitFocusIdx),
+                  S.activeTrackId, item)) {
+            if (item.isGroup) {
+              strlcpy(s_pitOpenTrackGroup, item.groupName,
+                      sizeof(s_pitOpenTrackGroup));
+              S.pitFocusIdx = 0;
+              AudioEngine::instance().enqueueTone(1650, 18, 0.20f, 1, 0, false);
+            } else if (item.trackIdx >= 0) {
+              TrackSessionManager::instance().requestSelectTrackByIndex(
+                  (uint8_t)item.trackIdx);
+            }
           }
         }
       } else {
@@ -24353,11 +27830,186 @@ void executeShortTap(uint8_t btnIdx) {
     }
     if (S.menuOpen) {
       if (S.menuTab == TAB_STAGES) {
-        if (S.menuFocusIdx >= STAGE_COUNT) {
+        if (S.menuFocusIdx == STAGE_COUNT) {
           S.menuFocusIdx = 0;
-        } else {
+        } else if (S.menuFocusIdx < STAGE_COUNT) {
           selectStage((uint8_t)S.menuFocusIdx);
           S.menuOpen = false;
+        } else {
+          if (handleDisabledSettingActionLocked(TAB_STAGES, S.menuFocusIdx)) {
+            return;
+          }
+          switch (S.menuFocusIdx) {
+          case DRV_IDX_STINT:
+            TrackProEngine::instance().toggleStint();
+            break;
+          case DRV_IDX_TRACK_LIMITS: {
+            S.trackLimitStrictness =
+                (TrackLimitStrictness)(((uint8_t)S.trackLimitStrictness + 1U) %
+                                       4U);
+            const char *msg =
+                (S.trackLimitStrictness == TRK_LIM_STRICT)
+                    ? (S.uiLang == LANG_ES ? "LÍM. PISTA: ESTRICTO (+0m)"
+                                           : "TRACK LIMITS: STRICT (+0.0m)")
+                    : ((S.trackLimitStrictness == TRK_LIM_RELAXED)
+                           ? (S.uiLang == LANG_ES
+                                  ? "LÍM. PISTA: AMPLIO (+3.5m)"
+                                  : "TRACK LIMITS: RELAXED (+3.5m)")
+                           : ((S.trackLimitStrictness == TRK_LIM_OFF)
+                                  ? (S.uiLang == LANG_ES ? "LÍM. PISTA: OFF"
+                                                         : "TRACK LIMITS: OFF")
+                                  : (S.uiLang == LANG_ES
+                                         ? "LÍM. PISTA: NORMAL (+1.5m)"
+                                         : "TRACK LIMITS: NORMAL (+1.5m)")));
+            const uint16_t col =
+                (S.trackLimitStrictness == TRK_LIM_STRICT)
+                    ? COLOR_RED
+                    : ((S.trackLimitStrictness == TRK_LIM_RELAXED)
+                           ? COLOR_EMERALD_BRIGHT
+                           : ((S.trackLimitStrictness == TRK_LIM_OFF)
+                                  ? COLOR_AMBER
+                                  : COLOR_CYAN));
+            showHudToast(msg, col, 1200);
+            s_saveSettingsReq = true;
+            break;
+          }
+          case DRV_IDX_PIT_LANE:
+            S.pitLaneDetectOn = !S.pitLaneDetectOn;
+            if (!S.pitLaneDetectOn) {
+              S.track.inPitLane = false;
+            }
+            s_saveSettingsReq = true;
+            showHudToast(
+                S.pitLaneDetectOn
+                    ? (S.uiLang == LANG_ES ? "BOXES: ACTIVO"
+                                           : "PIT LANE: ACTIVE")
+                    : (S.uiLang == LANG_ES ? "BOXES: DESACTIVADO"
+                                           : "PIT LANE: OFF"),
+                S.pitLaneDetectOn ? COLOR_CYAN : COLOR_AMBER, 1200);
+            break;
+          case DRV_IDX_PIT_SPEED: {
+            g_granularCfg.pitSpeedOverrideKph =
+                hud_granular::cyclePitSpeedOverride(
+                    g_granularCfg.pitSpeedOverrideKph);
+            const TrackGateSpec trk =
+                TrackSessionManager::instance().getActiveTrack();
+            S.track.pitSpeedLimitKph = (g_granularCfg.pitSpeedOverrideKph > 0)
+                                           ? g_granularCfg.pitSpeedOverrideKph
+                                           : trk.pitSpeedKph;
+            s_saveGranularReq = true;
+            char msg[32];
+            if (g_granularCfg.pitSpeedOverrideKph == 0) {
+              snprintf(msg, sizeof(msg), "PIT: TRACK DB (%u)",
+                       (unsigned)S.track.pitSpeedLimitKph);
+            } else {
+              snprintf(
+                  msg, sizeof(msg), "PIT LIMIT: %d %s",
+                  (int)lroundf(fmtSpeed(
+                      (float)g_granularCfg.pitSpeedOverrideKph,
+                      S.unitsImperial)),
+                  speedUnitStr(S.unitsImperial));
+            }
+            showHudToast(msg, hudCol(COLOR_CYAN), 1000);
+            break;
+          }
+          case DRV_IDX_FRIENDS:
+            setFriendsModeLocked(!S.friendsModeLocked);
+            return;
+          case DRV_IDX_AUTO_POPUPS:
+            g_granularCfg.autoPopupsOn = !g_granularCfg.autoPopupsOn;
+            if (!g_granularCfg.autoPopupsOn) {
+              s_pitRecapOpen = false;
+              s_handoverPromptActive = false;
+              s_imuRemountTiltWarn = false;
+            }
+            s_saveGranularReq = true;
+            showHudToast(
+                g_granularCfg.autoPopupsOn ? "AUTO-POPUPS: ON"
+                                           : "AUTO-POPUPS: OFF",
+                hudCol(g_granularCfg.autoPopupsOn ? COLOR_EMERALD
+                                                  : COLOR_AMBER),
+                950);
+            break;
+          case DRV_IDX_CODRIVER_LEAD:
+            hudCycleCodriverTimingLocked();
+            break;
+          case DRV_IDX_RECCE_SENS: {
+            g_granularCfg.recceCornerSens =
+                (uint8_t)((g_granularCfg.recceCornerSens + 1U) % 3U);
+            s_saveGranularReq = true;
+            const bool isEs = (S.uiLang == LANG_ES);
+            const char *msg =
+                (g_granularCfg.recceCornerSens == 0)
+                    ? (isEs ? "CURVAS RECCE: BAJA" : "RECCE SENS: LOW")
+                    : ((g_granularCfg.recceCornerSens == 2)
+                           ? (isEs ? "CURVAS RECCE: ALTA" : "RECCE SENS: HIGH")
+                           : (isEs ? "CURVAS RECCE: MEDIA"
+                                   : "RECCE SENS: MED"));
+            showHudToast(msg, hudCol(COLOR_CYAN), 1000);
+            break;
+          }
+          case DRV_IDX_FLYING_START:
+            S.rallyFlyingStart = !S.rallyFlyingStart;
+            s_saveSettingsReq = true;
+            AudioEngine::instance().enqueueTone(
+                S.rallyFlyingStart ? 1680 : 1180, 26, 0.24f, 1, 0, false);
+            showHudToast(S.rallyFlyingStart
+                             ? (S.uiLang == LANG_ES ? "SALIDA LANZADA: ON"
+                                                    : "FLYING START: ON")
+                             : (S.uiLang == LANG_ES ? "SALIDA LANZADA: OFF"
+                                                    : "FLYING START: OFF"),
+                         S.rallyFlyingStart ? COLOR_EMERALD : COLOR_GRAY, 1000);
+            break;
+          case DRV_IDX_DRAG_TREE:
+            S.drag.treeType =
+                (S.drag.treeType == TREE_PRO) ? TREE_SPORTSMAN : TREE_PRO;
+            s_saveSettingsReq = true;
+            showHudToast(S.drag.treeType == TREE_PRO
+                             ? (S.uiLang == LANG_ES ? "ÁRBOL DRAG: PRO 0.4s"
+                                                    : "DRAG TREE: PRO 0.4s")
+                             : (S.uiLang == LANG_ES ? "ÁRBOL DRAG: SPORTSMAN"
+                                                    : "DRAG TREE: SPORTSMAN"),
+                         hudCol(COLOR_AMBER), 1000);
+            break;
+          case DRV_IDX_DRAG_ROLLOUT:
+            S.drag.rollout1FtOn = !S.drag.rollout1FtOn;
+            s_saveSettingsReq = true;
+            AudioEngine::instance().enqueueTone(
+                S.drag.rollout1FtOn ? 1850 : 1250, 24, 0.22f, 1, 0, false);
+            showHudToast(
+                S.drag.rollout1FtOn
+                    ? (S.uiLang == LANG_ES ? "ROLLOUT 1FT: ACTIVADO"
+                                           : "1FT ROLLOUT: ON")
+                    : (S.uiLang == LANG_ES ? "ROLLOUT 1FT: DESACTIVADO"
+                                           : "1FT ROLLOUT: OFF"),
+                hudCol(S.drag.rollout1FtOn ? COLOR_CYAN : COLOR_GRAY), 1000);
+            break;
+          case DRV_IDX_DRAG_LAUNCH_G: {
+            g_granularCfg.dragLaunchGHund = hud_granular::cycleDragLaunchGHund(
+                g_granularCfg.dragLaunchGHund);
+            s_saveGranularReq = true;
+            char msg[28];
+            snprintf(msg, sizeof(msg), "DRAG LAUNCH: %.2f G",
+                     (double)g_granularCfg.dragLaunchGHund * 0.01);
+            showHudToast(msg, hudCol(COLOR_CYAN), 950);
+            break;
+          }
+          case DRV_IDX_DRAG_AUTO_ARM:
+            g_granularCfg.dragAutoArmOn = !g_granularCfg.dragAutoArmOn;
+            if (!g_granularCfg.dragAutoArmOn) {
+              S.drag.autoArmed = false;
+              S.drag.stillSec = 0.0f;
+            }
+            s_saveGranularReq = true;
+            showHudToast(g_granularCfg.dragAutoArmOn ? "DRAG AUTO-ARM: ON"
+                                                     : "DRAG AUTO-ARM: OFF",
+                         hudCol(g_granularCfg.dragAutoArmOn ? COLOR_EMERALD
+                                                            : COLOR_AMBER),
+                         950);
+            break;
+          default:
+            break;
+          }
         }
       } else if (S.menuTab == TAB_VEHICLE) {
         if (handleDisabledSettingActionLocked(TAB_VEHICLE, S.menuFocusIdx)) {
@@ -24370,31 +28022,7 @@ void executeShortTap(uint8_t btnIdx) {
           break;
         case VEH_IDX_MODE: {
           const bool hasObd = hudHasObdData(S);
-          if (!hasObd) {
-            // Without OBD data, disable ICE STROBE and EV HV CAN;
-            // toggle only between ICE NO SHF and EV UNIV IMU.
-            if (!S.evMode) {
-              S.evMode = true;
-              S.evTelemetrySource = EV_SRC_IMU_FUSION;
-              if (S.evMaxDriveKw == 0) {
-                hudApplyEvPresetLocked(S.evPresetIdx);
-              }
-              showHudToast(S.uiLang == LANG_ES ? "MODO EV: IMU UNIV."
-                                               : "EV MODE: UNIV IMU",
-                           COLOR_SKY, 1100);
-            } else {
-              S.evMode = false;
-              S.shiftLightsOn = false;
-              showHudToast(S.uiLang == LANG_ES ? "ICE SIN LEDS (SIN OBD)"
-                                               : "ICE NO SHF (NO OBD)",
-                           COLOR_GRAY, 1100);
-            }
-          } else if (!S.evMode && S.shiftLightsOn) {
-            S.shiftLightsOn = false;
-            showHudToast(S.uiLang == LANG_ES ? "LUCES CAMBIO ICE OFF"
-                                             : "ICE SHIFT LIGHTS OFF",
-                         COLOR_GRAY, 1000);
-          } else if (!S.evMode && !S.shiftLightsOn) {
+          if (!S.evMode) {
             S.evMode = true;
             S.evTelemetrySource = EV_SRC_IMU_FUSION;
             if (S.evMaxDriveKw == 0) {
@@ -24403,16 +28031,15 @@ void executeShortTap(uint8_t btnIdx) {
             showHudToast(S.uiLang == LANG_ES ? "MODO EV: IMU UNIV."
                                              : "EV MODE: UNIV IMU",
                          COLOR_SKY, 1100);
-          } else if (S.evMode && S.evTelemetrySource == EV_SRC_IMU_FUSION) {
+          } else if (hasObd && S.evTelemetrySource == EV_SRC_IMU_FUSION) {
             S.evTelemetrySource = EV_SRC_OBD_HV_CAN;
             showHudToast(S.uiLang == LANG_ES ? "MODO EV: CAN/UDS HV"
                                              : "EV MODE: HV CAN/UDS",
                          COLOR_CYAN, 1100);
           } else {
             S.evMode = false;
-            S.shiftLightsOn = true;
-            showHudToast(S.uiLang == LANG_ES ? "MODO ICE: ESTROBO CAMBIO"
-                                             : "ICE MODE: SHIFT STROBE",
+            showHudToast(S.uiLang == LANG_ES ? "MODO MOTOR ICE"
+                                             : "ICE ENGINE MODE",
                          COLOR_AMBER, 1100);
           }
           break;
@@ -24463,86 +28090,31 @@ void executeShortTap(uint8_t btnIdx) {
             hudSetShiftStartPctLocked(nextPct, true);
           }
           break;
-        case VEH_IDX_G_RANGE:
-          hudCycleGMeterRangeLocked();
+        case VEH_IDX_SHIFT_LIGHTS:
+          S.shiftLightsOn = !S.shiftLightsOn;
+          showHudToast(S.shiftLightsOn
+                           ? (S.uiLang == LANG_ES ? "LEDS CAMBIO: ON"
+                                                  : "SHIFT LIGHTS: ON")
+                           : (S.uiLang == LANG_ES ? "LEDS CAMBIO: OFF"
+                                                  : "SHIFT LIGHTS: OFF"),
+                       S.shiftLightsOn ? COLOR_EMERALD : COLOR_AMBER, 1000);
           break;
-        case VEH_IDX_DELTA_SCALE:
-          hudCycleDeltaScaleLocked();
-          break;
+        case VEH_IDX_SHIFT_BEEP:
+          g_granularCfg.shiftBeepOn = !g_granularCfg.shiftBeepOn;
+          s_saveGranularReq = true;
+          showHudToast(
+              g_granularCfg.shiftBeepOn ? "REDLINE BEEP: ON"
+                                        : "REDLINE BEEP: OFF",
+              hudCol(g_granularCfg.shiftBeepOn ? COLOR_EMERALD : COLOR_AMBER),
+              950);
+          return;
         case VEH_IDX_EV_PRESET: {
-          uint8_t nextEv = (uint8_t)((S.evPresetIdx + 1) % EV_PRESET_COUNT);
+          const uint8_t nextEv =
+              (uint8_t)((S.evPresetIdx + 1) % EV_PRESET_COUNT);
           hudApplyEvPresetLocked(nextEv);
           showHudToast(EV_VEHICLE_PRESETS[nextEv].name, COLOR_SKY, 1000);
           break;
         }
-        case VEH_IDX_EV_REGEN_G:
-          hudCycleEvRegenGLocked();
-          break;
-        case VEH_IDX_TREE_STINT:
-          if (hudResolveStage(S).type == TYPE_DRAG) {
-            S.drag.treeType =
-                (S.drag.treeType == TREE_PRO) ? TREE_SPORTSMAN : TREE_PRO;
-            showHudToast(S.drag.treeType == TREE_PRO
-                             ? (S.uiLang == LANG_ES ? "ÁRBOL DRAG: PRO 0.4s"
-                                                    : "DRAG TREE: PRO 0.4s")
-                             : (S.uiLang == LANG_ES ? "ÁRBOL DRAG: SPORTSMAN"
-                                                    : "DRAG TREE: SPORTSMAN"),
-                         hudCol(COLOR_AMBER), 1000);
-          } else {
-            TrackProEngine::instance().toggleStint();
-          }
-          break;
-        case VEH_IDX_TRACK_LIMITS: {
-          S.trackLimitStrictness =
-              (TrackLimitStrictness)(((uint8_t)S.trackLimitStrictness + 1U) %
-                                     4U);
-          const char *msg =
-              (S.trackLimitStrictness == TRK_LIM_STRICT)
-                  ? (S.uiLang == LANG_ES ? "LÍM. PISTA: ESTRICTO (+0m)"
-                                         : "TRACK LIMITS: STRICT (+0.0m)")
-                  : ((S.trackLimitStrictness == TRK_LIM_RELAXED)
-                         ? (S.uiLang == LANG_ES
-                                ? "LÍM. PISTA: AMPLIO (+3.5m)"
-                                : "TRACK LIMITS: RELAXED (+3.5m)")
-                         : ((S.trackLimitStrictness == TRK_LIM_OFF)
-                                ? (S.uiLang == LANG_ES ? "LÍM. PISTA: OFF"
-                                                       : "TRACK LIMITS: OFF")
-                                : (S.uiLang == LANG_ES
-                                       ? "LÍM. PISTA: NORMAL (+1.5m)"
-                                       : "TRACK LIMITS: NORMAL (+1.5m)")));
-          const uint16_t col =
-              (S.trackLimitStrictness == TRK_LIM_STRICT)
-                  ? COLOR_RED
-                  : ((S.trackLimitStrictness == TRK_LIM_RELAXED)
-                         ? COLOR_EMERALD_BRIGHT
-                         : ((S.trackLimitStrictness == TRK_LIM_OFF)
-                                ? COLOR_AMBER
-                                : COLOR_CYAN));
-          showHudToast(msg, col, 1200);
-          break;
-        }
-        case VEH_IDX_PIT_LANE:
-          S.pitLaneDetectOn = !S.pitLaneDetectOn;
-          if (!S.pitLaneDetectOn) {
-            S.track.inPitLane = false;
-          }
-          showHudToast(
-              S.pitLaneDetectOn
-                  ? (S.uiLang == LANG_ES ? "BOXES: ACTIVO" : "PIT LANE: ACTIVE")
-                  : (S.uiLang == LANG_ES ? "BOXES: DESACTIVADO"
-                                         : "PIT LANE: OFF"),
-              S.pitLaneDetectOn ? COLOR_CYAN : COLOR_AMBER, 1200);
-          break;
-        case VEH_IDX_FRIENDS:
-          setFriendsModeLocked(!S.friendsModeLocked);
-          return;
-        case VEH_IDX_UNITS:
-          S.unitsImperial = !S.unitsImperial;
-          break;
-        case VEH_IDX_MOUNT_POS:
-          s_mountPickerOpen = true;
-          AudioEngine::instance().enqueueTone(1550, 18, 0.20f, 1, 0, false);
-          return;
         case VEH_IDX_OBD_EV_PROF: {
           S.obdEvProfile =
               (ObdEvProfileId)(((uint8_t)S.obdEvProfile + 1U) % 3U);
@@ -24554,54 +28126,16 @@ void executeShortTap(uint8_t btnIdx) {
           showHudToast(pLbl, hudCol(COLOR_CYAN), 1000);
           break;
         }
-        case VEH_IDX_PIT_SPEED: {
-          g_granularCfg.pitSpeedOverrideKph =
-              hud_granular::cyclePitSpeedOverride(
-                  g_granularCfg.pitSpeedOverrideKph);
-          const TrackGateSpec trk =
-              TrackSessionManager::instance().getActiveTrack();
-          S.track.pitSpeedLimitKph = (g_granularCfg.pitSpeedOverrideKph > 0)
-                                         ? g_granularCfg.pitSpeedOverrideKph
-                                         : trk.pitSpeedKph;
-          s_saveGranularReq = true;
-          char msg[32];
-          if (g_granularCfg.pitSpeedOverrideKph == 0) {
-            snprintf(msg, sizeof(msg), "PIT: TRACK DB (%u)",
-                     (unsigned)S.track.pitSpeedLimitKph);
-          } else {
-            snprintf(
-                msg, sizeof(msg), "PIT LIMIT: %d %s",
-                (int)lroundf(fmtSpeed((float)g_granularCfg.pitSpeedOverrideKph,
-                                      S.unitsImperial)),
-                speedUnitStr(S.unitsImperial));
-          }
-          showHudToast(msg, hudCol(COLOR_CYAN), 1000);
+        case VEH_IDX_MOUNT_POS:
+          s_mountPickerOpen = true;
+          AudioEngine::instance().enqueueTone(1550, 18, 0.20f, 1, 0, false);
           return;
-        }
-        case VEH_IDX_EV_MASS: {
-          int nextKg = (int)hud_granular::clampEvMassKg(S.evMassKg) + 25;
-          if (nextKg > 3000)
-            nextKg = 800;
-          hudSetEvMassKgLocked(nextKg, true);
+        case VEH_IDX_IMU_CAL:
+          startImuCalibrationLocked();
           return;
-        }
-        case VEH_IDX_CODRIVER_LEAD:
-          hudCycleCodriverTimingLocked();
-          return;
-        case VEH_IDX_RECCE_SENS: {
-          g_granularCfg.recceCornerSens =
-              (uint8_t)((g_granularCfg.recceCornerSens + 1U) % 3U);
-          s_saveGranularReq = true;
-          const bool isEs = (S.uiLang == LANG_ES);
-          const char *msg =
-              (g_granularCfg.recceCornerSens == 0)
-                  ? (isEs ? "CURVAS RECCE: BAJA" : "RECCE SENS: LOW")
-                  : ((g_granularCfg.recceCornerSens == 2)
-                         ? (isEs ? "CURVAS RECCE: ALTA" : "RECCE SENS: HIGH")
-                         : (isEs ? "CURVAS RECCE: MEDIA" : "RECCE SENS: MED"));
-          showHudToast(msg, hudCol(COLOR_CYAN), 1000);
-          return;
-        }
+        case VEH_IDX_G_RANGE:
+          hudCycleGMeterRangeLocked();
+          break;
         case VEH_IDX_CHASSIS_AID: {
           g_granularCfg.chassisAidPreset =
               (uint8_t)((g_granularCfg.chassisAidPreset + 1U) % 4U);
@@ -24616,29 +28150,16 @@ void executeShortTap(uint8_t btnIdx) {
                        1000);
           return;
         }
-        case VEH_IDX_DRAG_LAUNCH_G: {
-          g_granularCfg.dragLaunchGHund =
-              hud_granular::cycleDragLaunchGHund(g_granularCfg.dragLaunchGHund);
-          s_saveGranularReq = true;
-          char msg[28];
-          snprintf(msg, sizeof(msg), "DRAG LAUNCH: %.2f G",
-                   (double)g_granularCfg.dragLaunchGHund * 0.01);
-          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+        case VEH_IDX_EV_MASS: {
+          int nextKg = (int)hud_granular::clampEvMassKg(S.evMassKg) + 25;
+          if (nextKg > 3000)
+            nextKg = 800;
+          hudSetEvMassKgLocked(nextKg, true);
           return;
         }
-        case VEH_IDX_DRAG_AUTO_ARM:
-          g_granularCfg.dragAutoArmOn = !g_granularCfg.dragAutoArmOn;
-          if (!g_granularCfg.dragAutoArmOn) {
-            S.drag.autoArmed = false;
-            S.drag.stillSec = 0.0f;
-          }
-          s_saveGranularReq = true;
-          showHudToast(
-              g_granularCfg.dragAutoArmOn ? "DRAG AUTO-ARM: ON"
-                                          : "DRAG AUTO-ARM: OFF",
-              hudCol(g_granularCfg.dragAutoArmOn ? COLOR_EMERALD : COLOR_AMBER),
-              950);
-          return;
+        case VEH_IDX_EV_REGEN_G:
+          hudCycleEvRegenGLocked();
+          break;
         case VEH_IDX_OIL_WARN: {
           g_granularCfg.oilWarnC =
               hud_granular::cycleOilWarnC(g_granularCfg.oilWarnC);
@@ -24703,6 +28224,8 @@ void executeShortTap(uint8_t btnIdx) {
                                                             : COLOR_AMBER),
                        950);
           return;
+        default:
+          break;
         }
         s_saveSettingsReq = true;
       } else if (S.menuTab == TAB_HUD) {
@@ -24712,15 +28235,6 @@ void executeShortTap(uint8_t btnIdx) {
         switch (S.menuFocusIdx) {
         case HUD_IDX_OLED_BRT:
           hudCycleOledBrightPresetLocked();
-          break;
-        case HUD_IDX_LED_BRT:
-          hudCycleLedBrightPresetLocked();
-          break;
-        case HUD_IDX_VOLUME:
-          hudCycleVolumePresetLocked();
-          break;
-        case HUD_IDX_AUDIO_MODE:
-          hudCycleAudioModeLocked();
           break;
         case HUD_IDX_NIGHT_STAGE:
           if (S.nightStageOn) {
@@ -24745,6 +28259,71 @@ void executeShortTap(uint8_t btnIdx) {
                                              : "NIGHT MODE · 25%",
                          hudCol(COLOR_AMBER), 1000);
           }
+          break;
+        case HUD_IDX_BOOT_VIEW: {
+          g_granularCfg.bootViewIdx =
+              (uint8_t)((g_granularCfg.bootViewIdx + 1U) % 5U);
+          s_saveGranularReq = true;
+          static const char *const kBvLbl[5] = {
+              "BOOT VIEW: DELTA", "BOOT VIEW: CRONO", "BOOT VIEW: MAP-NOTES",
+              "BOOT VIEW: G-METER", "BOOT VIEW: VITALS"};
+          showHudToast(kBvLbl[g_granularCfg.bootViewIdx], hudCol(COLOR_CYAN),
+                       950);
+          return;
+        }
+        case HUD_IDX_SCR_SLEEP: {
+          S.screenSleepMode =
+              (ScreenSleepMode)(((uint8_t)S.screenSleepMode + 1U) % 3U);
+          S.screenIdleSec = 0.0f;
+          S.screenTimedOut = false;
+          const char *msg =
+              (S.screenSleepMode == SCR_SLEEP_OFF)
+                  ? (S.uiLang == LANG_ES ? "REPOSO PANTALLA: OFF"
+                                         : "SCR SLEEP: OFF")
+                  : ((S.screenSleepMode == SCR_SLEEP_DRIVE_5K)
+                         ? (S.uiLang == LANG_ES ? "NO REPOSO >5 KPH"
+                                                : "NO SLEEP >5 KPH")
+                         : (S.uiLang == LANG_ES ? "REPOSO PANTALLA: ON"
+                                                : "SCR SLEEP: ON"));
+          showHudToast(msg,
+                       (S.screenSleepMode == SCR_SLEEP_OFF)
+                           ? COLOR_AMBER
+                           : ((S.screenSleepMode == SCR_SLEEP_DRIVE_5K)
+                                  ? COLOR_EMERALD
+                                  : COLOR_CYAN),
+                       1200);
+          break;
+        }
+        case HUD_IDX_SCR_TIMEOUT: {
+          g_granularCfg.screenTimeoutSec = hud_granular::cycleScreenTimeoutSec(
+              g_granularCfg.screenTimeoutSec);
+          S.screenIdleSec = 0.0f;
+          S.screenTimedOut = false;
+          s_saveGranularReq = true;
+          char msg[28];
+          if (g_granularCfg.screenTimeoutSec < 60)
+            snprintf(msg, sizeof(msg), "SLEEP TIMEOUT: %u s",
+                     (unsigned)g_granularCfg.screenTimeoutSec);
+          else
+            snprintf(msg, sizeof(msg), "SLEEP TIMEOUT: %u MIN",
+                     (unsigned)(g_granularCfg.screenTimeoutSec / 60U));
+          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          return;
+        }
+        case HUD_IDX_UNITS:
+          S.unitsImperial = !S.unitsImperial;
+          showHudToast(
+              hudTr(S.unitsImperial ? STR_VAL_IMPERIAL : STR_VAL_METRIC,
+                    S.uiLang),
+              COLOR_CYAN, 1000);
+          break;
+        case HUD_IDX_LANG:
+          S.uiLang = (S.uiLang == LANG_EN) ? LANG_ES : LANG_EN;
+          HudI18n::instance().requestLangReload(S.uiLang);
+          showHudToast(hudTr(STR_LANG_VAL, S.uiLang), COLOR_CYAN, 1100);
+          break;
+        case HUD_IDX_LED_BRT:
+          hudCycleLedBrightPresetLocked();
           break;
         case HUD_IDX_SIDE_LED:
           if (S.evMode) {
@@ -24780,151 +28359,6 @@ void executeShortTap(uint8_t btnIdx) {
                                                   : "DELTA BAR: SIDES"),
                        COLOR_CYAN, 950);
           break;
-        case HUD_IDX_SCR_SLEEP: {
-          S.screenSleepMode =
-              (ScreenSleepMode)(((uint8_t)S.screenSleepMode + 1U) % 3U);
-          S.screenIdleSec = 0.0f;
-          S.screenTimedOut = false;
-          const char *msg =
-              (S.screenSleepMode == SCR_SLEEP_OFF)
-                  ? (S.uiLang == LANG_ES ? "REPOSO PANTALLA: OFF"
-                                         : "SCR SLEEP: OFF")
-                  : ((S.screenSleepMode == SCR_SLEEP_DRIVE_5K)
-                         ? (S.uiLang == LANG_ES ? "NO REPOSO >5 KPH"
-                                                : "NO SLEEP >5 KPH")
-                         : (S.uiLang == LANG_ES ? "REPOSO PANTALLA: ON (2m)"
-                                                : "SCR SLEEP: ON (2m)"));
-          showHudToast(msg,
-                       (S.screenSleepMode == SCR_SLEEP_OFF)
-                           ? COLOR_AMBER
-                           : ((S.screenSleepMode == SCR_SLEEP_DRIVE_5K)
-                                  ? COLOR_EMERALD
-                                  : COLOR_CYAN),
-                       1200);
-          break;
-        }
-        case HUD_IDX_LANG:
-          S.uiLang = (S.uiLang == LANG_EN) ? LANG_ES : LANG_EN;
-          HudI18n::instance().requestLangReload(S.uiLang);
-          showHudToast(hudTr(STR_LANG_VAL, S.uiLang), COLOR_CYAN, 1100);
-          break;
-        case HUD_IDX_DEBUG_BAR:
-          S.debugHud = !S.debugHud;
-          showHudToast(S.debugHud ? (S.uiLang == LANG_ES ? "PANEL DEBUG ON"
-                                                         : "DEBUG OVERLAY ON")
-                                  : (S.uiLang == LANG_ES ? "PANEL DEBUG OFF"
-                                                         : "DEBUG OVERLAY OFF"),
-                       hudCol(COLOR_CYAN), 950);
-          break;
-        case HUD_IDX_COLOR_FILL:
-          S.colorFillOn = !S.colorFillOn;
-          showHudToast(S.colorFillOn
-                           ? (S.uiLang == LANG_ES ? "CAJA DELTA: RELLENO SÓLIDO"
-                                                  : "DELTA BOX: SOLID FILL")
-                           : (S.uiLang == LANG_ES ? "CAJA DELTA: SOLO BORDE"
-                                                  : "DELTA BOX: BORDER ONLY"),
-                       hudCol(S.colorFillOn ? COLOR_EMERALD : COLOR_CYAN), 950);
-          break;
-        case HUD_IDX_BOOT_VIEW: {
-          g_granularCfg.bootViewIdx =
-              (uint8_t)((g_granularCfg.bootViewIdx + 1U) % 5U);
-          s_saveGranularReq = true;
-          static const char *const kBvLbl[5] = {
-              "BOOT VIEW: DELTA", "BOOT VIEW: CRONO", "BOOT VIEW: MAP-NOTES",
-              "BOOT VIEW: G-METER", "BOOT VIEW: VITALS"};
-          showHudToast(kBvLbl[g_granularCfg.bootViewIdx], hudCol(COLOR_CYAN),
-                       950);
-          return;
-        }
-        case HUD_IDX_LAP_HOLD: {
-          g_granularCfg.lapHoldDurSec =
-              hud_granular::cycleLapHoldSec(g_granularCfg.lapHoldDurSec);
-          s_saveGranularReq = true;
-          char msg[28];
-          snprintf(msg, sizeof(msg), "LAP HOLD: %u s",
-                   (unsigned)g_granularCfg.lapHoldDurSec);
-          showHudToast(msg, hudCol(COLOR_CYAN), 950);
-          return;
-        }
-        case HUD_IDX_PURPLE_DELTA: {
-          g_granularCfg.purpleDeltaTenths =
-              hud_granular::cyclePurpleDeltaTenths(
-                  g_granularCfg.purpleDeltaTenths);
-          s_saveGranularReq = true;
-          char msg[28];
-          if (g_granularCfg.purpleDeltaTenths == 0)
-            snprintf(msg, sizeof(msg), "PURPLE DELTA: AUTO");
-          else
-            snprintf(msg, sizeof(msg), "PURPLE DELTA: -%.1f s",
-                     (double)g_granularCfg.purpleDeltaTenths * 0.1);
-          showHudToast(msg, hudCol(COLOR_PURPLE), 950);
-          return;
-        }
-        case HUD_IDX_SCR_TIMEOUT: {
-          g_granularCfg.screenTimeoutSec = hud_granular::cycleScreenTimeoutSec(
-              g_granularCfg.screenTimeoutSec);
-          S.screenIdleSec = 0.0f;
-          S.screenTimedOut = false;
-          s_saveGranularReq = true;
-          char msg[28];
-          if (g_granularCfg.screenTimeoutSec < 60)
-            snprintf(msg, sizeof(msg), "SLEEP TIMEOUT: %u s",
-                     (unsigned)g_granularCfg.screenTimeoutSec);
-          else
-            snprintf(msg, sizeof(msg), "SLEEP TIMEOUT: %u MIN",
-                     (unsigned)(g_granularCfg.screenTimeoutSec / 60U));
-          showHudToast(msg, hudCol(COLOR_CYAN), 950);
-          return;
-        }
-        case HUD_IDX_SHIFT_BEEP:
-          g_granularCfg.shiftBeepOn = !g_granularCfg.shiftBeepOn;
-          s_saveGranularReq = true;
-          showHudToast(
-              g_granularCfg.shiftBeepOn ? "REDLINE BEEP: ON"
-                                        : "REDLINE BEEP: OFF",
-              hudCol(g_granularCfg.shiftBeepOn ? COLOR_EMERALD : COLOR_AMBER),
-              950);
-          return;
-        case HUD_IDX_MIC_CLAP: {
-          g_granularCfg.micClapDbfs =
-              hud_granular::cycleMicClapDbfs(g_granularCfg.micClapDbfs);
-          s_saveGranularReq = true;
-          char msg[28];
-          if (g_granularCfg.micClapDbfs == 0)
-            snprintf(msg, sizeof(msg), "MIC CLAP SYNC: OFF");
-          else
-            snprintf(msg, sizeof(msg), "MIC CLAP: %d dBFS",
-                     (int)g_granularCfg.micClapDbfs);
-          showHudToast(msg,
-                       hudCol(g_granularCfg.micClapDbfs < 0 ? COLOR_PURPLE
-                                                            : COLOR_AMBER),
-                       950);
-          return;
-        }
-        case HUD_IDX_AUTO_POPUPS:
-          g_granularCfg.autoPopupsOn = !g_granularCfg.autoPopupsOn;
-          if (!g_granularCfg.autoPopupsOn) {
-            s_pitRecapOpen = false;
-            s_handoverPromptActive = false;
-            s_imuRemountTiltWarn = false;
-          }
-          s_saveGranularReq = true;
-          showHudToast(
-              g_granularCfg.autoPopupsOn ? "AUTO-POPUPS: ON"
-                                         : "AUTO-POPUPS: OFF",
-              hudCol(g_granularCfg.autoPopupsOn ? COLOR_EMERALD : COLOR_AMBER),
-              950);
-          return;
-        case HUD_IDX_DELTA_CURVE:
-          g_granularCfg.deltaLedLinear = !g_granularCfg.deltaLedLinear;
-          s_saveGranularReq = true;
-          showHudToast(g_granularCfg.deltaLedLinear
-                           ? "DELTA CURVE: LINEAR"
-                           : "DELTA CURVE: NON-LIN (1/5s)",
-                       hudCol(g_granularCfg.deltaLedLinear ? COLOR_CYAN
-                                                           : COLOR_EMERALD),
-                       950);
-          return;
         case HUD_IDX_LED_DELTA:
           g_granularCfg.ledDeltaOn = !g_granularCfg.ledDeltaOn;
           s_saveGranularReq = true;
@@ -24960,6 +28394,91 @@ void executeShortTap(uint8_t btnIdx) {
               hudCol(g_granularCfg.ledHazardOn ? COLOR_EMERALD : COLOR_AMBER),
               950);
           return;
+        case HUD_IDX_VOLUME:
+          hudCycleVolumePresetLocked();
+          break;
+        case HUD_IDX_AUDIO_MODE:
+          hudCycleAudioModeLocked();
+          break;
+        case HUD_IDX_SHIFT_BEEP:
+          g_granularCfg.shiftBeepOn = !g_granularCfg.shiftBeepOn;
+          s_saveGranularReq = true;
+          showHudToast(
+              g_granularCfg.shiftBeepOn ? "REDLINE BEEP: ON"
+                                        : "REDLINE BEEP: OFF",
+              hudCol(g_granularCfg.shiftBeepOn ? COLOR_EMERALD : COLOR_AMBER),
+              950);
+          return;
+        case HUD_IDX_MIC_CLAP: {
+          g_granularCfg.micClapDbfs =
+              hud_granular::cycleMicClapDbfs(g_granularCfg.micClapDbfs);
+          s_saveGranularReq = true;
+          char msg[28];
+          if (g_granularCfg.micClapDbfs == 0)
+            snprintf(msg, sizeof(msg), "MIC CLAP SYNC: OFF");
+          else
+            snprintf(msg, sizeof(msg), "MIC CLAP: %d dBFS",
+                     (int)g_granularCfg.micClapDbfs);
+          showHudToast(msg,
+                       hudCol(g_granularCfg.micClapDbfs < 0 ? COLOR_PURPLE
+                                                            : COLOR_AMBER),
+                       950);
+          return;
+        }
+        case HUD_IDX_AUDIO_TEST:
+          if (S.phone.state == PHN_LINKED) {
+            PhoneBridgeEngine::instance().testVoiceCue();
+          } else {
+            AudioEngine::instance().enqueuePacenote(80, "R", 4, "CAUTION|CREST",
+                                                    true);
+          }
+          return;
+        case HUD_IDX_DELTA_SCALE:
+          hudCycleDeltaScaleLocked();
+          break;
+        case HUD_IDX_PURPLE_DELTA: {
+          g_granularCfg.purpleDeltaTenths =
+              hud_granular::cyclePurpleDeltaTenths(
+                  g_granularCfg.purpleDeltaTenths);
+          s_saveGranularReq = true;
+          char msg[28];
+          if (g_granularCfg.purpleDeltaTenths == 0)
+            snprintf(msg, sizeof(msg), "PURPLE DELTA: AUTO");
+          else
+            snprintf(msg, sizeof(msg), "PURPLE DELTA: -%.1f s",
+                     (double)g_granularCfg.purpleDeltaTenths * 0.1);
+          showHudToast(msg, hudCol(COLOR_PURPLE), 950);
+          return;
+        }
+        case HUD_IDX_COLOR_FILL:
+          S.colorFillOn = !S.colorFillOn;
+          showHudToast(S.colorFillOn
+                           ? (S.uiLang == LANG_ES ? "CAJA DELTA: RELLENO SÓLIDO"
+                                                  : "DELTA BOX: SOLID FILL")
+                           : (S.uiLang == LANG_ES ? "CAJA DELTA: SOLO BORDE"
+                                                  : "DELTA BOX: BORDER ONLY"),
+                       hudCol(S.colorFillOn ? COLOR_EMERALD : COLOR_CYAN), 950);
+          break;
+        case HUD_IDX_LAP_HOLD: {
+          g_granularCfg.lapHoldDurSec =
+              hud_granular::cycleLapHoldSec(g_granularCfg.lapHoldDurSec);
+          s_saveGranularReq = true;
+          char msg[28];
+          snprintf(msg, sizeof(msg), "LAP HOLD: %u s",
+                   (unsigned)g_granularCfg.lapHoldDurSec);
+          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          return;
+        }
+        case HUD_IDX_DELTA_CURVE:
+          g_granularCfg.deltaLedLinear = !g_granularCfg.deltaLedLinear;
+          s_saveGranularReq = true;
+          showHudToast(g_granularCfg.deltaLedLinear
+                           ? "DELTA CURVE: LINEAR"
+                           : "DELTA CURVE: NON-LIN (1/5s)",
+                       hudCol(g_granularCfg.deltaLedLinear ? COLOR_CYAN
+                                                           : COLOR_EMERALD),
+                       950);
+          return;
         case HUD_IDX_LED_SPILL:
           g_granularCfg.ledDeltaSpillOn = !g_granularCfg.ledDeltaSpillOn;
           s_saveGranularReq = true;
@@ -24970,6 +28489,13 @@ void executeShortTap(uint8_t btnIdx) {
                                                    : COLOR_AMBER),
               950);
           return;
+        case HUD_IDX_QUICK_LEGEND:
+          S.menuOpen = false;
+          s_quickLegendOpen = true;
+          AudioEngine::instance().enqueueTone(1650, 20, 0.22f, 1, 0, false);
+          return;
+        default:
+          break;
         }
         s_saveSettingsReq = true;
       } else {
@@ -24981,10 +28507,6 @@ void executeShortTap(uint8_t btnIdx) {
           S.menuOpen = false;
           S.bleOverlayOpen = true;
           break;
-        case SYS_IDX_GNSS_RATE:
-          hudSetGnssRateModeLocked(
-              (GnssRateMode)(((uint8_t)S.gnssRateMode + 1) % 3));
-          break;
         case SYS_IDX_GNSS_DBG:
           S.gpsDebugOpen = true;
           S.menuOpen = false;
@@ -24992,6 +28514,121 @@ void executeShortTap(uint8_t btnIdx) {
         case SYS_IDX_IMU_CAL:
           startImuCalibrationLocked();
           break;
+        case SYS_IDX_CLEAR_FAULTS:
+          hudRequestObdDtcClear();
+          S.dtcCount = 0;
+          S.vehSimPreset = VEH_SIM_NORM;
+          S.alarmForceOpen = false;
+          S.alarmPopupVisible = false;
+          S.alarmAckHash = 0;
+          S.alarmPopupHash = 0;
+          s_clearFaultsReq = true;
+          showHudToast(S.uiLang == LANG_ES ? "DTCS Y FALLOS BORRADOS"
+                                           : "DTCS & FAULT LOGS CLEARED",
+                       COLOR_CYAN, 1100);
+          break;
+        case SYS_IDX_TOUCH_CAL:
+          if (hudBlockUnsafeWhileDrivingLocked())
+            break;
+          startTouchCalibrationLocked();
+          break;
+        case SYS_IDX_TOUCH_RST:
+          if (hudBlockUnsafeWhileDrivingLocked())
+            break;
+          resetTouchCalibrationLocked();
+          break;
+        case SYS_IDX_SLEEP:
+          if (hudBlockUnsafeWhileDrivingLocked())
+            return;
+          if (!s_sleepConfirmArmed) {
+            s_sleepConfirmArmed = true;
+            showHudToast(S.uiLang == LANG_ES ? "TOCA OTRA VEZ PARA APAGAR"
+                                             : "TAP AGAIN TO SLEEP",
+                         COLOR_RED, 1600);
+            return;
+          }
+          s_sleepConfirmArmed = false;
+          s_saveSettingsReq = true;
+          s_sleepRequested = true;
+          return;
+        case SYS_IDX_GNSS_RATE:
+          hudSetGnssRateModeLocked(
+              (GnssRateMode)(((uint8_t)S.gnssRateMode + 1) % 3));
+          break;
+        case SYS_IDX_GNSS_SBAS: {
+          g_granularCfg.gnssSbasOn = !g_granularCfg.gnssSbasOn;
+          s_gnssCfgDirty.store(true, std::memory_order_release);
+          s_saveGranularReq = true;
+          const bool gnssDeferred =
+              !(S.runState == STATE_IDLE && S.speedKph < 2.0f);
+          showHudToast(
+              gnssDeferred
+                  ? "APPLIES WHEN STOPPED"
+                  : (g_granularCfg.gnssSbasOn ? "GNSS SBAS: ON"
+                                              : "GNSS SBAS: OFF"),
+              hudCol(gnssDeferred
+                         ? COLOR_AMBER
+                         : (g_granularCfg.gnssSbasOn ? COLOR_EMERALD
+                                                     : COLOR_AMBER)),
+              950);
+          break;
+        }
+        case SYS_IDX_GNSS_ELEV: {
+          g_granularCfg.gnssMinElevDeg =
+              hud_granular::cycleGnssElevDeg(g_granularCfg.gnssMinElevDeg);
+          s_gnssCfgDirty.store(true, std::memory_order_release);
+          s_saveGranularReq = true;
+          const bool gnssDeferred =
+              !(S.runState == STATE_IDLE && S.speedKph < 2.0f);
+          char msg[28];
+          if (gnssDeferred) {
+            snprintf(msg, sizeof(msg), "APPLIES WHEN STOPPED");
+          } else {
+            snprintf(msg, sizeof(msg), "GNSS MIN ELEV: %u deg",
+                     (unsigned)g_granularCfg.gnssMinElevDeg);
+          }
+          showHudToast(msg, hudCol(gnssDeferred ? COLOR_AMBER : COLOR_CYAN),
+                       950);
+          break;
+        }
+        case SYS_IDX_GNSS_CNO: {
+          g_granularCfg.gnssMinCnoDb =
+              hud_granular::cycleGnssCnoDb(g_granularCfg.gnssMinCnoDb);
+          s_gnssCfgDirty.store(true, std::memory_order_release);
+          s_saveGranularReq = true;
+          const bool gnssDeferred =
+              !(S.runState == STATE_IDLE && S.speedKph < 2.0f);
+          char msg[28];
+          if (gnssDeferred) {
+            snprintf(msg, sizeof(msg), "APPLIES WHEN STOPPED");
+          } else {
+            snprintf(msg, sizeof(msg), "GNSS MIN C/N0: %u dB-Hz",
+                     (unsigned)g_granularCfg.gnssMinCnoDb);
+          }
+          showHudToast(msg, hudCol(gnssDeferred ? COLOR_AMBER : COLOR_CYAN),
+                       950);
+          break;
+        }
+        case SYS_IDX_EKF_LAG: {
+          g_granularCfg.ekfGnssLagMs =
+              hud_granular::cycleEkfLagMs(g_granularCfg.ekfGnssLagMs);
+          s_saveGranularReq = true;
+          char msg[28];
+          if (g_granularCfg.ekfGnssLagMs == 0)
+            snprintf(msg, sizeof(msg), "EKF GNSS LAG: AUTO");
+          else
+            snprintf(msg, sizeof(msg), "EKF GNSS LAG: %u ms",
+                     (unsigned)g_granularCfg.ekfGnssLagMs);
+          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          break;
+        }
+        case SYS_IDX_LED_HW_CAP: {
+          int nextCap = (int)g_granularCfg.ledHwCapPct + 5;
+          if (nextCap > 100)
+            nextCap = 30;
+          hudSetLedHwCapPctLocked(nextCap, true);
+          break;
+        }
         case SYS_IDX_BATT_CHG:
           if (S.chargeDisabled) {
             S.chargeDisabled = false;
@@ -25040,43 +28677,62 @@ void executeShortTap(uint8_t btnIdx) {
                          hudCol(COLOR_AMBER), 2000);
           }
           break;
-        case SYS_IDX_CLEAR_FAULTS:
-          hudRequestObdDtcClear();
-          S.dtcCount = 0;
-          S.vehSimPreset = VEH_SIM_NORM;
-          S.alarmForceOpen = false;
-          S.alarmPopupVisible = false;
-          S.alarmAckHash = 0;
-          S.alarmPopupHash = 0;
-          s_clearFaultsReq = true;
-          showHudToast(S.uiLang == LANG_ES ? "DTCS Y FALLOS BORRADOS"
-                                           : "DTCS & FAULT LOGS CLEARED",
-                       COLOR_CYAN, 1100);
-          break;
-        case SYS_IDX_SLEEP:
-          if (hudBlockUnsafeWhileDrivingLocked())
-            return;
-          if (!s_sleepConfirmArmed) {
-            s_sleepConfirmArmed = true;
-            showHudToast(S.uiLang == LANG_ES ? "TOCA OTRA VEZ PARA APAGAR"
-                                             : "TAP AGAIN TO SLEEP",
-                         COLOR_RED, 1600);
-            return;
+        case SYS_IDX_IGN_SLEEP: {
+          g_granularCfg.ignSleepDelaySec =
+              hud_granular::cycleIgnSleepSec(g_granularCfg.ignSleepDelaySec);
+          if (g_granularCfg.ignSleepDelaySec == 0) {
+            S.ignSleepActive = false;
+            S.ignSleepRemSec = 0.0f;
           }
-          s_sleepConfirmArmed = false;
-          s_saveSettingsReq = true;
-          s_sleepRequested = true;
-          return;
-        case SYS_IDX_TOUCH_CAL:
-          if (hudBlockUnsafeWhileDrivingLocked())
-            break;
-          startTouchCalibrationLocked();
+          s_saveGranularReq = true;
+          char msg[28];
+          if (g_granularCfg.ignSleepDelaySec == 0)
+            snprintf(msg, sizeof(msg), "IGN AUTO-SLEEP: OFF");
+          else
+            snprintf(msg, sizeof(msg), "IGN AUTO-SLEEP: %u s",
+                     (unsigned)g_granularCfg.ignSleepDelaySec);
+          showHudToast(msg,
+                       hudCol(g_granularCfg.ignSleepDelaySec > 0 ? COLOR_EMERALD
+                                                                 : COLOR_AMBER),
+                       950);
           break;
-        case SYS_IDX_TOUCH_RST:
-          if (hudBlockUnsafeWhileDrivingLocked())
-            break;
-          resetTouchCalibrationLocked();
+        }
+        case SYS_IDX_PMIC_MAX_CHG: {
+          g_granularCfg.pmicMaxChgMa =
+              hud_granular::cycleMaxChgMa(g_granularCfg.pmicMaxChgMa);
+          s_pmicCfgDirty.store(true, std::memory_order_release);
+          s_saveGranularReq = true;
+          char msg[28];
+          snprintf(msg, sizeof(msg), "SY6970 MAX CHG: %u mA",
+                   (unsigned)g_granularCfg.pmicMaxChgMa);
+          showHudToast(msg,
+                       hudCol(g_granularCfg.pmicMaxChgMa > 1024U
+                                  ? COLOR_AMBER
+                                  : COLOR_EMERALD),
+                       950);
           break;
+        }
+        case SYS_IDX_PMIC_VREG:
+          g_granularCfg.pmicVreg410 = !g_granularCfg.pmicVreg410;
+          s_pmicCfgDirty.store(true, std::memory_order_release);
+          s_saveGranularReq = true;
+          showHudToast(
+              g_granularCfg.pmicVreg410 ? "SY6970 VREG: 4.10V"
+                                        : "SY6970 VREG: 4.20V",
+              hudCol(g_granularCfg.pmicVreg410 ? COLOR_CYAN : COLOR_EMERALD),
+              950);
+          break;
+        case SYS_IDX_PMIC_COMP: {
+          g_granularCfg.pmicBatCompMohm =
+              hud_granular::cycleBatCompMohm(g_granularCfg.pmicBatCompMohm);
+          s_pmicCfgDirty.store(true, std::memory_order_release);
+          s_saveGranularReq = true;
+          char msg[28];
+          snprintf(msg, sizeof(msg), "SY6970 BAT COMP: %u mOhm",
+                   (unsigned)g_granularCfg.pmicBatCompMohm);
+          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+          break;
+        }
         case SYS_IDX_DEMO_SIM:
           S.demoSimOn = !S.demoSimOn;
           S.gpsFixOk = S.demoSimOn ? true
@@ -25101,7 +28757,7 @@ void executeShortTap(uint8_t btnIdx) {
             hudSetVehHealthPresetLocked(VEH_SIM_NORM);
             startAlarmDemoLoopLocked(millis());
           } else {
-            VehHealthSimPreset nextPreset =
+            const VehHealthSimPreset nextPreset =
                 (VehHealthSimPreset)((int)S.vehSimPreset + 1);
             hudSetVehHealthPresetLocked(nextPreset);
             static const char *const SIM_TOAST_EN[5] = {
@@ -25157,14 +28813,6 @@ void executeShortTap(uint8_t btnIdx) {
                          COLOR_GRAY, 900);
           }
           break;
-        case SYS_IDX_AUDIO_TEST:
-          if (S.phone.state == PHN_LINKED) {
-            PhoneBridgeEngine::instance().testVoiceCue();
-          } else {
-            AudioEngine::instance().enqueuePacenote(80, "R", 4, "CAUTION|CREST",
-                                                    true);
-          }
-          break;
         case SYS_IDX_SWEEP_TEST:
           if (hudResolveStage(S).type == TYPE_TRACK) {
             S.menuOpen = false;
@@ -25188,136 +28836,33 @@ void executeShortTap(uint8_t btnIdx) {
           S.menuOpen = false;
 #endif
           break;
-        case SYS_IDX_LED_HW_CAP: {
-          int nextCap = (int)g_granularCfg.ledHwCapPct + 5;
-          if (nextCap > 100)
-            nextCap = 30;
-          hudSetLedHwCapPctLocked(nextCap, true);
-          break;
-        }
-        case SYS_IDX_IGN_SLEEP: {
-          g_granularCfg.ignSleepDelaySec =
-              hud_granular::cycleIgnSleepSec(g_granularCfg.ignSleepDelaySec);
-          if (g_granularCfg.ignSleepDelaySec == 0) {
-            S.ignSleepActive = false;
-            S.ignSleepRemSec = 0.0f;
-          }
-          s_saveGranularReq = true;
-          char msg[28];
-          if (g_granularCfg.ignSleepDelaySec == 0)
-            snprintf(msg, sizeof(msg), "IGN AUTO-SLEEP: OFF");
-          else
-            snprintf(msg, sizeof(msg), "IGN AUTO-SLEEP: %u s",
-                     (unsigned)g_granularCfg.ignSleepDelaySec);
-          showHudToast(msg,
-                       hudCol(g_granularCfg.ignSleepDelaySec > 0 ? COLOR_EMERALD
-                                                                 : COLOR_AMBER),
-                       950);
-          break;
-        }
-        case SYS_IDX_PMIC_VREG:
-          g_granularCfg.pmicVreg410 = !g_granularCfg.pmicVreg410;
-          s_pmicCfgDirty.store(true, std::memory_order_release);
-          s_saveGranularReq = true;
-          showHudToast(
-              g_granularCfg.pmicVreg410 ? "SY6970 VREG: 4.10V"
-                                        : "SY6970 VREG: 4.20V",
-              hudCol(g_granularCfg.pmicVreg410 ? COLOR_CYAN : COLOR_EMERALD),
-              950);
-          break;
-        case SYS_IDX_PMIC_COMP: {
-          g_granularCfg.pmicBatCompMohm =
-              hud_granular::cycleBatCompMohm(g_granularCfg.pmicBatCompMohm);
-          s_pmicCfgDirty.store(true, std::memory_order_release);
-          s_saveGranularReq = true;
-          char msg[28];
-          snprintf(msg, sizeof(msg), "SY6970 BAT COMP: %u mOhm",
-                   (unsigned)g_granularCfg.pmicBatCompMohm);
-          showHudToast(msg, hudCol(COLOR_CYAN), 950);
-          break;
-        }
-        case SYS_IDX_PMIC_MAX_CHG: {
-          g_granularCfg.pmicMaxChgMa =
-              hud_granular::cycleMaxChgMa(g_granularCfg.pmicMaxChgMa);
-          s_pmicCfgDirty.store(true, std::memory_order_release);
-          s_saveGranularReq = true;
-          char msg[28];
-          snprintf(msg, sizeof(msg), "SY6970 MAX CHG: %u mA",
-                   (unsigned)g_granularCfg.pmicMaxChgMa);
-          showHudToast(msg,
-                       hudCol(g_granularCfg.pmicMaxChgMa > 1024U
-                                  ? COLOR_AMBER
-                                  : COLOR_EMERALD),
-                       950);
-          break;
-        }
-        case SYS_IDX_GNSS_ELEV: {
-          g_granularCfg.gnssMinElevDeg =
-              hud_granular::cycleGnssElevDeg(g_granularCfg.gnssMinElevDeg);
-          s_gnssCfgDirty.store(true, std::memory_order_release);
-          s_saveGranularReq = true;
-          const bool gnssDeferred =
-              !(S.runState == STATE_IDLE && S.speedKph < 2.0f);
-          char msg[28];
-          if (gnssDeferred) {
-            snprintf(msg, sizeof(msg), "APPLIES WHEN STOPPED");
+        case SYS_IDX_AUDIO_TEST:
+          if (S.phone.state == PHN_LINKED) {
+            PhoneBridgeEngine::instance().testVoiceCue();
           } else {
-            snprintf(msg, sizeof(msg), "GNSS MIN ELEV: %u deg",
-                     (unsigned)g_granularCfg.gnssMinElevDeg);
+            AudioEngine::instance().enqueuePacenote(80, "R", 4, "CAUTION|CREST",
+                                                    true);
           }
-          showHudToast(msg, hudCol(gnssDeferred ? COLOR_AMBER : COLOR_CYAN),
-                       950);
           break;
-        }
-        case SYS_IDX_GNSS_CNO: {
-          g_granularCfg.gnssMinCnoDb =
-              hud_granular::cycleGnssCnoDb(g_granularCfg.gnssMinCnoDb);
-          s_gnssCfgDirty.store(true, std::memory_order_release);
-          s_saveGranularReq = true;
-          const bool gnssDeferred =
-              !(S.runState == STATE_IDLE && S.speedKph < 2.0f);
-          char msg[28];
-          if (gnssDeferred) {
-            snprintf(msg, sizeof(msg), "APPLIES WHEN STOPPED");
-          } else {
-            snprintf(msg, sizeof(msg), "GNSS MIN C/N0: %u dB-Hz",
-                     (unsigned)g_granularCfg.gnssMinCnoDb);
-          }
-          showHudToast(msg, hudCol(gnssDeferred ? COLOR_AMBER : COLOR_CYAN),
-                       950);
+        case SYS_IDX_DEBUG_BAR:
+          S.debugHud = !S.debugHud;
+          s_saveSettingsReq = true;
+          showHudToast(S.debugHud ? (S.uiLang == LANG_ES ? "PANEL DEBUG ON"
+                                                         : "DEBUG OVERLAY ON")
+                                  : (S.uiLang == LANG_ES ? "PANEL DEBUG OFF"
+                                                         : "DEBUG OVERLAY OFF"),
+                       hudCol(COLOR_CYAN), 950);
           break;
-        }
-        case SYS_IDX_GNSS_SBAS: {
-          g_granularCfg.gnssSbasOn = !g_granularCfg.gnssSbasOn;
-          s_gnssCfgDirty.store(true, std::memory_order_release);
-          s_saveGranularReq = true;
-          const bool gnssDeferred =
-              !(S.runState == STATE_IDLE && S.speedKph < 2.0f);
-          showHudToast(
-              gnssDeferred
-                  ? "APPLIES WHEN STOPPED"
-                  : (g_granularCfg.gnssSbasOn ? "GNSS SBAS: ON"
-                                              : "GNSS SBAS: OFF"),
-              hudCol(gnssDeferred
-                         ? COLOR_AMBER
-                         : (g_granularCfg.gnssSbasOn ? COLOR_EMERALD
-                                                     : COLOR_AMBER)),
-              950);
+        case SYS_IDX_LAP_DEBUG:
+          S.menuOpen = false;
+          s_lapDebugOpen = true;
+          AudioEngine::instance().enqueueTone(1650, 20, 0.22f, 1, 0, false);
           break;
-        }
-        case SYS_IDX_EKF_LAG: {
-          g_granularCfg.ekfGnssLagMs =
-              hud_granular::cycleEkfLagMs(g_granularCfg.ekfGnssLagMs);
-          s_saveGranularReq = true;
-          char msg[28];
-          if (g_granularCfg.ekfGnssLagMs == 0)
-            snprintf(msg, sizeof(msg), "EKF GNSS LAG: AUTO");
-          else
-            snprintf(msg, sizeof(msg), "EKF GNSS LAG: %u ms",
-                     (unsigned)g_granularCfg.ekfGnssLagMs);
-          showHudToast(msg, hudCol(COLOR_CYAN), 950);
+        case SYS_IDX_SHOW_MODE:
+          startTrackShowModeLocked();
           break;
-        }
+        default:
+          break;
         }
       }
       return;
@@ -25420,12 +28965,15 @@ void executeShortTap(uint8_t btnIdx) {
       } else {
         S.menuTab = (MenuTab)((int)S.menuTab + 1);
         S.menuFocusIdx = 0;
+        s_menuScroll.velY = 0.0f;
+        s_menuScroll.animTargetActive = false;
       }
     } else {
       if (hudBlockUnsafeWhileDrivingLocked())
         return;
       S.menuOpen = true;
       S.menuFocusIdx = 0;
+      menuResetScrollLocked(S.menuTab, true);
     }
     AudioEngine::instance().enqueueTone(1400, 30, 0.25f, 1, 0, false);
   }
@@ -25508,12 +29056,15 @@ void executeLongHold(uint8_t btnIdx) {
         S.pitFocusIdx =
             (S.pitFocusIdx + MAX_DRIVER_PROFILES - 1) % MAX_DRIVER_PROFILES;
       } else if (S.pitTab == PIT_TAB_TRACKS) {
+        TrackSessionManager &tm = TrackSessionManager::instance();
         uint8_t cnt =
             (S.pitTrackFilter == 6)
                 ? max((uint8_t)1, hudStageBrowserCount())
                 : max((uint8_t)1,
-                      TrackSessionManager::instance().filteredTrackCount(
-                          S.pitTrackFilter));
+                      s_pitOpenTrackGroup[0]
+                          ? tm.groupLayoutCount(S.pitTrackFilter,
+                                                s_pitOpenTrackGroup)
+                          : tm.groupedBrowserCount(S.pitTrackFilter));
         S.pitFocusIdx = (int8_t)((S.pitFocusIdx + cnt - 1) % cnt);
       }
     } else if (btnIdx == 1) {
@@ -25522,7 +29073,11 @@ void executeLongHold(uint8_t btnIdx) {
       if (S.driverTagEditOpen || S.trackNameEditOpen) {
         S.driverTagEditOpen = false;
         S.trackNameEditOpen = false;
+      } else if (S.pitTab == PIT_TAB_TRACKS && s_pitOpenTrackGroup[0] != '\0') {
+        s_pitOpenTrackGroup[0] = '\0';
+        S.pitFocusIdx = 0;
       } else {
+        s_pitOpenTrackGroup[0] = '\0';
         S.pitOverlayOpen = false;
       }
     }
@@ -25530,8 +29085,14 @@ void executeLongHold(uint8_t btnIdx) {
   }
   if (S.menuOpen) {
     if (btnIdx == 0) {
-      int maxItems = hudMenuMaxItems(S.menuTab);
-      S.menuFocusIdx = (S.menuFocusIdx - 1 + maxItems) % maxItems;
+      if (S.menuTab == TAB_STAGES && S.menuFocusIdx == STAGE_COUNT) {
+        S.menuFocusIdx = 0;
+        menuResetScrollLocked(TAB_STAGES, false);
+      } else {
+        S.menuFocusIdx =
+            menuStepFocusableItemLocked(S, S.menuTab, S.menuFocusIdx, -1);
+        menuScrollFocusIntoViewLocked(S.menuTab, S.menuFocusIdx, false);
+      }
     } else if (btnIdx == 1) {
       executeShortTap(1);
     } else if (btnIdx == 2) {
@@ -25840,16 +29401,32 @@ void hudDispatchPhoneRemoteCmd(uint8_t opcode, uint8_t arg) {
     break;
   }
   case PHN_CMD_SET_FRIENDS_CHASE: {
-    S.friendsChaseLeader = (arg == 2) ? !S.friendsChaseLeader : (arg != 0);
-    s_saveSettingsReq = true;
-    AudioEngine::instance().enqueueTone(S.friendsChaseLeader ? 1900 : 1550, 22,
-                                        0.22f, 1, 0, false);
-    showHudToast(S.friendsChaseLeader
+    if (arg == 2) {
+      cycleDeltaTargetModeLocked();
+    } else {
+      S.deltaTargetMode =
+          (arg == 1) ? (uint8_t)hud_pure::DELTA_TGT_LEADER
+                     : ((arg == 3) ? (uint8_t)hud_pure::DELTA_TGT_AUTO_RIVAL
+                                   : (uint8_t)hud_pure::DELTA_TGT_OWN);
+      S.friendsChaseLeader =
+          (S.deltaTargetMode != (uint8_t)hud_pure::DELTA_TGT_OWN);
+      s_saveSettingsReq = true;
+      AudioEngine::instance().enqueueTone(S.friendsChaseLeader ? 1900 : 1550,
+                                          22, 0.22f, 1, 0, false);
+      showHudToast(
+          S.deltaTargetMode == (uint8_t)hud_pure::DELTA_TGT_AUTO_RIVAL
+              ? (S.uiLang == LANG_ES ? "DELTA: AUTO-RIVAL"
+                                     : "DELTA: AUTO-RIVAL")
+              : (S.friendsChaseLeader
                      ? (S.uiLang == LANG_ES ? "DELTA: PERSEGUIR P1"
                                             : "DELTA: CHASE P1 LEADER")
                      : (S.uiLang == LANG_ES ? "DELTA: SU PROPIO MEJOR"
-                                            : "DELTA: VS OWN BEST"),
-                 S.friendsChaseLeader ? COLOR_PURPLE : COLOR_EMERALD, 1200);
+                                            : "DELTA: VS OWN BEST")),
+          S.deltaTargetMode == (uint8_t)hud_pure::DELTA_TGT_AUTO_RIVAL
+              ? COLOR_CYAN
+              : (S.friendsChaseLeader ? COLOR_PURPLE : COLOR_EMERALD),
+          1200);
+    }
     break;
   }
   case PHN_CMD_HAND_TO_FRIEND: {
@@ -25887,7 +29464,80 @@ bool hudImportCustomTrackJsonFromBle(const char *fileName, const char *json,
     if (upTrk.isStage) {
       RecceEngine::instance().importNotesFromTrackJson(upTrk, json, len, true);
     }
-    HudUsbDrive::instance().requestRefresh(true);
+    HudUsbDrive::instance().requestRefresh(true, 2500UL);
+  }
+  return ok;
+}
+
+bool hudImportStartFinishGateFromBle(const char *json, size_t len) {
+  if (!json || len < 8)
+    return false;
+  auto extractNum = [&](const char *key, double &outVal) -> bool {
+    char pat[20];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p)
+      return false;
+    p = strchr(p + strlen(pat), ':');
+    if (!p)
+      return false;
+    p++;
+    while (*p == ' ' || *p == '\t')
+      p++;
+    char *endp = nullptr;
+    const double v = strtod(p, &endp);
+    if (endp == p || !isfinite(v))
+      return false;
+    outVal = v;
+    return true;
+  };
+  auto extractBool = [&](const char *key, bool &outVal) -> bool {
+    char pat[20];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p)
+      return false;
+    p = strchr(p + strlen(pat), ':');
+    if (!p)
+      return false;
+    p++;
+    while (*p == ' ' || *p == '\t')
+      p++;
+    if (strncmp(p, "true", 4) == 0 || *p == '1') {
+      outVal = true;
+      return true;
+    }
+    if (strncmp(p, "false", 5) == 0 || *p == '0') {
+      outVal = false;
+      return true;
+    }
+    return false;
+  };
+
+  double lat = 0.0, lon = 0.0, hdg = 0.0, hw = 14.0, finLat = 0.0, finLon = 0.0;
+  if (!extractNum("lat", lat) || !extractNum("lon", lon))
+    return false;
+  const bool hasHdg = extractNum("hdg", hdg);
+  (void)extractNum("hw", hw);
+  bool sep = false;
+  (void)extractBool("sep", sep);
+  const bool hasFin =
+      extractNum("finLat", finLat) && extractNum("finLon", finLon);
+
+  const bool ok = TrackSessionManager::instance().captureCustomStartFinishFromBle(
+      lat, lon, (float)hdg, (float)hw, hasHdg, sep, finLat, finLon, hasFin);
+  if (ok) {
+    if (xDataMutex && xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      if (S.runState == STATE_RUNNING ||
+          S.runState == STATE_STAGING_COUNTDOWN) {
+        stopActiveStageRunLocked(nullptr);
+      }
+      TrackProEngine::instance().resetSessionForStage(0);
+      xSemaphoreGive(xDataMutex);
+    }
+    s_saveSettingsReq = true;
+    AudioEngine::instance().enqueueTone(1760, 45, 0.28f, 2, 40, false);
+    HudUsbDrive::instance().requestRefresh(true, 2500UL);
   }
   return ok;
 }
@@ -26026,6 +29676,32 @@ void checkHardwareButtons() {
 }
 
 static void handleTouchPointLocked(int16_t tx, int16_t ty) {
+  if (s_showModeActive) {
+    if (ty <= 46 && tx >= 450) {
+      stopTrackShowModeLocked(true);
+    } else if (tx < 180) {
+      s_showModeElapsedSec = 0.0f;
+      s_showModeScene = (uint8_t)((s_showModeScene + SHOW_MODE_SCENE_COUNT - 1U) %
+                                  SHOW_MODE_SCENE_COUNT);
+      applyTrackShowSceneLocked(s_showModeScene, 0.0f);
+      AudioEngine::instance().enqueueTone(1450, 16, 0.18f, 1, 0, false);
+    } else if (tx >= 420) {
+      s_showModeElapsedSec = 0.0f;
+      s_showModeScene = (uint8_t)((s_showModeScene + 1U) % SHOW_MODE_SCENE_COUNT);
+      applyTrackShowSceneLocked(s_showModeScene, 0.0f);
+      AudioEngine::instance().enqueueTone(1680, 16, 0.18f, 1, 0, false);
+    } else {
+      // Tap center: toggle pause, or tap again to exit if on top ribbon
+      if (ty <= 46) {
+        stopTrackShowModeLocked(true);
+      } else {
+        s_showModePaused = !s_showModePaused;
+        AudioEngine::instance().enqueueTone(s_showModePaused ? 1200 : 1750, 20,
+                                            0.20f, 1, 0, false);
+      }
+    }
+    return;
+  }
   if (S.powerPhase == PHASE_BOOT) {
     S.powerPhase = PHASE_RUN;
     S.faultBannerDismissed = true;
@@ -26055,7 +29731,65 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
     AudioEngine::instance().enqueueTone(1450, 18, 0.20f, 1, 0, false);
     return;
   }
+  if (s_reassignPickerOpen) {
+    handleReassignDriverTapLocked(tx, ty);
+    return;
+  }
+  if (S.autoDetectTrackReady && S.autoDetectTrackId[0] && !S.menuOpen &&
+      !S.bleOverlayOpen && !S.pitOverlayOpen && !S.gpsDebugOpen &&
+      !S.alarmPopupVisible && !S.timeslipOpen && S.activeView <= 3) {
+    int wy = (S.activeView <= 1) ? 79 : 44;
+    if (!HUD_TESTING_DISABLE_ERRORS && S.storageFullWarn) {
+      wy += 42;
+    }
+    if (ty >= wy - 4 && ty <= wy + 44) {
+      if (tx >= 522) {
+        strlcpy(S.autoDetectDismissedId, S.autoDetectTrackId,
+                sizeof(S.autoDetectDismissedId));
+        S.autoDetectTrackReady = false;
+        AudioEngine::instance().enqueueTone(1350, 16, 0.18f, 1, 0, false);
+      } else {
+        char loadId[20], loadName[24];
+        strlcpy(loadId, S.autoDetectTrackId, sizeof(loadId));
+        strlcpy(loadName, S.autoDetectTrackName, sizeof(loadName));
+        S.autoDetectTrackReady = false;
+        S.farFromTrackDismissed = true;
+        TrackSessionManager::instance().requestSelectTrackById(loadId);
+        AudioEngine::instance().enqueueTone(1780, 26, 0.24f, 2, 24, false);
+        char msg[44];
+        snprintf(msg, sizeof(msg),
+                 S.uiLang == LANG_ES ? "CARGANDO %s..." : "LOADING %s...",
+                 loadName);
+        showHudToast(msg, COLOR_EMERALD, 1600);
+      }
+      return;
+    }
+  }
   if (s_pitRecapOpen) {
+    if (ty >= 340 && ty <= 416) {
+      if (tx >= 36 && tx <= 248) {
+        // NEXT FRIEND >
+        s_pitRecapOpen = false;
+        s_pitRecapDismissed = true;
+        s_handoverPromptActive = false;
+        s_handoverDismissed = true;
+        s_pitLapsViewOpen = false;
+        S.pitOverlayOpen = true;
+        S.pitTab = PIT_TAB_DRIVERS;
+        S.friendsOverlayTab = 0;
+        S.pitFocusIdx = (int8_t)S.activeDriverIdx;
+        AudioEngine::instance().enqueueTone(1650, 20, 0.22f, 1, 0, false);
+        return;
+      }
+      if (tx >= 252 && tx <= 444) {
+        // WRONG DRIVER? -> Open Reassign Stint Picker
+        s_reassignFromDrvIdx = s_pitRecapDrvIdx;
+        s_reassignLapHistIdx = -1; // Reassign entire trailing stint
+        s_reassignPickerOpen = true;
+        AudioEngine::instance().enqueueTone(1550, 18, 0.20f, 1, 0, false);
+        return;
+      }
+    }
     s_pitRecapOpen = false;
     s_pitRecapDismissed = true;
     AudioEngine::instance().enqueueTone(1450, 18, 0.20f, 1, 0, false);
@@ -26090,6 +29824,25 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
         return;
       }
       if (S.friendsOverlayTab == 2) {
+        if (ty >= 98 && ty < 376 && s_stintLapCount > 0U) {
+          // Tap any lap row -> open 1-tap Reassign Driver modal!
+          const uint8_t row = (uint8_t)((ty - 98) / 46);
+          const uint8_t dispIdx = s_stintLapScroll + row;
+          if (row < 6U && dispIdx < s_stintLapCount) {
+            const uint8_t arrIdx = (uint8_t)(s_stintLapCount - 1U - dispIdx);
+            uint8_t fromIdx = S.activeDriverIdx % MAX_DRIVER_PROFILES;
+            portENTER_CRITICAL(&s_stintLapMux);
+            if (s_stintLapHist && arrIdx < s_stintLapCount) {
+              fromIdx = s_stintLapHist[arrIdx].driverIdx;
+            }
+            portEXIT_CRITICAL(&s_stintLapMux);
+            s_reassignFromDrvIdx = fromIdx;
+            s_reassignLapHistIdx = (int16_t)arrIdx;
+            s_reassignPickerOpen = true;
+            AudioEngine::instance().enqueueTone(1600, 18, 0.20f, 1, 0, false);
+          }
+          return;
+        }
         if (ty >= 380) {
           const uint8_t maxScr =
               (s_stintLapCount > 6U) ? (s_stintLapCount - 6U) : 0U;
@@ -26107,17 +29860,7 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
       }
       if (ty >= 380) {
         if (tx < 300) {
-          S.friendsChaseLeader = !S.friendsChaseLeader;
-          s_saveSettingsReq = true;
-          AudioEngine::instance().enqueueTone(
-              S.friendsChaseLeader ? 1900 : 1550, 20, 0.20f, 1, 0, false);
-          showHudToast(S.friendsChaseLeader
-                           ? (S.uiLang == LANG_ES ? "DELTA: PERSEGUIR P1"
-                                                  : "DELTA: CHASE P1 LEADER")
-                           : (S.uiLang == LANG_ES ? "DELTA: SU PROPIO MEJOR"
-                                                  : "DELTA: VS OWN BEST"),
-                       S.friendsChaseLeader ? COLOR_PURPLE : COLOR_EMERALD,
-                       1100);
+          cycleDeltaTargetModeLocked();
         } else {
           S.friendsOverlayTab = (S.friendsOverlayTab == 0) ? 1U : 0U;
           AudioEngine::instance().enqueueTone(1550, 18, 0.18f, 1, 0, false);
@@ -26340,10 +30083,12 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
         S.driverTagEditOpen = false;
         S.trackNameEditOpen = false;
         s_pitLapsViewOpen = false;
+        s_pitOpenTrackGroup[0] = '\0';
         S.pitOverlayOpen = false;
       } else {
         S.driverTagEditOpen = false;
         S.trackNameEditOpen = false;
+        s_pitOpenTrackGroup[0] = '\0';
         const int tabHit = constrain(tx / 125, 0, 3);
         if (tabHit == 2) {
           s_pitLapsViewOpen = true;
@@ -26362,6 +30107,24 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
       return;
     }
     if (s_pitLapsViewOpen && !S.driverTagEditOpen && !S.trackNameEditOpen) {
+      if (ty >= 98 && ty < 376 && s_stintLapCount > 0U) {
+        const uint8_t row = (uint8_t)((ty - 98) / 46);
+        const uint8_t dispIdx = s_stintLapScroll + row;
+        if (row < 6U && dispIdx < s_stintLapCount) {
+          const uint8_t arrIdx = (uint8_t)(s_stintLapCount - 1U - dispIdx);
+          uint8_t fromIdx = S.activeDriverIdx % MAX_DRIVER_PROFILES;
+          portENTER_CRITICAL(&s_stintLapMux);
+          if (s_stintLapHist && arrIdx < s_stintLapCount) {
+            fromIdx = s_stintLapHist[arrIdx].driverIdx;
+          }
+          portEXIT_CRITICAL(&s_stintLapMux);
+          s_reassignFromDrvIdx = fromIdx;
+          s_reassignLapHistIdx = (int16_t)arrIdx;
+          s_reassignPickerOpen = true;
+          AudioEngine::instance().enqueueTone(1600, 18, 0.20f, 1, 0, false);
+        }
+        return;
+      }
       if (ty >= 380) {
         const uint8_t maxScr =
             (s_stintLapCount > 6U) ? (s_stintLapCount - 6U) : 0U;
@@ -26488,6 +30251,7 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
           if (S.littleFsOk && S.runState == STATE_RUNNING) {
             hudStartTelemetryLog();
           }
+          hudTriggerLapSyncMarker(1U, millis());
           showHudToast(hudTr(STR_STINT_STARTED, S.uiLang), COLOR_CYAN, 1100);
         } else if (tx < 395) {
           TrackSessionManager::instance().beginDriverKeyboardLocked(S);
@@ -26507,20 +30271,33 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
       RecceEngine &re = RecceEngine::instance();
       const uint8_t flt = (S.pitTrackFilter <= 6) ? S.pitTrackFilter : 0;
       const bool isRecceSub = (flt == 6);
+      const bool inTrackGroup = (!isRecceSub && s_pitOpenTrackGroup[0] != '\0');
       const uint8_t nFlt =
-          isRecceSub ? hudStageBrowserCount() : tm.filteredTrackCount(flt);
+          isRecceSub ? hudStageBrowserCount()
+                     : (inTrackGroup
+                            ? tm.groupLayoutCount(flt, s_pitOpenTrackGroup)
+                            : tm.groupedBrowserCount(flt));
       const int totalPages = max(1, (int)((nFlt + 5) / 6));
       const int curPage =
           (nFlt > 0) ? constrain((int)S.pitFocusIdx / 6, 0, totalPages - 1) : 0;
 
-      // 2-Row Large Category Filter Buttons (y=41..132)
+      // 2-Row Large Category Filter Buttons (y=41..132) or Group Back Banner
       if (ty >= 41 && ty <= 132) {
+        if (inTrackGroup && ty > 86) {
+          if (tx <= 146) {
+            s_pitOpenTrackGroup[0] = '\0';
+            S.pitFocusIdx = 0;
+            AudioEngine::instance().enqueueTone(1350, 14, 0.16f, 1, 0, false);
+          }
+          return;
+        }
         int newFlt = 0;
         if (ty <= 86) {
           newFlt = (tx < 154) ? 0 : ((tx < 300) ? 1 : ((tx < 446) ? 2 : 3));
         } else {
           newFlt = (tx < 202) ? 4 : ((tx < 398) ? 5 : 6);
         }
+        s_pitOpenTrackGroup[0] = '\0';
         S.pitTrackFilter = (uint8_t)newFlt;
         S.pitFocusIdx = 0;
         s_delRecceConfirmUntilMs = 0;
@@ -26552,10 +30329,25 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
                 re.requestLoadSavedRecce((uint8_t)itemIdx);
               }
             }
-          } else {
-            int16_t realIdx = tm.filteredTrackIndex(flt, (uint8_t)pos);
+          } else if (inTrackGroup) {
+            int16_t realIdx =
+                tm.groupLayoutTrackIndex(flt, s_pitOpenTrackGroup, (uint8_t)pos);
             if (realIdx >= 0) {
               tm.requestSelectTrackByIndex((uint8_t)realIdx);
+            }
+          } else {
+            TrackBrowserItem item = {};
+            if (tm.groupedBrowserItem(flt, (uint8_t)pos, S.activeTrackId,
+                                      item)) {
+              if (item.isGroup) {
+                strlcpy(s_pitOpenTrackGroup, item.groupName,
+                        sizeof(s_pitOpenTrackGroup));
+                S.pitFocusIdx = 0;
+                AudioEngine::instance().enqueueTone(1650, 18, 0.20f, 1, 0,
+                                                    false);
+              } else if (item.trackIdx >= 0) {
+                tm.requestSelectTrackByIndex((uint8_t)item.trackIdx);
+              }
             }
           }
         }
@@ -26805,533 +30597,365 @@ static void handleTouchPointLocked(int16_t tx, int16_t ty) {
     return;
   }
   if (S.menuOpen) {
-    if (ty <= 44) {
-      if (tx > 510)
-        S.menuOpen = false;
-      else {
-        S.menuTab = (MenuTab)constrain(tx / 128, 0, 3);
-        S.menuFocusIdx = 0;
-      }
-      return;
-    }
-    int col = (tx >= 300) ? 1 : 0;
-    if (S.menuTab == TAB_VEHICLE) {
-      static const int8_t kVehPageFirst[4] = {0, 6, 14, 20};
-      const int curVehPage =
-          (S.menuFocusIdx < 6)
-              ? 0
-              : ((S.menuFocusIdx < 14) ? 1 : ((S.menuFocusIdx < 20) ? 2 : 3));
-      if (ty >= 374) {
-        if (tx >= 132 && tx < 244) {
-          switchCarProfileLocked(0);
-        } else if (tx >= 244 && tx < 356) {
-          switchCarProfileLocked(1);
-        } else if (tx >= 356 && tx < 468) {
-          switchCarProfileLocked(2);
-        } else {
-          int nextP =
-              (tx < 132) ? ((curVehPage + 3) % 4) : ((curVehPage + 1) % 4);
-          S.menuFocusIdx = kVehPageFirst[nextP];
-          AudioEngine::instance().enqueueTone(1550, 18, 0.20f, 1, 0, false);
-        }
-        return;
-      }
-      int row = constrain((ty - 50) / 80, 0, 3);
-      if (S.menuFocusIdx < 6) {
-        if (row == 0) {
-          if (col == 1 && !hudHasObdData(S) && tx >= 480 && ty <= 92) {
-            S.menuOpen = false;
-            S.bleOverlayOpen = true;
-            S.bleTab = BLE_TAB_OBD;
-            AudioEngine::instance().enqueueTone(1550, 22, 0.22f, 1, 0, false);
-            showHudToast(S.uiLang == LANG_ES ? "ABRIR VINCULACIÓN OBD BLE"
-                                             : "OPENING BLE OBD PAIR",
-                         hudCol(COLOR_CYAN), 1200);
-            return;
-          }
-          S.menuFocusIdx = (col == 0) ? VEH_IDX_DATA_SRC : VEH_IDX_MODE;
-        } else if (row == 1) {
-          S.menuFocusIdx = VEH_IDX_DRV_KW_RPM;
-          if (handleDisabledSettingActionLocked(TAB_VEHICLE,
-                                                VEH_IDX_DRV_KW_RPM)) {
-            return;
-          }
-          if (tx >= 252 && tx < 318) {
-            if (S.evMode)
-              hudSetEvDriveKwLocked((int)S.evMaxDriveKw - 10);
-            else
-              hudSetRedlineRpmLocked((int)S.redlineRpm - 250);
-          } else if (tx > 526 && tx <= 592) {
-            if (S.evMode)
-              hudSetEvDriveKwLocked((int)S.evMaxDriveKw + 10);
-            else
-              hudSetRedlineRpmLocked((int)S.redlineRpm + 250);
-          } else if (tx >= 318 && tx <= 526) {
-            float norm = constrain((float)(tx - 322) / 200.0f, 0.0f, 1.0f);
-            if (S.evMode)
-              hudSetEvDriveKwLocked((int)lroundf(50.0f + norm * 750.0f));
-            else
-              hudSetRedlineRpmLocked((int)lroundf(4500.0f + norm * 6500.0f));
-          } else {
-            executeShortTap(1);
-          }
-          return;
-        } else if (row == 2) {
-          S.menuFocusIdx = VEH_IDX_REG_KW_SHF;
-          if (handleDisabledSettingActionLocked(TAB_VEHICLE,
-                                                VEH_IDX_REG_KW_SHF)) {
-            return;
-          }
-          if (tx >= 252 && tx < 318) {
-            if (S.evMode)
-              hudSetEvRegenKwLocked((int)S.evMaxRegenKw - 5);
-            else
-              hudSetShiftStartPctLocked((int)S.shiftStartPct - 2);
-          } else if (tx > 526 && tx <= 592) {
-            if (S.evMode)
-              hudSetEvRegenKwLocked((int)S.evMaxRegenKw + 5);
-            else
-              hudSetShiftStartPctLocked((int)S.shiftStartPct + 2);
-          } else if (tx >= 318 && tx <= 526) {
-            float norm = constrain((float)(tx - 322) / 200.0f, 0.0f, 1.0f);
-            if (S.evMode)
-              hudSetEvRegenKwLocked((int)lroundf(20.0f + norm * 280.0f));
-            else
-              hudSetShiftStartPctLocked((int)lroundf(70.0f + norm * 24.0f));
-          } else {
-            executeShortTap(1);
-          }
-          return;
-        } else {
-          S.menuFocusIdx = (col == 0) ? VEH_IDX_G_RANGE : VEH_IDX_DELTA_SCALE;
-        }
-      } else if (curVehPage == 1) {
-        if (row == 0) {
-          S.menuFocusIdx = (col == 0) ? VEH_IDX_EV_PRESET : VEH_IDX_EV_REGEN_G;
-        } else if (row == 1) {
-          S.menuFocusIdx =
-              (col == 0) ? VEH_IDX_TREE_STINT : VEH_IDX_TRACK_LIMITS;
-        } else if (row == 2) {
-          S.menuFocusIdx = (col == 0) ? VEH_IDX_PIT_LANE : VEH_IDX_FRIENDS;
-        } else {
-          S.menuFocusIdx = (col == 0) ? VEH_IDX_UNITS : VEH_IDX_MOUNT_POS;
-        }
-      } else if (curVehPage == 2) {
-        if (row == 0) {
-          S.menuFocusIdx = (col == 0) ? VEH_IDX_OBD_EV_PROF : VEH_IDX_PIT_SPEED;
-        } else if (row == 1) {
-          S.menuFocusIdx = VEH_IDX_EV_MASS;
-          if (handleDisabledSettingActionLocked(TAB_VEHICLE, VEH_IDX_EV_MASS)) {
-            return;
-          }
-          if (tx >= 252 && tx < 318) {
-            hudSetEvMassKgLocked((int)S.evMassKg - 25);
-          } else if (tx > 526 && tx <= 592) {
-            hudSetEvMassKgLocked((int)S.evMassKg + 25);
-          } else if (tx >= 318 && tx <= 526) {
-            float norm = constrain((float)(tx - 322) / 200.0f, 0.0f, 1.0f);
-            hudSetEvMassKgLocked((int)lroundf(800.0f + norm * 2200.0f));
-          } else {
-            executeShortTap(1);
-          }
-          return;
-        } else if (row == 2) {
-          S.menuFocusIdx = VEH_IDX_CODRIVER_LEAD;
-          if (tx >= 252 && tx < 318) {
-            hudSetCodriverLeadTenthsLocked(
-                (int)g_granularCfg.codriverLookaheadTenths - 2);
-          } else if (tx > 526 && tx <= 592) {
-            hudSetCodriverLeadTenthsLocked(
-                (int)g_granularCfg.codriverLookaheadTenths + 2);
-          } else if (tx >= 318 && tx <= 526) {
-            float norm = constrain((float)(tx - 322) / 200.0f, 0.0f, 1.0f);
-            hudSetCodriverLeadTenthsLocked((int)lroundf(15.0f + norm * 30.0f));
-          } else {
-            executeShortTap(1);
-          }
-          return;
-        } else {
-          S.menuFocusIdx =
-              (col == 0) ? VEH_IDX_RECCE_SENS : VEH_IDX_CHASSIS_AID;
-        }
-      } else {
-        S.menuFocusIdx = 20 + row * 2 + col;
-      }
-    } else if (S.menuTab == TAB_HUD) {
-      static const int8_t kHudPageFirst[4] = {0, 5, 10, 18};
-      const int curHudPage =
-          (S.menuFocusIdx < 5)
-              ? 0
-              : ((S.menuFocusIdx < 10) ? 1 : ((S.menuFocusIdx < 18) ? 2 : 3));
-      if (ty >= 374) {
-        int nextP =
-            (tx < 200) ? ((curHudPage + 3) % 4) : ((curHudPage + 1) % 4);
-        S.menuFocusIdx = kHudPageFirst[nextP];
-        AudioEngine::instance().enqueueTone(1550, 18, 0.20f, 1, 0, false);
-        return;
-      }
-      int row = constrain((ty - 50) / 80, 0, 3);
-      if (S.menuFocusIdx < 5) {
-        if (row == 0) {
-          S.menuFocusIdx = HUD_IDX_OLED_BRT;
-          if (tx >= 252 && tx < 318) {
-            hudSetOledBrightLocked((int)S.scrBrightPct - 5);
-          } else if (tx > 526 && tx <= 592) {
-            hudSetOledBrightLocked((int)S.scrBrightPct + 5);
-          } else if (tx >= 318 && tx <= 526) {
-            int pct = (int)lroundf(((float)(tx - 322) * 100.0f) / 200.0f);
-            pct = constrain(((pct + 2) / 5) * 5, 5, 100);
-            hudSetOledBrightLocked(pct);
-          } else {
-            executeShortTap(1);
-          }
-          return;
-        } else if (row == 1) {
-          S.menuFocusIdx = HUD_IDX_LED_BRT;
-          if (tx >= 252 && tx < 318) {
-            hudSetLedBrightLocked((int)S.ledBrightPct - 5);
-          } else if (tx > 526 && tx <= 592) {
-            hudSetLedBrightLocked((int)S.ledBrightPct + 5);
-          } else if (tx >= 318 && tx <= 526) {
-            int pct = (int)lroundf(((float)(tx - 322) * 100.0f) / 200.0f);
-            pct = constrain(((pct + 2) / 5) * 5, 0, 100);
-            hudSetLedBrightLocked(pct);
-          } else {
-            executeShortTap(1);
-          }
-          return;
-        } else if (row == 2) {
-          S.menuFocusIdx = HUD_IDX_VOLUME;
-          if (handleDisabledSettingActionLocked(TAB_HUD, HUD_IDX_VOLUME)) {
-            return;
-          }
-          if (tx >= 252 && tx < 318) {
-            hudSetAudioVolumeLocked((int)S.audioVolumePct - 5);
-          } else if (tx > 526 && tx <= 592) {
-            hudSetAudioVolumeLocked((int)S.audioVolumePct + 5);
-          } else if (tx >= 318 && tx <= 526) {
-            int pct = (int)lroundf(((float)(tx - 322) * 100.0f) / 200.0f);
-            pct = constrain(((pct + 2) / 5) * 5, 0, 100);
-            hudSetAudioVolumeLocked(pct);
-          } else {
-            executeShortTap(1);
-          }
-          return;
-        } else {
-          S.menuFocusIdx =
-              (col == 0) ? HUD_IDX_AUDIO_MODE : HUD_IDX_NIGHT_STAGE;
-        }
-      } else if (curHudPage == 1) {
-        if (row == 0) {
-          S.menuFocusIdx = (col == 0) ? HUD_IDX_SIDE_LED : HUD_IDX_DELTA_LED;
-        } else if (row == 1) {
-          S.menuFocusIdx = (col == 0) ? HUD_IDX_SCR_SLEEP : HUD_IDX_LANG;
-        } else if (row == 2) {
-          if (col == 1) {
-            S.menuOpen = false;
-            s_lapDebugOpen = true;
-            AudioEngine::instance().enqueueTone(1650, 20, 0.22f, 1, 0, false);
-            return;
-          }
-          S.menuFocusIdx = HUD_IDX_DEBUG_BAR;
-        } else {
-          S.menuOpen = false;
-          s_quickLegendOpen = true;
-          AudioEngine::instance().enqueueTone(1650, 20, 0.22f, 1, 0, false);
-          return;
-        }
-      } else if (curHudPage == 2) {
-        S.menuFocusIdx = 10 + row * 2 + col;
-      } else {
-        if (row >= 3)
-          return;
-        S.menuFocusIdx = 18 + row * 2 + col;
-      }
-    } else if (S.menuTab == TAB_SYSTEM) {
-      static const int8_t kSysPageFirst[4] = {0, 7, 15, 20};
-      const int curSysPage =
-          (S.menuFocusIdx < 7)
-              ? 0
-              : ((S.menuFocusIdx < 15) ? 1 : ((S.menuFocusIdx < 20) ? 2 : 3));
-      if (ty >= 374) {
-        int nextP =
-            (tx < 200) ? ((curSysPage + 3) % 4) : ((curSysPage + 1) % 4);
-        S.menuFocusIdx = kSysPageFirst[nextP];
-        AudioEngine::instance().enqueueTone(1550, 18, 0.20f, 1, 0, false);
-        return;
-      }
-      int row = constrain((ty - 50) / 80, 0, 3);
-      if (curSysPage == 0) {
-        if (row == 3) {
-          S.menuFocusIdx = SYS_IDX_SLEEP;
-        } else {
-          S.menuFocusIdx = row * 2 + col;
-        }
-      } else if (curSysPage == 1) {
-        S.menuFocusIdx = 7 + row * 2 + col;
-      } else if (curSysPage == 2) {
-        if (row == 0) {
-          S.menuFocusIdx = SYS_IDX_LED_HW_CAP;
-          if (tx >= 252 && tx < 318) {
-            hudSetLedHwCapPctLocked((int)g_granularCfg.ledHwCapPct - 5);
-          } else if (tx > 526 && tx <= 592) {
-            hudSetLedHwCapPctLocked((int)g_granularCfg.ledHwCapPct + 5);
-          } else if (tx >= 318 && tx <= 526) {
-            float norm = constrain((float)(tx - 322) / 200.0f, 0.0f, 1.0f);
-            hudSetLedHwCapPctLocked((int)lroundf(30.0f + norm * 70.0f));
-          } else {
-            executeShortTap(1);
-          }
-          return;
-        } else if (row == 1) {
-          S.menuFocusIdx = (col == 0) ? SYS_IDX_IGN_SLEEP : SYS_IDX_PMIC_VREG;
-        } else if (row == 2) {
-          S.menuFocusIdx =
-              (col == 0) ? SYS_IDX_PMIC_COMP : SYS_IDX_PMIC_MAX_CHG;
-        } else {
-          return;
-        }
-      } else {
-        if (row == 0) {
-          S.menuFocusIdx = (col == 0) ? SYS_IDX_GNSS_ELEV : SYS_IDX_GNSS_CNO;
-        } else if (row == 1) {
-          S.menuFocusIdx = (col == 0) ? SYS_IDX_GNSS_SBAS : SYS_IDX_EKF_LAG;
-        } else {
-          return;
-        }
-      }
-    } else {
-      if (S.menuFocusIdx == STAGE_COUNT) {
-        auto openPitFromMap = [&](PitOverlayTab tab) {
-          S.menuOpen = false;
-          S.pitOverlayOpen = true;
-          S.pitTab = tab;
-          S.pitFocusIdx = 0;
-          if (tab == PIT_TAB_TRACKS &&
-              TrackSessionManager::instance().trackCount() == 0) {
-            TrackSessionManager::instance().requestRefreshTracks();
-          }
-        };
-        if (ty >= 390) {
-          if (tx < 150) {
-            S.menuFocusIdx = 0;
-          } else if (tx < 294) {
-            openPitFromMap(PIT_TAB_TRACKS);
-          } else if (tx < 438) {
-            openPitFromMap(PIT_TAB_DRIVERS);
-          } else {
-            hudToggleTrackReverseDirLocked(true);
-          }
-          return;
-        }
-        if (tx >= 362) {
-          openPitFromMap(ty >= 298 ? PIT_TAB_DRIVERS : PIT_TAB_TRACKS);
-        }
-        return;
-      }
-      const uint8_t curIdx = min((uint8_t)(STAGE_COUNT - 1), S.stageIdx);
-      const StageDef cs = hudResolveStage(S, curIdx);
-      const bool isTrack = (curIdx == 0 && cs.type == TYPE_TRACK);
-      const bool isHillClimb =
-          (curIdx == 0 && cs.type == TYPE_RALLY && s_hillClimbMode);
-      const bool isRally =
-          (curIdx == 0 && cs.type == TYPE_RALLY && !s_hillClimbMode);
-      const bool isDrag = (curIdx != 0 || cs.type == TYPE_DRAG);
-      const bool isDash = (curIdx == 0 && cs.type == TYPE_DASH);
-
-      auto openPitTab = [&](PitOverlayTab tab, uint8_t trkFilter) {
+    // Full-screen Track Map inside DRIVE tab
+    if (S.menuTab == TAB_STAGES && S.menuFocusIdx == STAGE_COUNT) {
+      auto openPitFromMap = [&](PitOverlayTab tab) {
         S.menuOpen = false;
         S.pitOverlayOpen = true;
         S.pitTab = tab;
         S.pitFocusIdx = 0;
-        if (tab == PIT_TAB_TRACKS) {
-          S.pitTrackFilter = trkFilter;
-          if (trkFilter == 6) {
-            RecceEngine::instance().requestRefreshSavedList();
-          } else if (TrackSessionManager::instance().trackCount() == 0) {
-            TrackSessionManager::instance().requestRefreshTracks();
-          }
+        if (tab == PIT_TAB_TRACKS &&
+            TrackSessionManager::instance().trackCount() == 0) {
+          TrackSessionManager::instance().requestRefreshTracks();
         }
       };
-
-      // Row 1 (y=48..98): 1-Tap 5-Pill Discipline / Mode Selector Bar
-      if (ty >= 48 && ty <= 98) {
-        if (tx < 124) {
-          hudSetFreeStageTypeLocked(TYPE_TRACK);
-          S.menuFocusIdx = 0;
-        } else if (tx < 241) {
-          hudSetOpenLoopModeLocked(false);
-          S.menuFocusIdx = 0;
-        } else if (tx < 358) {
-          hudSetOpenLoopModeLocked(true);
-          S.menuFocusIdx = 0;
-        } else if (tx < 475) {
-          if (S.stageIdx == 0) {
-            selectStage(1);
-            S.menuFocusIdx = 1;
-          }
-        } else {
-          hudSetFreeStageTypeLocked(TYPE_DASH);
-          S.menuFocusIdx = 0;
-        }
-        return;
-      }
-
-      // Row 4 (y=394..450): Consistent Bottom Action Bar
-      if (ty >= 394) {
-        if (isDash) {
+      if (ty <= 44) {
+        if (tx > 510) {
           S.menuOpen = false;
-        } else if (isDrag) {
-          if (tx < 200) {
-            startStageCountdown();
-          } else if (tx < 396) {
-            S.activeView = 2;
-            S.menuOpen = false;
-          } else {
-            openPitTab(PIT_TAB_DRIVERS, 0);
-          }
         } else {
-          if (tx < 200) {
-            startStageCountdown();
-          } else if (tx < 396) {
-            hudToggleStageFlagLocked(0, false);
-          } else {
-            hudToggleStageFlagLocked(0, true);
-          }
+          S.menuTab = (MenuTab)constrain(tx / 128, 0, 3);
+          S.menuFocusIdx = 0;
+          s_menuScroll.velY = 0.0f;
+          s_menuScroll.animTargetActive = false;
         }
         return;
       }
-
-      // Row 2 (y=102..352): Mode-Specific Workspace
-      if (ty >= 102 && ty <= 352) {
-        if (isTrack) {
+      if (ty >= 390) {
+        if (tx < 150) {
           S.menuFocusIdx = 0;
-          if (ty < 184) {
-            S.menuOpen = false;
-          } else if (ty < 268) {
-            if (tx < 300) {
-              S.menuFocusIdx = STAGE_COUNT;
-              if (TrackSessionManager::instance().trackCount() == 0) {
-                TrackSessionManager::instance().requestRefreshTracks();
-              }
-            } else {
-              openPitTab(PIT_TAB_TRACKS, 0);
-            }
-          } else {
-            if (tx < 300) {
-              openPitTab(PIT_TAB_DRIVERS, 0);
-            } else {
-              hudToggleFreeGateModeLocked();
-            }
-          }
-        } else if (isRally) {
-          S.menuFocusIdx = 0;
-          if (ty < 184) {
-            S.menuOpen = false;
-          } else if (ty < 268) {
-            if (tx < 300) {
-              openPitTab(PIT_TAB_TRACKS, 6);
-            } else {
-              hudToggleFreeGateModeLocked();
-            }
-          } else {
-            if (tx < 300) {
-              hudCycleCodriverTimingLocked();
-            } else {
-              S.rallyFlyingStart = !S.rallyFlyingStart;
-              s_saveSettingsReq = true;
-              AudioEngine::instance().enqueueTone(
-                  S.rallyFlyingStart ? 1680 : 1180, 26, 0.24f, 1, 0, false);
-              showHudToast(S.rallyFlyingStart
-                               ? (S.uiLang == LANG_ES ? "SALIDA LANZADA: ON"
-                                                      : "FLYING START: ON")
-                               : (S.uiLang == LANG_ES ? "SALIDA LANZADA: OFF"
-                                                      : "FLYING START: OFF"),
-                           S.rallyFlyingStart ? COLOR_EMERALD : COLOR_GRAY,
-                           1000);
-            }
-          }
-        } else if (isHillClimb) {
-          S.menuFocusIdx = 0;
-          if (ty < 184) {
-            S.menuOpen = false;
-          } else if (ty < 268) {
-            if (tx < 300) {
-              openPitTab(PIT_TAB_TRACKS, 6);
-            } else {
-              hudToggleFreeGateModeLocked();
-            }
-          } else {
-            if (tx < 300) {
-              S.menuFocusIdx = STAGE_COUNT;
-              if (TrackSessionManager::instance().trackCount() == 0) {
-                TrackSessionManager::instance().requestRefreshTracks();
-              }
-            } else {
-              S.rallyFlyingStart = !S.rallyFlyingStart;
-              s_saveSettingsReq = true;
-              AudioEngine::instance().enqueueTone(
-                  S.rallyFlyingStart ? 1680 : 1180, 26, 0.24f, 1, 0, false);
-              showHudToast(S.rallyFlyingStart
-                               ? (S.uiLang == LANG_ES ? "SALIDA LANZADA: ON"
-                                                      : "FLYING START: ON")
-                               : (S.uiLang == LANG_ES ? "SALIDA LANZADA: OFF"
-                                                      : "FLYING START: OFF"),
-                           S.rallyFlyingStart ? COLOR_EMERALD : COLOR_GRAY,
-                           1000);
-            }
-          }
-        } else if (isDrag) {
-          if (ty < 202) {
-            int idx = (tx < 300) ? 1 : 2;
-            S.menuFocusIdx = idx;
-            if (idx != (int)S.stageIdx) {
-              selectStage((uint8_t)idx);
-            } else {
-              S.menuOpen = false;
-            }
-          } else if (ty < 292) {
-            if (tx < 300) {
-              S.drag.treeType =
-                  (S.drag.treeType == TREE_PRO) ? TREE_SPORTSMAN : TREE_PRO;
-              s_saveSettingsReq = true;
-              AudioEngine::instance().enqueueTone(1550, 20, 0.22f, 1, 0, false);
-              showHudToast(S.drag.treeType == TREE_PRO
-                               ? "TREE: PRO (0.400s)"
-                               : "TREE: SPORTSMAN (0.500s)",
-                           hudCol(COLOR_YELLOW), 1000);
-            } else {
-              S.drag.rollout1FtOn = !S.drag.rollout1FtOn;
-              s_saveSettingsReq = true;
-              AudioEngine::instance().enqueueTone(
-                  S.drag.rollout1FtOn ? 1850 : 1250, 24, 0.22f, 1, 0, false);
-              showHudToast(
-                  S.drag.rollout1FtOn
-                      ? (S.uiLang == LANG_ES ? "ROLLOUT 1FT: ACTIVADO"
-                                             : "1FT ROLLOUT: ON")
-                      : (S.uiLang == LANG_ES ? "ROLLOUT 1FT: DESACTIVADO"
-                                             : "1FT ROLLOUT: OFF"),
-                  hudCol(S.drag.rollout1FtOn ? COLOR_CYAN : COLOR_GRAY), 1000);
-            }
-          }
+        } else if (tx < 294) {
+          openPitFromMap(PIT_TAB_TRACKS);
+        } else if (tx < 438) {
+          openPitFromMap(PIT_TAB_DRIVERS);
         } else {
-          // DASH mode
-          S.menuFocusIdx = 0;
-          if (ty < 224) {
-            S.menuOpen = false;
-          } else if (ty < 316) {
-            if (tx < 300) {
-              openPitTab(PIT_TAB_DRIVERS, 0);
-            } else {
-              S.menuTab = TAB_HUD;
-              S.menuFocusIdx = 0;
-            }
+          hudToggleTrackReverseDirLocked(true);
+        }
+        return;
+      }
+      if (tx >= 362) {
+        openPitFromMap(ty >= 298 ? PIT_TAB_DRIVERS : PIT_TAB_TRACKS);
+      }
+      return;
+    }
+
+    // 1. Fixed Top Tab Bar (y=0..44)
+    if (ty <= 44) {
+      if (tx > 510) {
+        S.menuOpen = false;
+      } else {
+        S.menuTab = (MenuTab)constrain(tx / 128, 0, 3);
+        S.menuFocusIdx = 0;
+        s_menuScroll.velY = 0.0f;
+        s_menuScroll.animTargetActive = false;
+      }
+      return;
+    }
+
+    MenuLayout lay;
+    buildMenuLayout(S, S.menuTab, lay);
+
+    // 2. Slim Section Quick-Jump Bar (y=45..75)
+    if (ty <= MENU_VIEW_TOP - 1) {
+      if (lay.secCount > 0 && tx >= 6 && tx <= 594) {
+        const int gap = 6;
+        const int totalW = 580;
+        const int pillW =
+            (totalW - gap * ((int)lay.secCount - 1)) / (int)lay.secCount;
+        for (uint8_t s = 0; s < lay.secCount; s++) {
+          const int px = 10 + (int)s * (pillW + gap);
+          const int pw = (s + 1U == lay.secCount) ? (590 - px) : pillW;
+          if (tx >= px - 3 && tx <= px + pw + 3) {
+            menuScrollJumpToSectionLocked(S.menuTab, s, false);
+            AudioEngine::instance().enqueueTone(1550, 16, 0.18f, 1, 0, false);
+            break;
           }
         }
       }
       return;
     }
-    executeShortTap(1);
+
+    // 3. Pinned Car Profile Bar for CAR tab (y=374..429)
+    if (S.menuTab == TAB_VEHICLE && ty > MENU_VIEW_BOT_CAR) {
+      if (ty <= 430) {
+        if (tx < 202)
+          switchCarProfileLocked(0);
+        else if (tx < 398)
+          switchCarProfileLocked(1);
+        else
+          switchCarProfileLocked(2);
+      }
+      return;
+    }
+
+    if (ty > lay.viewBottom) {
+      return;
+    }
+
+    // 4. Hit-Test Scrollable Content
+    const uint8_t tabIdx = (uint8_t)S.menuTab % MENU_TAB_COUNT;
+    const int contentY =
+        (int)(ty - lay.viewTop) + (int)lroundf(s_menuScroll.y[tabIdx]);
+    for (uint8_t i = 0; i < lay.rowCount; i++) {
+      const MenuRowDef &r = lay.rows[i];
+      if (contentY < r.y || contentY > (r.y + r.h))
+        continue;
+
+      if (r.kind == MROW_SECTION) {
+        return;
+      }
+
+      if (r.kind == MROW_DRIVE_SESSION) {
+        const int ly = contentY - r.y;
+        const uint8_t curIdx = min((uint8_t)(STAGE_COUNT - 1), S.stageIdx);
+        const StageDef cs = hudResolveStage(S, curIdx);
+        const bool isTrack = (curIdx == 0 && cs.type == TYPE_TRACK);
+        const bool isHillClimb =
+            (curIdx == 0 && cs.type == TYPE_RALLY && s_hillClimbMode);
+        const bool isRally =
+            (curIdx == 0 && cs.type == TYPE_RALLY && !s_hillClimbMode);
+        const bool isDrag = (curIdx != 0 || cs.type == TYPE_DRAG);
+
+        auto openPitTab = [&](PitOverlayTab tab, uint8_t trkFilter) {
+          S.menuOpen = false;
+          S.pitOverlayOpen = true;
+          S.pitTab = tab;
+          S.pitFocusIdx = 0;
+          if (tab == PIT_TAB_TRACKS) {
+            S.pitTrackFilter = trkFilter;
+            if (trkFilter == 6) {
+              RecceEngine::instance().requestRefreshSavedList();
+            } else if (TrackSessionManager::instance().trackCount() == 0) {
+              TrackSessionManager::instance().requestRefreshTracks();
+            }
+          }
+        };
+
+        // Discipline Selector Pills (ly=0..46)
+        if (ly <= 46) {
+          if (tx < 123) {
+            hudSetFreeStageTypeLocked(TYPE_TRACK);
+            S.menuFocusIdx = 0;
+          } else if (tx < 239) {
+            hudSetOpenLoopModeLocked(false);
+            S.menuFocusIdx = 0;
+          } else if (tx < 355) {
+            hudSetOpenLoopModeLocked(true);
+            S.menuFocusIdx = 0;
+          } else if (tx < 471) {
+            if (S.stageIdx == 0) {
+              selectStage(1);
+              S.menuFocusIdx = 1;
+            }
+          } else {
+            hudSetFreeStageTypeLocked(TYPE_DASH);
+            S.menuFocusIdx = 0;
+          }
+          return;
+        }
+
+        // Bottom Launch / Gate Action Bar (ly >= 305)
+        if (ly >= 305) {
+          if (!isTrack && !isRally && !isHillClimb && !isDrag) {
+            S.menuOpen = false;
+          } else if (isDrag) {
+            if (tx < 200) {
+              startStageCountdown();
+            } else if (tx < 395) {
+              S.activeView = 2;
+              S.menuOpen = false;
+            } else {
+              openPitTab(PIT_TAB_DRIVERS, 0);
+            }
+          } else {
+            if (tx < 200) {
+              startStageCountdown();
+            } else if (tx < 395) {
+              hudToggleStageFlagLocked(0, false);
+            } else {
+              hudToggleStageFlagLocked(0, true);
+            }
+          }
+          return;
+        }
+
+        // Mode-Specific Workspace (ly=48..274)
+        if (ly >= 48 && ly <= 274) {
+          if (isTrack) {
+            S.menuFocusIdx = 0;
+            if (ly < 121) {
+              S.menuOpen = false;
+            } else if (ly < 197) {
+              if (tx < 299) {
+                S.menuFocusIdx = STAGE_COUNT;
+                if (TrackSessionManager::instance().trackCount() == 0) {
+                  TrackSessionManager::instance().requestRefreshTracks();
+                }
+              } else {
+                openPitTab(PIT_TAB_TRACKS, 0);
+              }
+            } else {
+              if (tx < 299) {
+                openPitTab(PIT_TAB_DRIVERS, 0);
+              } else {
+                hudToggleFreeGateModeLocked();
+              }
+            }
+          } else if (isRally) {
+            S.menuFocusIdx = 0;
+            if (ly < 121) {
+              S.menuOpen = false;
+            } else if (ly < 197) {
+              if (tx < 299) {
+                openPitTab(PIT_TAB_TRACKS, 6);
+              } else {
+                hudToggleFreeGateModeLocked();
+              }
+            } else {
+              if (tx < 299) {
+                hudCycleCodriverTimingLocked();
+              } else {
+                S.rallyFlyingStart = !S.rallyFlyingStart;
+                s_saveSettingsReq = true;
+                AudioEngine::instance().enqueueTone(
+                    S.rallyFlyingStart ? 1680 : 1180, 26, 0.24f, 1, 0, false);
+                showHudToast(S.rallyFlyingStart
+                                 ? (S.uiLang == LANG_ES ? "SALIDA LANZADA: ON"
+                                                        : "FLYING START: ON")
+                                 : (S.uiLang == LANG_ES ? "SALIDA LANZADA: OFF"
+                                                        : "FLYING START: OFF"),
+                             S.rallyFlyingStart ? COLOR_EMERALD : COLOR_GRAY,
+                             1000);
+              }
+            }
+          } else if (isHillClimb) {
+            S.menuFocusIdx = 0;
+            if (ly < 121) {
+              S.menuOpen = false;
+            } else if (ly < 197) {
+              if (tx < 299) {
+                openPitTab(PIT_TAB_TRACKS, 6);
+              } else {
+                hudToggleFreeGateModeLocked();
+              }
+            } else {
+              if (tx < 299) {
+                S.menuFocusIdx = STAGE_COUNT;
+                if (TrackSessionManager::instance().trackCount() == 0) {
+                  TrackSessionManager::instance().requestRefreshTracks();
+                }
+              } else {
+                S.rallyFlyingStart = !S.rallyFlyingStart;
+                s_saveSettingsReq = true;
+                AudioEngine::instance().enqueueTone(
+                    S.rallyFlyingStart ? 1680 : 1180, 26, 0.24f, 1, 0, false);
+                showHudToast(S.rallyFlyingStart
+                                 ? (S.uiLang == LANG_ES ? "SALIDA LANZADA: ON"
+                                                        : "FLYING START: ON")
+                                 : (S.uiLang == LANG_ES ? "SALIDA LANZADA: OFF"
+                                                        : "FLYING START: OFF"),
+                             S.rallyFlyingStart ? COLOR_EMERALD : COLOR_GRAY,
+                             1000);
+              }
+            }
+          } else if (isDrag) {
+            if (ly < 138) {
+              const int idx = (tx < 299) ? 1 : 2;
+              S.menuFocusIdx = idx;
+              if (idx != (int)S.stageIdx) {
+                selectStage((uint8_t)idx);
+              } else {
+                S.menuOpen = false;
+              }
+            } else if (ly < 218) {
+              if (tx < 299) {
+                S.drag.treeType =
+                    (S.drag.treeType == TREE_PRO) ? TREE_SPORTSMAN : TREE_PRO;
+                s_saveSettingsReq = true;
+                AudioEngine::instance().enqueueTone(1550, 20, 0.22f, 1, 0,
+                                                    false);
+                showHudToast(S.drag.treeType == TREE_PRO
+                                 ? "TREE: PRO (0.400s)"
+                                 : "TREE: SPORTSMAN (0.500s)",
+                             hudCol(COLOR_YELLOW), 1000);
+              } else {
+                S.drag.rollout1FtOn = !S.drag.rollout1FtOn;
+                s_saveSettingsReq = true;
+                AudioEngine::instance().enqueueTone(
+                    S.drag.rollout1FtOn ? 1850 : 1250, 24, 0.22f, 1, 0, false);
+                showHudToast(
+                    S.drag.rollout1FtOn
+                        ? (S.uiLang == LANG_ES ? "ROLLOUT 1FT: ACTIVADO"
+                                               : "1FT ROLLOUT: ON")
+                        : (S.uiLang == LANG_ES ? "ROLLOUT 1FT: DESACTIVADO"
+                                               : "1FT ROLLOUT: OFF"),
+                    hudCol(S.drag.rollout1FtOn ? COLOR_CYAN : COLOR_GRAY),
+                    1000);
+              }
+            }
+          } else {
+            // DASH mode
+            S.menuFocusIdx = 0;
+            if (ly < 166) {
+              S.menuOpen = false;
+            } else if (ly < 254) {
+              if (tx < 299) {
+                openPitTab(PIT_TAB_DRIVERS, 0);
+              } else {
+                S.menuTab = TAB_HUD;
+                S.menuFocusIdx = 0;
+                menuResetScrollLocked(TAB_HUD, true);
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      if (r.kind == MROW_SLIDER && r.leftItem >= 0) {
+        S.menuFocusIdx = r.leftItem;
+        if (handleDisabledSettingActionLocked(S.menuTab, r.leftItem)) {
+          return;
+        }
+        if (tx >= 250 && tx < 314) {
+          menuSliderStepLocked(S.menuTab, r.leftItem, -1);
+        } else if (tx > 526 && tx <= 592) {
+          menuSliderStepLocked(S.menuTab, r.leftItem, +1);
+        } else if (tx >= 314 && tx <= 526) {
+          const float norm = constrain((float)(tx - 320) / 200.0f, 0.0f, 1.0f);
+          menuSliderApplyNormLocked(S.menuTab, r.leftItem, norm, true);
+        } else {
+          executeShortTap(1);
+        }
+        return;
+      }
+
+      if (r.kind == MROW_PAIR) {
+        const int8_t hitItem = (tx < 299) ? r.leftItem : r.rightItem;
+        if (hitItem < 0)
+          return;
+        // Quick tap on "NO OBD >" badge inside Powertrain tile opens BLE OBD
+        if (S.menuTab == TAB_VEHICLE && hitItem == VEH_IDX_MODE &&
+            !hudHasObdData(S) && tx >= 476 && (contentY - r.y) <= 36) {
+          S.menuOpen = false;
+          S.bleOverlayOpen = true;
+          S.bleTab = BLE_TAB_OBD;
+          AudioEngine::instance().enqueueTone(1550, 22, 0.22f, 1, 0, false);
+          showHudToast(S.uiLang == LANG_ES ? "ABRIR VINCULACIÓN OBD BLE"
+                                           : "OPENING BLE OBD PAIR",
+                       hudCol(COLOR_CYAN), 1200);
+          return;
+        }
+        S.menuFocusIdx = hitItem;
+        executeShortTap(1);
+        return;
+      }
+
+      if (r.kind == MROW_FULL && r.leftItem >= 0) {
+        S.menuFocusIdx = r.leftItem;
+        executeShortTap(1);
+        return;
+      }
+    }
     return;
   }
 
@@ -27772,6 +31396,7 @@ static void handleTouchSwipeLocked(int16_t dx, int16_t dy, int16_t startX,
         S.menuOpen = true;
         S.menuTab = TAB_VEHICLE;
         S.menuFocusIdx = 0;
+        menuResetScrollLocked(TAB_VEHICLE, true);
         AudioEngine::instance().enqueueTone(1450, 22, 0.22f, 1, 0, false);
       }
       return;
@@ -27786,8 +31411,10 @@ static void handleTouchSwipeLocked(int16_t dx, int16_t dy, int16_t startX,
         S.trackNameEditOpen = false;
         S.pitOverlayOpen = false;
       } else if (S.menuOpen) {
-        S.menuOpen = false;
-        AudioEngine::instance().enqueueTone(1250, 20, 0.20f, 1, 0, false);
+        if (S.menuTab == TAB_STAGES && S.menuFocusIdx == STAGE_COUNT) {
+          S.menuOpen = false;
+          AudioEngine::instance().enqueueTone(1250, 20, 0.20f, 1, 0, false);
+        }
       } else if (S.bleOverlayOpen) {
         S.bleOverlayOpen = false;
       } else if (S.timeslipOpen) {
@@ -28043,7 +31670,7 @@ static bool engageFingerDragLocked(int16_t startX, int16_t startY, int16_t dx,
   }
 
   if (S.menuOpen) {
-    if (horiz) {
+    if (horiz && abs(dx) * 5 >= abs(dy) * 7) {
       s_fDragKind = FDRAG_MENU_TAB_H;
       s_fDragDir = (dx < 0) ? +1 : -1;
       s_fDragTargetIdx =
@@ -28054,7 +31681,8 @@ static bool engageFingerDragLocked(int16_t startX, int16_t startY, int16_t dx,
       s_fDragOff = constrain((float)sdx, -600.0f, 600.0f);
       return true;
     }
-    if (dy < 0 && startY >= 160) {
+    if (S.menuTab == TAB_STAGES && S.menuFocusIdx == STAGE_COUNT && dy < 0 &&
+        startY >= 160) {
       s_fDragKind = FDRAG_OVERLAY_PUSH_UP;
       s_fDragCloseIsBle = false;
       prepareJob(true, true);
@@ -28296,6 +31924,8 @@ static void stepFingerDragAnimLocked(float dtSec) {
     case FDRAG_MENU_TAB_H:
       S.menuTab = (MenuTab)s_fDragTargetIdx;
       S.menuFocusIdx = 0;
+      s_menuScroll.velY = 0.0f;
+      s_menuScroll.animTargetActive = false;
       AudioEngine::instance().enqueueTone(1650, 18, 0.20f, 1, 0, false);
       break;
     case FDRAG_BLE_TAB_H:
@@ -28307,6 +31937,7 @@ static void stepFingerDragAnimLocked(float dtSec) {
       S.menuOpen = true;
       S.menuTab = TAB_VEHICLE;
       S.menuFocusIdx = 0;
+      menuResetScrollLocked(TAB_VEHICLE, true);
       AudioEngine::instance().enqueueTone(1450, 22, 0.22f, 1, 0, false);
       break;
     case FDRAG_OVERLAY_PUSH_UP:
@@ -28478,6 +32109,87 @@ static void renderFingerDragComposite(uint8_t brtVal) {
   disp.submitFrame(dst, brtVal);
 }
 
+static bool renderMenuFastScrollDirect(const HUDState &st, uint8_t brtVal) {
+  DisplayFastEngine &disp = DisplayFastEngine::instance();
+  if (!disp.isReady() || !s_menuSurf.buf || !s_menuSurf.valid ||
+      !s_menuSurf.chromeSynced || s_menuSurf.tab != st.menuTab) {
+    return false;
+  }
+  MenuLayout lay;
+  buildMenuLayout(st, st.menuTab, lay);
+  const uint8_t tabIdx = (uint8_t)st.menuTab % MENU_TAB_COUNT;
+  const float maxS = menuMaxScrollForLayout(lay);
+
+  uint16_t *txDst = disp.beginDirectTxBuf();
+  if (!txDst) {
+    s_menuSurf.chromeSynced = false;
+    return false;
+  }
+
+  // Re-sample touch RIGHT after TE DMA wake so scroll tracks finger 1:1 with
+  // zero frame lag (same trick as renderFingerDragComposite)
+  if (s_menuScroll.dragging && s_touchDownLive) {
+    int16_t fx = 0, fy = 0;
+    if (sampleTouchPointFast(fx, fy)) {
+      float nextY =
+          s_menuScroll.startScrollY - (float)(fy - s_menuScroll.dragStartY);
+      if (nextY < 0.0f) {
+        nextY = max(-28.0f, nextY * 0.35f);
+      } else if (nextY > maxS) {
+        nextY = maxS + min(28.0f, (nextY - maxS) * 0.35f);
+      }
+      s_menuScroll.y[tabIdx] = nextY;
+    }
+  }
+
+  const float scrollY = constrain(s_menuScroll.y[tabIdx], -32.0f, maxS + 32.0f);
+  const int16_t scrollPx = (int16_t)lroundf(scrollY);
+  const uint8_t actSec = menuActiveSectionIdx(lay, scrollY);
+
+  if (scrollPx == s_menuSurf.lastBlitScrollPx &&
+      actSec == s_menuSurf.lastSecIdx) {
+    disp.commitDirectTxBuf(0ULL, brtVal);
+    return false;
+  }
+
+  const bool ng = st.nightStageOn;
+  blitMenuScrollViewport(txDst, lay, scrollPx, maxS, ng);
+
+  // Dirty mask covers ONLY the scrollable viewport strips
+  uint64_t dirtyMask = 0ULL;
+  const uint8_t s0 =
+      (uint8_t)(lay.viewTop / (int16_t)DisplayFastEngine::STRIP_H);
+  const uint8_t s1 = min<uint8_t>(
+      DisplayFastEngine::STRIP_COUNT - 1U,
+      (uint8_t)((lay.viewBottom - 1) / (int16_t)DisplayFastEngine::STRIP_H));
+  for (uint8_t s = s0; s <= s1; s++) {
+    dirtyMask |= (1ULL << s);
+  }
+
+  // Update the 28px section pill bar ONLY when active section changes
+  if (actSec != s_menuSurf.lastSecIdx && s_canvasReady &&
+      canvas.getBuffer() != nullptr) {
+    drawMenuSectionPillBar(st, lay, actSec, ng);
+    const uint16_t *cBuf = (const uint16_t *)canvas.getBuffer();
+    const int secY0 = MENU_SEC_BAR_Y - 1;
+    const int secH = MENU_SEC_BAR_H + 3;
+    memcpy(txDst + (size_t)secY0 * SCREEN_WIDTH,
+           cBuf + (size_t)secY0 * SCREEN_WIDTH,
+           (size_t)secH * SCREEN_WIDTH * sizeof(uint16_t));
+    for (uint8_t s = (uint8_t)(secY0 / (int)DisplayFastEngine::STRIP_H);
+         s <= (uint8_t)((secY0 + secH - 1) / (int)DisplayFastEngine::STRIP_H);
+         s++) {
+      dirtyMask |= (1ULL << s);
+    }
+    s_menuSurf.lastSecIdx = actSec;
+  }
+
+  s_menuSurf.lastBlitScrollPx = scrollPx;
+  s_canvasHasLiveFrame = false;
+  disp.commitDirectTxBuf(dirtyMask, brtVal);
+  return true;
+}
+
 static void processTouchCalInputLocked(bool touched, int16_t rawX, int16_t rawY,
                                        int16_t tx, int16_t ty, uint32_t now) {
   static uint32_t calLastSeenMs = 0;
@@ -28636,8 +32348,13 @@ void pollTouchInput() {
   static bool satHoldArmed = false;
   static bool lapDbgHoldArmed = false;
   static bool wakeSwallow = false;
-  static int8_t activeSetupSlider =
-      -1; // -1=none, 0=OLED, 1=LED, 2=Volume, 3=DriveKw/Rpm, 4=RegenKw/ShiftPct
+  static MenuTab activeSliderTab = TAB_HUD;
+  static int8_t activeSliderItem = -1;
+  static MenuTab pendingSliderTab = TAB_HUD;
+  static int8_t pendingSliderItem = -1;
+  static bool menuScrollArmed = false;
+  static bool menuScrollEngaged = false;
+  static bool menuScrollCaughtCoast = false;
   static uint8_t outlierStreak = 0;
 
   // 8-sample velocity ring buffer over ~20..75ms window for crisp,
@@ -28730,7 +32447,11 @@ void pollTouchInput() {
       dragEngaged = false;
       satHoldArmed = false;
       lapDbgHoldArmed = false;
-      activeSetupSlider = -1;
+      activeSliderItem = -1;
+      pendingSliderItem = -1;
+      menuScrollArmed = false;
+      menuScrollEngaged = false;
+      menuScrollCaughtCoast = false;
       processTouchCalInputLocked(touched, rawX, rawY, tx, ty, now);
     }
     return;
@@ -28752,7 +32473,11 @@ void pollTouchInput() {
       satHoldArmed = false;
       lapDbgHoldArmed = false;
       wakeSwallow = false;
-      activeSetupSlider = -1;
+      activeSliderItem = -1;
+      pendingSliderItem = -1;
+      menuScrollArmed = false;
+      menuScrollEngaged = false;
+      menuScrollCaughtCoast = false;
       outlierStreak = 0;
       s_fVelX = 0.0f;
       s_fVelY = 0.0f;
@@ -28777,71 +32502,30 @@ void pollTouchInput() {
           s_fAnimVel = 0.0f;
           s_prevDragVertVis = -1;
         }
-        // Engage live slider tracking inside HUD Page 0 or VEHICLE Page 0
-        // slider bars [318..526]
-        if (S.menuOpen && S.menuTab == TAB_HUD && S.menuFocusIdx < 5 &&
-            tx >= 318 && tx <= 526) {
-          int rawPct = (int)lroundf(((float)(tx - 322) * 100.0f) / 200.0f);
-          int snapPct = ((constrain(rawPct, 0, 100) + 2) / 5) * 5;
-          if (ty >= 50 && ty < 128) {
-            activeSetupSlider = 0;
-            S.menuFocusIdx = HUD_IDX_OLED_BRT;
-            hudSetOledBrightLocked(max(5, snapPct), false);
-          } else if (ty >= 128 && ty < 208) {
-            activeSetupSlider = 1;
-            S.menuFocusIdx = HUD_IDX_LED_BRT;
-            hudSetLedBrightLocked(snapPct, false);
-          } else if (ty >= 208 && ty < 288 &&
-                     !hudSettingDisabledReason(S, TAB_HUD, HUD_IDX_VOLUME)) {
-            activeSetupSlider = 2;
-            S.menuFocusIdx = HUD_IDX_VOLUME;
-            hudSetAudioVolumeLocked(snapPct, false);
+        // Arm vertical menu scroll & directional slider disambiguation
+        if (S.menuOpen &&
+            !(S.menuTab == TAB_STAGES && S.menuFocusIdx == STAGE_COUNT) &&
+            !s_mountPickerOpen && !s_quickLegendOpen && !s_lapDebugOpen &&
+            !S.bleOverlayOpen && !S.pitOverlayOpen && !S.gpsDebugOpen) {
+          MenuLayout lay;
+          buildMenuLayout(S, S.menuTab, lay);
+          if (ty >= lay.viewTop && ty <= lay.viewBottom) {
+            if (fabsf(s_menuScroll.velY) > 120.0f ||
+                s_menuScroll.animTargetActive) {
+              s_menuScroll.velY = 0.0f;
+              s_menuScroll.animTargetActive = false;
+              menuScrollCaughtCoast = true;
+            }
+            if (menuMaxScrollForLayout(lay) > 2.0f) {
+              menuScrollArmed = true;
+            }
+            MenuTab hitTab = S.menuTab;
+            int hitItem = -1;
+            if (menuHitTestSliderTrackLocked(tx, ty, hitTab, hitItem)) {
+              pendingSliderTab = hitTab;
+              pendingSliderItem = (int8_t)hitItem;
+            }
           }
-        } else if (S.menuOpen && S.menuTab == TAB_VEHICLE &&
-                   S.menuFocusIdx < 6 && tx >= 318 && tx <= 526) {
-          float norm = constrain((float)(tx - 322) / 200.0f, 0.0f, 1.0f);
-          if (ty >= 128 && ty < 208 &&
-              !hudSettingDisabledReason(S, TAB_VEHICLE, VEH_IDX_DRV_KW_RPM)) {
-            activeSetupSlider = 3;
-            S.menuFocusIdx = VEH_IDX_DRV_KW_RPM;
-            if (S.evMode)
-              hudSetEvDriveKwLocked((int)lroundf(50.0f + norm * 750.0f), false);
-            else
-              hudSetRedlineRpmLocked((int)lroundf(4500.0f + norm * 6500.0f),
-                                     false);
-          } else if (ty >= 208 && ty < 288 &&
-                     !hudSettingDisabledReason(S, TAB_VEHICLE,
-                                               VEH_IDX_REG_KW_SHF)) {
-            activeSetupSlider = 4;
-            S.menuFocusIdx = VEH_IDX_REG_KW_SHF;
-            if (S.evMode)
-              hudSetEvRegenKwLocked((int)lroundf(20.0f + norm * 280.0f), false);
-            else
-              hudSetShiftStartPctLocked((int)lroundf(70.0f + norm * 24.0f),
-                                        false);
-          }
-        } else if (S.menuOpen && S.menuTab == TAB_VEHICLE &&
-                   S.menuFocusIdx >= 14 && S.menuFocusIdx < 20 && tx >= 318 &&
-                   tx <= 526) {
-          float norm = constrain((float)(tx - 322) / 200.0f, 0.0f, 1.0f);
-          if (ty >= 128 && ty < 208 &&
-              !hudSettingDisabledReason(S, TAB_VEHICLE, VEH_IDX_EV_MASS)) {
-            activeSetupSlider = 5;
-            S.menuFocusIdx = VEH_IDX_EV_MASS;
-            hudSetEvMassKgLocked((int)lroundf(800.0f + norm * 2200.0f), false);
-          } else if (ty >= 208 && ty < 288) {
-            activeSetupSlider = 6;
-            S.menuFocusIdx = VEH_IDX_CODRIVER_LEAD;
-            hudSetCodriverLeadTenthsLocked((int)lroundf(15.0f + norm * 30.0f),
-                                           false);
-          }
-        } else if (S.menuOpen && S.menuTab == TAB_SYSTEM &&
-                   S.menuFocusIdx >= 15 && S.menuFocusIdx < 20 && tx >= 318 &&
-                   tx <= 526 && ty >= 50 && ty < 128) {
-          float norm = constrain((float)(tx - 322) / 200.0f, 0.0f, 1.0f);
-          activeSetupSlider = 7;
-          S.menuFocusIdx = SYS_IDX_LED_HW_CAP;
-          hudSetLedHwCapPctLocked((int)lroundf(30.0f + norm * 70.0f), false);
         }
         const bool canArmSatHold =
             (!isAnyModalOverlayOpenLocked(now) &&
@@ -28883,9 +32567,9 @@ void pollTouchInput() {
       xSemaphoreGive(xDataMutex);
     }
 
-    // 1:1 zero-lag raw coordinates during active drag or slider tracking;
+    // 1:1 zero-lag raw coordinates during active drag, scroll, or slider;
     // light noise filter only while stationary prior to drag engagement
-    if (dragEngaged || activeSetupSlider >= 0) {
+    if (dragEngaged || activeSliderItem >= 0 || menuScrollEngaged) {
       fltX = (float)tx;
       fltY = (float)ty;
       curX = tx;
@@ -28912,65 +32596,78 @@ void pollTouchInput() {
     const int16_t adx = abs(dx);
     const int16_t ady = abs(dy);
 
-    // Live finger drag on any HUD / VEHICLE slider bar (raw tx for zero lag)
-    if (activeSetupSlider >= 0) {
+    // Directional intent lock when starting on a menu slider track
+    if (pendingSliderItem >= 0 && activeSliderItem < 0 && !menuScrollEngaged) {
+      if (abs(rawDx) >= 6 && abs(rawDx) >= abs(rawDy)) {
+        activeSliderTab = pendingSliderTab;
+        activeSliderItem = pendingSliderItem;
+        pendingSliderItem = -1;
+        menuScrollArmed = false;
+        if (xDataMutex &&
+            xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(8)) == pdTRUE) {
+          S.menuFocusIdx = activeSliderItem;
+          const float norm = constrain((float)(tx - 320) / 200.0f, 0.0f, 1.0f);
+          menuSliderApplyNormLocked(activeSliderTab, activeSliderItem, norm,
+                                    false);
+          xSemaphoreGive(xDataMutex);
+        }
+        return;
+      } else if (menuScrollArmed && abs(rawDy) >= 6 && abs(rawDy) > abs(rawDx)) {
+        pendingSliderItem = -1;
+      }
+    }
+
+    // Live finger drag on any active menu slider bar (raw tx for zero lag)
+    if (activeSliderItem >= 0) {
       if (xDataMutex &&
           xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(8)) == pdTRUE) {
-        if (activeSetupSlider <= 2) {
-          int pct = (int)lroundf(((float)(tx - 322) * 100.0f) / 200.0f);
-          pct = ((constrain(pct, 0, 100) + 2) / 5) * 5;
-          if (activeSetupSlider == 0 && (int)S.scrBrightPct != max(5, pct)) {
-            hudSetOledBrightLocked(max(5, pct), false);
-          } else if (activeSetupSlider == 1 && (int)S.ledBrightPct != pct) {
-            hudSetLedBrightLocked(pct, false);
-          } else if (activeSetupSlider == 2 && (int)S.audioVolumePct != pct) {
-            hudSetAudioVolumeLocked(pct, false);
-          }
-        } else {
-          float norm = constrain((float)(tx - 322) / 200.0f, 0.0f, 1.0f);
-          if (activeSetupSlider == 3) {
-            if (S.evMode) {
-              uint16_t tgt = (uint16_t)constrain(
-                  ((int)lroundf(50.0f + norm * 750.0f) + 5) / 10 * 10, 50, 800);
-              if (S.evMaxDriveKw != tgt)
-                hudSetEvDriveKwLocked(tgt, false);
-            } else {
-              uint16_t tgt = (uint16_t)constrain(
-                  ((int)lroundf(4500.0f + norm * 6500.0f) + 125) / 250 * 250,
-                  4500, 11000);
-              if (S.redlineRpm != tgt)
-                hudSetRedlineRpmLocked(tgt, false);
-            }
-          } else if (activeSetupSlider == 4) {
-            if (S.evMode) {
-              uint16_t tgt = (uint16_t)constrain(
-                  ((int)lroundf(20.0f + norm * 280.0f) + 2) / 5 * 5, 20, 300);
-              if (S.evMaxRegenKw != tgt)
-                hudSetEvRegenKwLocked(tgt, false);
-            } else {
-              uint8_t tgt = (uint8_t)constrain(
-                  ((int)lroundf(70.0f + norm * 24.0f) + 1) / 2 * 2, 70, 94);
-              if (S.shiftStartPct != tgt)
-                hudSetShiftStartPctLocked(tgt, false);
-            }
-          } else if (activeSetupSlider == 5) {
-            uint16_t tgt = hud_granular::clampEvMassKg(
-                (int)lroundf(800.0f + norm * 2200.0f));
-            if (S.evMassKg != tgt)
-              hudSetEvMassKgLocked(tgt, false);
-          } else if (activeSetupSlider == 6) {
-            int rawT = constrain((int)lroundf(15.0f + norm * 30.0f), 15, 45);
-            uint8_t tgt =
-                (uint8_t)constrain(15 + ((rawT - 15 + 1) / 2) * 2, 15, 45);
-            if (g_granularCfg.codriverLookaheadTenths != tgt)
-              hudSetCodriverLeadTenthsLocked(tgt, false);
-          } else if (activeSetupSlider == 7) {
-            int rawC = constrain((int)lroundf(30.0f + norm * 70.0f), 30, 100);
-            uint8_t tgt = (uint8_t)constrain(((rawC + 2) / 5) * 5, 30, 100);
-            if (g_granularCfg.ledHwCapPct != tgt)
-              hudSetLedHwCapPctLocked(tgt, false);
-          }
+        const float norm = constrain((float)(tx - 320) / 200.0f, 0.0f, 1.0f);
+        menuSliderApplyNormLocked(activeSliderTab, activeSliderItem, norm,
+                                  false);
+        xSemaphoreGive(xDataMutex);
+      }
+      return;
+    }
+
+    // Live 1:1 vertical menu scroll drag (with soft rubber-band overscroll)
+    if (menuScrollEngaged) {
+      if (xDataMutex &&
+          xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(8)) == pdTRUE) {
+        const uint8_t tIdx = (uint8_t)S.menuTab % MENU_TAB_COUNT;
+        MenuLayout lay;
+        buildMenuLayout(S, S.menuTab, lay);
+        const float maxS = menuMaxScrollForLayout(lay);
+        float nextY = s_menuScroll.startScrollY -
+                      (float)(curY - s_menuScroll.dragStartY);
+        if (nextY < 0.0f) {
+          nextY = max(-28.0f, nextY * 0.35f);
+        } else if (nextY > maxS) {
+          nextY = maxS + min(28.0f, (nextY - maxS) * 0.35f);
         }
+        s_menuScroll.y[tIdx] = nextY;
+        s_menuScroll.velY = 0.0f;
+        s_menuScroll.animTargetActive = false;
+        xSemaphoreGive(xDataMutex);
+      }
+      return;
+    }
+
+    if (menuScrollArmed && !dragEngaged && !holdFired && abs(rawDy) >= 6 &&
+        abs(rawDy) >= abs(rawDx)) {
+      if (xDataMutex &&
+          xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(8)) == pdTRUE) {
+        const uint8_t tIdx = (uint8_t)S.menuTab % MENU_TAB_COUNT;
+        menuScrollEngaged = true;
+        pendingSliderItem = -1;
+        s_menuScroll.dragging = true;
+        s_menuScroll.velY = 0.0f;
+        s_menuScroll.animTargetActive = false;
+        s_menuScroll.startScrollY = s_menuScroll.y[tIdx];
+        s_menuScroll.dragStartY = curY;
+        fltX = (float)tx;
+        fltY = (float)ty;
+        curX = tx;
+        curY = ty;
         xSemaphoreGive(xDataMutex);
       }
       return;
@@ -29237,15 +32934,24 @@ void pollTouchInput() {
       wakeSwallow = false;
       touchActive = false;
       satHoldArmed = false;
-      activeSetupSlider = -1;
+      activeSliderItem = -1;
+      pendingSliderItem = -1;
+      menuScrollArmed = false;
+      menuScrollEngaged = false;
+      menuScrollCaughtCoast = false;
       return;
     }
 
-    if (activeSetupSlider >= 0) {
-      const int8_t doneSlider = activeSetupSlider;
-      activeSetupSlider = -1;
+    if (activeSliderItem >= 0) {
+      const MenuTab doneTab = activeSliderTab;
+      const int8_t doneItem = activeSliderItem;
+      activeSliderItem = -1;
+      pendingSliderItem = -1;
+      menuScrollArmed = false;
+      menuScrollEngaged = false;
+      menuScrollCaughtCoast = false;
       touchActive = false;
-      if (doneSlider == 2 && xDataMutex &&
+      if (doneTab == TAB_HUD && doneItem == HUD_IDX_VOLUME && xDataMutex &&
           xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
         if (S.audioMode != AUDIO_MUTED && S.audioVolumePct > 0) {
           AudioEngine::instance().playVolumePreviewBeep();
@@ -29255,8 +32961,27 @@ void pollTouchInput() {
       return;
     }
 
+    if (menuScrollEngaged) {
+      menuScrollEngaged = false;
+      menuScrollArmed = false;
+      menuScrollCaughtCoast = false;
+      pendingSliderItem = -1;
+      touchActive = false;
+      computeWindowVelocity(now, s_fVelX, s_fVelY);
+      if (xDataMutex &&
+          xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(25)) == pdTRUE) {
+        s_menuScroll.dragging = false;
+        s_menuScroll.velY = constrain(-s_fVelY * 1000.0f, -2600.0f, 2600.0f);
+        xSemaphoreGive(xDataMutex);
+      }
+      return;
+    }
+
     if (dragEngaged) {
       dragEngaged = false;
+      menuScrollArmed = false;
+      menuScrollCaughtCoast = false;
+      pendingSliderItem = -1;
       touchActive = false;
       computeWindowVelocity(now, s_fVelX, s_fVelY);
       if (xDataMutex &&
@@ -29275,8 +33000,12 @@ void pollTouchInput() {
     const int16_t dy = curY - startY;
     const bool partialFriendsHold =
         (S.friendsModeLocked && (now - downMs) >= 550UL);
-    if (!holdFired && !partialFriendsHold && abs(dx) < 20 && abs(dy) < 20 &&
-        (now - lastReleaseTapMs) >= 55UL) {
+    const bool suppressTapForCoast = menuScrollCaughtCoast;
+    menuScrollArmed = false;
+    menuScrollCaughtCoast = false;
+    pendingSliderItem = -1;
+    if (!holdFired && !partialFriendsHold && !suppressTapForCoast &&
+        abs(dx) < 20 && abs(dy) < 20 && (now - lastReleaseTapMs) >= 55UL) {
       lastReleaseTapMs = now;
       if (xDataMutex &&
           xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(15)) == pdTRUE) {
@@ -29347,10 +33076,9 @@ static void core1FsBgTask(void * /*arg*/) {
 // ============================================================================
 void setup() {
   verifyTouchLongPressWakeOrResleep();
-  Serial.begin(115200);
 #if !ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
-  // Expand TinyUSB CDC RX queue from default 256B to 4KB so 512B WebSerial /
-  // USB HIL upload bursts never overflow while Core 1 finishes a frame.
+  // Expand TinyUSB CDC RX queue from default 256B to 4KB BEFORE Serial.begin()
+  // so USBCDC actually allocates a 4KB rx_queue (calling after begin() keeps 256B).
   Serial.setRxBufferSize(4096);
   Serial.setTxTimeoutMs(25);
   // Disable Arduino USBCDC's DTR/RTS line-state bootloader trap
@@ -29359,6 +33087,7 @@ void setup() {
   Serial.enableReboot(false);
   Serial.onEvent(ARDUINO_USB_CDC_LINE_CODING_EVENT, onUsbCdcLineCoding);
 #endif
+  Serial.begin(115200);
   initGamma22Lut();
 
   xDataMutex = xSemaphoreCreateMutex();
@@ -29493,6 +33222,8 @@ void setup() {
   if (!S.littleFsOk) {
     Serial.println("[FS] LittleFS mount failed (format-on-fail disabled).");
   } else {
+    hudRefreshLittleFsUsageCache();
+    hudMaybeShowLowStorageToastLocked(S.uiLang == LANG_ES);
     if (s_nvsMissingCalBackup && restoreCalibrationBackupFromLittleFs()) {
       s_nvsMissingCalBackup = false;
       saveSettingsNvs();
@@ -29733,6 +33464,9 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
   if (s.trackNameEditOpen) {
     mixStr(s.editTrackNameBuf, sizeof(s.editTrackNameBuf));
   }
+  if (s.pitOverlayOpen && s_pitOpenTrackGroup[0] != '\0') {
+    mixStr(s_pitOpenTrackGroup, sizeof(s_pitOpenTrackGroup));
+  }
   mix(((uint32_t)s.phone.state) | ((uint32_t)s.phone.candidateCount << 4) |
       ((uint32_t)(uint8_t)s.phone.focusIdx << 8) |
       ((uint32_t)s.cam.state << 16) | ((uint32_t)s.cam.candidateCount << 20) |
@@ -29783,6 +33517,21 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
       (s.debugHud ? (1U << 26) : 0U) | (s.shiftLightsOn ? (1U << 27) : 0U) |
       ((uint32_t)s.sideLedMode << 28) | ((uint32_t)s.deltaLedMode << 29) |
       (s.deltaLedCenterOut ? (1U << 30) : 0U));
+  {
+    HudXferUiSnap xf;
+    if (hudGetTransferUiSnap(nowMs, xf)) {
+      mix(0x58464552UL ^ ((uint32_t)xf.kind << 24) ^
+          (xf.saving ? (1U << 20) : 0U) ^ (xf.doneOk ? (1U << 21) : 0U) ^
+          (xf.doneErr ? (1U << 22) : 0U) ^ (xf.bytesDone >> 7) ^
+          ((nowMs / 100UL) & 0x3FU));
+      mixStr(xf.fileName, sizeof(xf.fileName));
+    }
+    const hud_pure::ChargePopupState chgKeySnap = hudGetChargePopupSnap();
+    if (!chgKeySnap.ledOnly && hud_pure::isChargePopupActive(chgKeySnap, nowMs)) {
+      mix(0x43484733UL ^ ((uint32_t)s.battPct << 8) ^
+          ((uint32_t)s.chgStatus << 16));
+    }
+  }
   mix((uint32_t)s.ledBrightPct | ((uint32_t)s.gnssRateMode << 8) |
       (s.gnssDriveMode ? (1U << 10) : 0U) |
       (s.gnssRaw.drag25Mode ? (1U << 11) : 0U));
@@ -29914,9 +33663,21 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
         (s_handoverPromptActive ? 4U : 0U) | (s_preflightVisible ? 8U : 0U) |
         (s_mountPickerOpen ? 16U : 0U) | (s_lapDebugOpen ? 32U : 0U) |
         (s_imuRemountTiltWarn ? 64U : 0U) | (s_pitLapsViewOpen ? 128U : 0U) |
+        (s_reassignPickerOpen ? (1U << 29) : 0U) |
+        (s.autoDetectTrackReady ? (1U << 30) : 0U) |
+        ((s.track.overtakeBannerSec > 0.0f) ? (1U << 31) : 0U) |
         ((uint32_t)s_carMountPreset << 8) |
         ((uint32_t)s_activeCarProfile << 12) |
         ((uint32_t)s_stintLapCount << 16) | ((uint32_t)s_stintLapScroll << 24));
+    mix(((uint32_t)s.deltaTargetMode) | ((uint32_t)s.track.projRankPos << 4) |
+        ((uint32_t)s.track.activeRivalIdx << 8) |
+        ((uint32_t)s.track.overtakeNewPos << 16) |
+        ((uint32_t)(uint8_t)s.track.projRankDelta << 24));
+    if (s_showModeActive) {
+      mix(0x53480000UL | ((uint32_t)s_showModeScene << 12) |
+          (s_showModePaused ? 0x800U : 0U) |
+          ((uint32_t)(nowMs / 80UL) & 0x7FFU));
+    }
     if (s_imuRemountTiltWarn) {
       mix((uint32_t)lroundf(s_imuRemountTiltDeg * 2.0f) ^ 0x71170001UL);
     }
@@ -29932,6 +33693,33 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
     }
     mix((uint32_t)(int32_t)lroundf(mntR * 100.0f) ^
         ((uint32_t)(int32_t)lroundf(mntF * 100.0f) << 16));
+  }
+  {
+    uint32_t syncSeq = 0;
+    uint8_t syncFrames = 0;
+    const bool syncAct =
+        hudGetLapSyncMarkerSnapshot(nowMs, nullptr, 0, &syncSeq, &syncFrames);
+    if (syncAct) {
+      const uint32_t fTag =
+          (syncFrames < LAP_SYNC_MIN_FRAMES) ? (uint32_t)syncFrames : 15U;
+      mix(0x594E0000UL ^ ((syncSeq & 0x0FFFU) << 4) ^ fTag);
+    } else {
+      mix(0x594EFFFFUL);
+    }
+    if (s.menuOpen || s.powerPhase != PHASE_RUN) {
+      uint8_t fsUsed = 0;
+      uint32_t fsFree = 0, fsTot = 0;
+      bool fsOk = false;
+      hudGetCachedFsUsage(fsUsed, fsFree, fsTot, fsOk);
+      mix(0x46530000UL | (fsOk ? 0x100U : 0U) | (uint32_t)fsUsed);
+      if (s.menuOpen) {
+        const uint8_t mTab = (uint8_t)s.menuTab % MENU_TAB_COUNT;
+        const int16_t scPx = (int16_t)lroundf(s_menuScroll.y[mTab]);
+        mix(0x53430000UL ^ ((uint32_t)(uint16_t)scPx) ^
+            (s_menuScroll.dragging ? 0x10000U : 0U) ^
+            (s_menuScroll.animTargetActive ? 0x20000U : 0U));
+      }
+    }
   }
   if (s.runState == STATE_RUNNING && s.activeView <= 2) {
     mix((uint32_t)(s_text10HzBucket & 0xFFFFUL) | 0x4A000000U);
@@ -30010,7 +33798,9 @@ static uint32_t calcUiVisualKey(const HUDState &s, uint32_t nowMs) {
     }
   }
   if (s.activeView == 4 || s.debugHud || s.gpsDebugOpen ||
-      (s.menuOpen && s.menuTab == TAB_SYSTEM && s.menuFocusIdx >= 7)) {
+      (s.menuOpen && (s.menuTab == TAB_HUD || s.menuTab == TAB_SYSTEM) &&
+       !s_menuScroll.dragging && fabsf(s_menuScroll.velY) <= 10.0f &&
+       !s_menuScroll.animTargetActive)) {
     const uint32_t micKey =
         (s.audioOk ? 1U : 0U) | (s.audioProbeDone ? 2U : 0U) |
         ((uint32_t)(uint8_t)constrain((int)lroundf((s.micDbFs + 60.0f) * 2.0f),
@@ -30666,7 +34456,7 @@ __attribute__((noinline)) static void handleSerialTrackUpload() {
   const char *p = hdr;
   while (*p == ' ' || *p == '\t')
     p++;
-  char fname[32] = "";
+  char fname[40] = "";
   size_t fi = 0;
   while (*p && *p != ' ' && *p != '\t' && fi + 1 < sizeof(fname)) {
     fname[fi++] = *p++;
@@ -30706,6 +34496,11 @@ __attribute__((noinline)) static void handleSerialTrackUpload() {
 
   size_t got = 0;
   uint32_t lastRxMs = millis();
+  uint32_t lastUiDrawMs = 0;
+  hudSetTransferUiProgress(XFER_UI_USB_RX, fname, 0U, (uint32_t)byteLen, false,
+                           "USB SERIAL");
+  hudRenderTransferOverlayImmediate();
+  lastUiDrawMs = millis();
   while (got < (size_t)byteLen && (millis() - lastRxMs) < 4000UL) {
     esp_task_wdt_reset();
     int avail = Serial.available();
@@ -30719,6 +34514,13 @@ __attribute__((noinline)) static void handleSerialTrackUpload() {
       if (rd > 0) {
         got += rd;
         lastRxMs = millis();
+        const uint32_t nowUi = millis();
+        if ((nowUi - lastUiDrawMs) >= 260UL || got >= (size_t)byteLen) {
+          lastUiDrawMs = nowUi;
+          hudSetTransferUiProgress(XFER_UI_USB_RX, fname, (uint32_t)got,
+                                   (uint32_t)byteLen, false, "USB SERIAL");
+          hudRenderTransferOverlayImmediate();
+        }
       }
     } else {
       delay(1);
@@ -30728,15 +34530,23 @@ __attribute__((noinline)) static void handleSerialTrackUpload() {
 
   if (got != (size_t)byteLen) {
     free(buf);
+    hudFinishTransferUi(false, "USB SHORT READ", 900UL);
+    hudRenderTransferOverlayImmediate();
     Serial.printf("[TRK_UPLOAD] ERR short_read %u/%lu\n", (unsigned)got,
                   byteLen);
     return;
   }
   if (!hud_pure::isValidTrackUploadJson(buf, got)) {
     free(buf);
+    hudFinishTransferUi(false, "INVALID JSON", 900UL);
+    hudRenderTransferOverlayImmediate();
     Serial.println("[TRK_UPLOAD] ERR invalid_json");
     return;
   }
+
+  hudSetTransferUiProgress(XFER_UI_USB_RX, fname, (uint32_t)got,
+                           (uint32_t)byteLen, true, "SAVING TO FLASH...");
+  hudRenderTransferOverlayImmediate();
 
   const bool ok =
       TrackSessionManager::instance().importCustomTrackJson(fname, buf, got);
@@ -30766,7 +34576,11 @@ __attribute__((noinline)) static void handleSerialTrackUpload() {
         free(stgPts);
       }
     }
-    HudUsbDrive::instance().requestRefresh(false);
+    HudUsbDrive::instance().requestRefresh(false, 2500UL);
+    hudFinishTransferUi(true,
+                        autoNotes > 0 ? "STAGE + RECCE SAVED" : "TRACK SAVED",
+                        700UL);
+    hudRenderTransferOverlayImmediate();
     if (autoNotes > 0) {
       char rMsg[44];
       snprintf(rMsg, sizeof(rMsg),
@@ -30783,6 +34597,8 @@ __attribute__((noinline)) static void handleSerialTrackUpload() {
                   (unsigned)got, (unsigned)autoNotes);
   } else {
     free(buf);
+    hudFinishTransferUi(false, "FLASH IMPORT FAILED", 900UL);
+    hudRenderTransferOverlayImmediate();
     Serial.println("[TRK_UPLOAD] ERR import_failed");
   }
 }
@@ -30898,6 +34714,10 @@ __attribute__((noinline)) static void handleSerialTrackDownload() {
   xSemaphoreGive(xSdMutex);
 
   Serial.printf("[TRK_GET] BEGIN %s %u\n", fname, (unsigned)sz);
+  hudSetTransferUiProgress(XFER_UI_USB_TX, fname, 0U, (uint32_t)sz, false,
+                           "USB SERIAL");
+  hudRenderTransferOverlayImmediate();
+  uint32_t lastTxUiMs = millis();
   uint8_t buf[256];
   size_t sent = 0;
   while (sent < sz) {
@@ -30919,8 +34739,18 @@ __attribute__((noinline)) static void handleSerialTrackDownload() {
       break;
     Serial.write(buf, n);
     sent += n;
+    const uint32_t nowUi = millis();
+    if ((nowUi - lastTxUiMs) >= 120UL || sent >= sz) {
+      lastTxUiMs = nowUi;
+      hudSetTransferUiProgress(XFER_UI_USB_TX, fname, (uint32_t)sent,
+                               (uint32_t)sz, false, "USB SERIAL");
+      hudRenderTransferOverlayImmediate();
+    }
     delay(1);
   }
+  hudFinishTransferUi(sent == sz, sent == sz ? "SENT TO PC" : "USB TX STOPPED",
+                      650UL);
+  hudRenderTransferOverlayImmediate();
   Serial.printf("\n[TRK_GET] END %s %u\n", fname, (unsigned)sent);
 }
 
@@ -31778,11 +35608,32 @@ void loop() {
         s_preflightVisible = true;
       }
 
-      // Driver Handover Reminder: on boot (first PHASE_RUN) or >120s stopped in
-      // pits
+      // Driver Handover Reminder / Swap Menu:
+      //  - Normal Track Mode: on boot (first PHASE_RUN) or >=30s stopped in pits
+      //  - Friends Mode: >=30s stopped while idle auto-opens Driver Swap menu
       const StageDef uxSt = hudResolveStage(S);
-      if (g_granularCfg.autoPopupsOn && S.powerPhase == PHASE_RUN &&
-          uxSt.type == TYPE_TRACK && !S.friendsModeLocked) {
+      if (S.powerPhase == PHASE_RUN && uxSt.type == TYPE_TRACK &&
+          S.friendsModeLocked) {
+        s_handoverPromptActive = false;
+        if (S.speedKph >= 15.0f) {
+          s_handoverDismissed = false;
+          s_handoverStillSec = 0.0f;
+        } else if (S.speedKph < 3.0f && S.runState != STATE_RUNNING &&
+                   !S.pitOverlayOpen && !s_handoverDismissed &&
+                   !isAnyModalOverlayOpenLocked(now)) {
+          s_handoverStillSec += dtSec;
+          if (s_handoverStillSec >= 30.0f) {
+            S.pitOverlayOpen = true;
+            S.pitTab = PIT_TAB_DRIVERS;
+            S.friendsOverlayTab = 0;
+            S.pitFocusIdx = (int8_t)S.activeDriverIdx;
+            s_handoverDismissed = true;
+            s_handoverStillSec = 0.0f;
+            AudioEngine::instance().enqueueTone(1480, 35, 0.25f, 2, 40, false);
+          }
+        }
+      } else if (g_granularCfg.autoPopupsOn && S.powerPhase == PHASE_RUN &&
+                 uxSt.type == TYPE_TRACK && !S.friendsModeLocked) {
         if (!s_handoverBootPrimed) {
           s_handoverBootPrimed = true;
           s_handoverPromptActive = true;
@@ -31795,12 +35646,20 @@ void loop() {
           s_handoverStillSec = 0.0f;
         } else if (S.speedKph < 3.0f && S.runState != STATE_RUNNING) {
           s_handoverStillSec += dtSec;
-          if (s_handoverStillSec >= 120.0f && !s_handoverDismissed) {
+          if (s_handoverStillSec >= 30.0f && !s_handoverDismissed) {
             s_handoverPromptActive = true;
           }
         }
       } else {
         s_handoverPromptActive = false;
+      }
+
+      if (s_showModeActive) {
+        stepTrackShowModeLocked(dtSec);
+      }
+
+      if (s_reassignPickerOpen && S.speedKph >= 8.0f && !s_showModeActive) {
+        s_reassignPickerOpen = false;
       }
 
       // Automatic Pit-In Stint Summary Card (10s at <2 km/h after >=1 timed
@@ -31833,6 +35692,10 @@ void loop() {
       // Self-heal if finger lifted while xDataMutex was momentarily contested
       releaseFingerDragLocked();
     }
+    if (s_menuScroll.dragging && !s_touchDownLive) {
+      s_menuScroll.dragging = false;
+    }
+    stepMenuScrollAnimLocked((float)dtMs * 0.001f);
     stepFingerDragAnimLocked((float)dtMs * 0.001f);
     dragActiveRender = (s_fDragKind != FDRAG_NONE);
 
@@ -31896,6 +35759,24 @@ void loop() {
   }
 
   if (haveSnap) {
+    static bool s_prevMenuOpenForFs = false;
+    static bool s_prevInPitLaneForFs = false;
+    const bool menuOpenNow = s_renderSnap.menuOpen;
+    const bool inPitNow = s_renderSnap.track.inPitLane;
+    const bool pitEntryEdge = (inPitNow && !s_prevInPitLaneForFs);
+    const bool menuOpenEdge = (menuOpenNow && !s_prevMenuOpenForFs);
+    s_prevMenuOpenForFs = menuOpenNow;
+    s_prevInPitLaneForFs = inPitNow;
+    if (pitEntryEdge || menuOpenEdge ||
+        s_fsCacheRefreshReq.exchange(false, std::memory_order_acq_rel)) {
+      hudRefreshLittleFsUsageCache();
+      if (pitEntryEdge && xDataMutex &&
+          xSemaphoreTake(xDataMutex, pdMS_TO_TICKS(15)) == pdTRUE) {
+        hudMaybeShowLowStorageToastLocked(S.uiLang == LANG_ES);
+        xSemaphoreGive(xDataMutex);
+      }
+    }
+
     static bool s_dispAsleep = false;
     uint8_t oledPct =
         constrain(s_renderSnap.scrBrightPct, (uint8_t)5, (uint8_t)100);
@@ -31925,30 +35806,72 @@ void loop() {
         s_dispAsleep = true;
         hasVisualKey = false;
       }
-      // Standby heartbeat while screen is off: blink top-center LED (logical 4)
-      // for 250 ms every 5000 ms (soft low-power cyan, zero SPI traffic between
-      // edges).
-      const bool sleepPulseOn = ((frameStartMs % 5000UL) < 250UL);
-      for (int i = 0; i < TOTAL_LEDS; i++) {
-        leds[i] = HudRgb(0, 0, 0);
+      const hud_pure::ChargePopupState sleepChgSnap = hudGetChargePopupSnap();
+      if (hud_pure::isChargePopupActive(sleepChgSnap, frameStartMs)) {
+        // Screen-off USB-C plug-in: play 3s perimeter LED battery-charge gauge
+        // while keeping the AMOLED panel completely asleep.
+        const uint32_t elapsed =
+            (uint32_t)(frameStartMs - sleepChgSnap.startMs);
+        const bool isFull =
+            (s_renderSnap.chgStatus == 3 && s_renderSnap.vbusPresent);
+        renderChargeLedRingFrame(s_renderSnap.battPct, isFull, elapsed,
+                                 CHARGE_INDICATOR_MS);
+        ledBus.setBrightness(140);
+        ledBus.show();
+      } else {
+        // Standby heartbeat while screen is off: blink top-center LED
+        // (logical 4) for 250 ms every 5000 ms (soft emerald while actively
+        // charging, cyan otherwise; zero SPI traffic between edges).
+        const bool sleepPulseOn = ((frameStartMs % 5000UL) < 250UL);
+        for (int i = 0; i < TOTAL_LEDS; i++) {
+          leds[i] = HudRgb(0, 0, 0);
+        }
+        if (sleepPulseOn) {
+          const bool sleepActChg =
+              s_renderSnap.vbusPresent && s_renderSnap.battPresent &&
+              !s_renderSnap.chargeDisabled && s_renderSnap.chgStatus != 3;
+          leds[4] = sleepActChg ? HudRgb(0, 220, 90) : HudRgb(0, 180, 255);
+        }
+        ledBus.setBrightness(48);
+        ledBus.show();
       }
-      if (sleepPulseOn) {
-        leds[4] = HudRgb(0, 180, 255);
-      }
-      ledBus.setBrightness(48);
-      ledBus.show();
     } else {
       if (s_dispAsleep) {
         DisplayFastEngine::instance().waitIdle();
         amoled.disp_wakeup();
         vTaskDelay(pdMS_TO_TICKS(120));
-        amoled.setBrightness(brtVal);
+        // Keep brightness off until DisplayFastEngine pushes the freshly
+        // rendered frame (avoids flashing stale HUD GRAM on wake).
         DisplayFastEngine::instance().invalidateBrightness();
         DisplayFastEngine::instance().requestFullRefresh();
         s_dispAsleep = false;
         hasVisualKey = false;
       }
+      if (!s_renderSnap.menuOpen && s_menuSurf.buf != nullptr) {
+        releaseMenuSurfBuf();
+      }
+      const bool menuHasOverlay =
+          s_mountPickerOpen || s_quickLegendOpen || s_lapDebugOpen ||
+          s_renderSnap.bleOverlayOpen || s_renderSnap.pitOverlayOpen ||
+          s_renderSnap.gpsDebugOpen || s_touchCalStep > 0 || s_imuCalStep > 0 ||
+          s_renderSnap.alarmPopupVisible || s_renderSnap.ignSleepActive ||
+          !s_renderSnap.faultBannerDismissed ||
+          isHudSevereAlertActive(frameStartMs) ||
+          (s_renderSnap.toastText[0] != '\0' &&
+           frameStartMs < s_renderSnap.toastExpireMs) ||
+          s_renderSnap.activeHoldBtn >= 0;
+      const bool menuScrollMoving =
+          (s_menuScroll.dragging || fabsf(s_menuScroll.velY) > 10.0f ||
+           s_menuScroll.animTargetActive);
+      const bool menuFastScrollActive =
+          !dragActiveRender && s_renderSnap.menuOpen &&
+          !(s_renderSnap.menuTab == TAB_STAGES &&
+            s_renderSnap.menuFocusIdx == STAGE_COUNT) &&
+          !menuHasOverlay && menuScrollMoving && s_menuSurf.valid &&
+          s_menuSurf.chromeSynced && s_menuSurf.tab == s_renderSnap.menuTab;
+
       if (dragActiveRender) {
+        s_menuSurf.chromeSynced = false;
         hasVisualKey = false; // Force clean full sync once drag finishes
         const int16_t curDragPx = (int16_t)lroundf(s_fDragOff);
         if ((s_touchDownLive && !s_fAnimActive) ||
@@ -31965,17 +35888,36 @@ void loop() {
           s_lastDrawUs = micros() - tDraw0;
 #endif
         }
+      } else if (menuFastScrollActive) {
+        lastDragCompKind = 255;
+#if HUD_TESTING_DISABLE_ERRORS
+        uint32_t tDraw0 = micros();
+#endif
+        if (renderMenuFastScrollDirect(s_renderSnap, brtVal)) {
+          frameSubmitted = true;
+          lastVisualKey = calcUiVisualKey(s_renderSnap, frameStartMs);
+          hasVisualKey = true;
+#if HUD_TESTING_DISABLE_ERRORS
+          s_lastDrawUs = micros() - tDraw0;
+#endif
+        }
       } else {
         lastDragCompKind = 255;
         const uint32_t visKey = calcUiVisualKey(s_renderSnap, frameStartMs);
         if (!hasVisualKey || visKey != lastVisualKey) {
           lastVisualKey = visKey;
           hasVisualKey = true;
+          if (!s_renderSnap.menuOpen || menuHasOverlay) {
+            s_menuSurf.chromeSynced = false;
+          }
 #if HUD_TESTING_DISABLE_ERRORS
           uint32_t tDraw0 = micros();
 #endif
           s_loopStage = 6;
           renderDisplayFrame(s_renderSnap, dispNote);
+          if (menuHasOverlay || !s_renderSnap.menuOpen) {
+            s_menuSurf.chromeSynced = false;
+          }
           frameSubmitted = true;
 #if HUD_TESTING_DISABLE_ERRORS
           s_lastDrawUs = micros() - tDraw0;
@@ -32011,9 +35953,14 @@ void loop() {
   }
 
   const uint32_t frameSpentMs = millis() - frameStartMs;
-  if (dragActiveRender) {
-    // Hardware TE VSync inside DisplayFastEngine paces active drags at 60 Hz;
-    // yield a full tick when no frame was submitted so IDLE1 is never starved.
+  const bool menuAnimActive =
+      (haveSnap && s_renderSnap.menuOpen &&
+       (s_menuScroll.dragging || fabsf(s_menuScroll.velY) > 10.0f ||
+        s_menuScroll.animTargetActive));
+  if (dragActiveRender || menuAnimActive) {
+    // Hardware TE VSync inside DisplayFastEngine paces active drags/scrolls at
+    // 60 Hz; yield a full tick when no frame was submitted so IDLE1 is never
+    // starved.
     if (frameSubmitted) {
       taskYIELD();
     } else {

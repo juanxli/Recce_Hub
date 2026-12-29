@@ -1057,12 +1057,31 @@ public:
     }
     const size_t baseCap = min(refCap_, curCap_);
     traceCap_ = overallRefTrace_ ? min(baseCap, ovCap_) : baseCap;
+    for (uint8_t i = 0; i < MAX_RIVAL_SLOTS; i++) {
+      if (!rivalSlots_[i].pts) {
+        rivalSlots_[i].pts = (RefTracePt *)ps_malloc(MAX_RIVAL_TRACE_PTS *
+                                                     sizeof(RefTracePt));
+      }
+      rivalSlots_[i].valid = false;
+      rivalSlots_[i].driverIdx = 255;
+      rivalSlots_[i].count = 0;
+    }
     resetSessionForStage(S.stageIdx);
   }
 
   void resetSessionForStage(uint8_t stageIdx) {
     const StageDef st = hudResolveStage(S, stageIdx);
     const TrackGateSpec trk = TrackSessionManager::instance().getActiveTrack();
+    // Preserve per-driver rival trace cache when switching drivers on the SAME
+    // track/direction; clear it only when changing circuits or direction.
+    char trkKeyBuf[28];
+    snprintf(trkKeyBuf, sizeof(trkKeyBuf), "%s:%u",
+             trk.id[0] ? trk.id : "FREE", S.trackReverseDir ? 1U : 0U);
+    if (strncmp(rivalCacheTrackKey_, trkKeyBuf, sizeof(rivalCacheTrackKey_)) !=
+        0) {
+      strlcpy(rivalCacheTrackKey_, trkKeyBuf, sizeof(rivalCacheTrackKey_));
+      clearRivalTraceCache();
+    }
     S.track.stint = STINT_HOT;
     S.track.pitLimiterOn = false;
     S.track.inPitLane = false;
@@ -1131,14 +1150,25 @@ public:
         seedSyntheticReference(st, S.track.bestLapSec);
       }
     } else if (st.type == TYPE_TRACK) {
-      if (!tryLoadPersistedReference(trk.id, S.trackReverseDir) &&
-          S.track.bestLapSec > 2.0f) {
-        refLapLenM_ = ((trk.lengthKm > 0.05f && stageIdx == 0) ? trk.lengthKm
-                                                               : st.lengthKm) *
-                      1000.0f;
-        seedSyntheticReference(st, S.track.bestLapSec);
+      const uint8_t curDIdx = S.activeDriverIdx % MAX_DRIVER_PROFILES;
+      if (!loadDriverRefFromRivalCache(curDIdx)) {
+        if (!tryLoadPersistedReference(trk.id, S.trackReverseDir) &&
+            S.track.bestLapSec > 2.0f) {
+          refLapLenM_ =
+              ((trk.lengthKm > 0.05f && stageIdx == 0) ? trk.lengthKm
+                                                       : st.lengthKm) *
+              1000.0f;
+          seedSyntheticReference(st, S.track.bestLapSec);
+        }
       }
     }
+    S.track.activeRivalIdx = 255;
+    strlcpy(S.track.activeRivalTag, "---", sizeof(S.track.activeRivalTag));
+    S.track.projRankPos = 0;
+    S.track.curRankPos = 0;
+    S.track.totalRankedDrivers = 0;
+    S.track.projRankDelta = 0;
+    S.track.overtakeBannerSec = 0.0f;
   }
 
   bool tryLoadPersistedReference(const char *trackId, bool reverseDir) {
@@ -1216,7 +1246,7 @@ public:
     refMatchIdx_ = 0;
     refProgressDistM_ = S.distMeters;
     hasSpatialMatch_ = false;
-    lastUseLeaderRef_ = false;
+    lastResolvedRivalIdx_ = 255;
     offTrackSec_ = 0.0f;
     edgeEvalAccumSec_ = 0.04f;
     lastEdgeSegIdx_ = -1;
@@ -1247,6 +1277,108 @@ public:
     overallRefCount_ = 0;
     overallRefLapLenM_ = 0.0f;
     overallRefLapTimeSec_ = 0.0f;
+    clearRivalTraceCache();
+  }
+
+  void clearRivalTraceCache() {
+    for (uint8_t i = 0; i < MAX_RIVAL_SLOTS; i++) {
+      rivalSlots_[i].valid = false;
+      rivalSlots_[i].driverIdx = 255;
+      rivalSlots_[i].count = 0;
+      rivalSlots_[i].lapLenM = 0.0f;
+      rivalSlots_[i].lapTimeSec = 0.0f;
+    }
+  }
+
+  void storeDriverRefInRivalCache(uint8_t drvIdx, const RefTracePt *src,
+                                  size_t cnt, float lapLenM,
+                                  float lapTimeSec) {
+    if (drvIdx >= MAX_DRIVER_PROFILES || !src || cnt < 2U || lapTimeSec <= 0.1f)
+      return;
+    int slot = -1;
+    for (int i = 0; i < (int)MAX_RIVAL_SLOTS; i++) {
+      if (rivalSlots_[i].valid && rivalSlots_[i].driverIdx == drvIdx) {
+        slot = i;
+        break;
+      }
+    }
+    if (slot < 0) {
+      for (int i = 0; i < (int)MAX_RIVAL_SLOTS; i++) {
+        if (!rivalSlots_[i].valid && rivalSlots_[i].pts) {
+          slot = i;
+          break;
+        }
+      }
+    }
+    if (slot < 0) {
+      // Evict slowest non-P1 slot
+      float slowestT = -1.0f;
+      for (int i = 0; i < (int)MAX_RIVAL_SLOTS; i++) {
+        if (rivalSlots_[i].pts && rivalSlots_[i].lapTimeSec > slowestT) {
+          slowestT = rivalSlots_[i].lapTimeSec;
+          slot = i;
+        }
+      }
+    }
+    if (slot < 0 || !rivalSlots_[slot].pts)
+      return;
+    DriverRefSlot &dst = rivalSlots_[slot];
+    const size_t outCap = MAX_RIVAL_TRACE_PTS;
+    if (cnt <= outCap) {
+      memcpy(dst.pts, src, cnt * sizeof(RefTracePt));
+      dst.count = cnt;
+    } else {
+      for (size_t i = 0; i < outCap; i++) {
+        const size_t srcIdx =
+            (i + 1U == outCap) ? (cnt - 1U) : ((i * (cnt - 1U)) / (outCap - 1U));
+        dst.pts[i] = src[srcIdx];
+      }
+      dst.count = outCap;
+    }
+    dst.driverIdx = drvIdx;
+    dst.lapLenM = lapLenM;
+    dst.lapTimeSec = lapTimeSec;
+    dst.valid = true;
+  }
+
+  bool loadDriverRefFromRivalCache(uint8_t drvIdx) {
+    if (!refTrace_ || traceCap_ < 2U)
+      return false;
+    for (uint8_t i = 0; i < MAX_RIVAL_SLOTS; i++) {
+      const DriverRefSlot &sl = rivalSlots_[i];
+      if (sl.valid && sl.driverIdx == drvIdx && sl.pts && sl.count >= 2U) {
+        const size_t n = min(sl.count, traceCap_);
+        memcpy(refTrace_, sl.pts, n * sizeof(RefTracePt));
+        refCount_ = n;
+        refLapLenM_ = sl.lapLenM;
+        refLapTimeSec_ = sl.lapTimeSec;
+        hasRealRef_ = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void reassignDriverRefTrace(uint8_t fromIdx, uint8_t toIdx, float newToBestSec) {
+    if (fromIdx == toIdx || fromIdx >= MAX_DRIVER_PROFILES ||
+        toIdx >= MAX_DRIVER_PROFILES)
+      return;
+    for (uint8_t i = 0; i < MAX_RIVAL_SLOTS; i++) {
+      if (rivalSlots_[i].valid && rivalSlots_[i].driverIdx == fromIdx) {
+        if (newToBestSec > 0.1f &&
+            fabsf(rivalSlots_[i].lapTimeSec - newToBestSec) < 0.05f) {
+          // Move trace ownership to the target driver
+          for (uint8_t j = 0; j < MAX_RIVAL_SLOTS; j++) {
+            if (j != i && rivalSlots_[j].valid &&
+                rivalSlots_[j].driverIdx == toIdx) {
+              rivalSlots_[j].valid = false;
+            }
+          }
+          rivalSlots_[i].driverIdx = toIdx;
+        }
+        break;
+      }
+    }
   }
 
   void toggleStint() {
@@ -1530,20 +1662,111 @@ public:
         (!S.demoSimOn && S.gpsFixOk) ? S.fusedSpeedKph : S.speedKph;
 
     const TrackGateSpec trk = TrackSessionManager::instance().getActiveTrack();
-    const bool useLeaderRef = S.friendsModeLocked && S.friendsChaseLeader &&
-                              overallRefTrace_ && overallRefCount_ >= 2 &&
-                              overallRefLapTimeSec_ > 0.0f;
-    const RefTracePt *activeRef = useLeaderRef ? overallRefTrace_ : refTrace_;
-    const size_t activeRefCount = useLeaderRef ? overallRefCount_ : refCount_;
-    const float activeRefLapSec =
-        useLeaderRef ? overallRefLapTimeSec_ : refLapTimeSec_;
+    // Lax Free Track + Friends Mode: allow drivers to take different track
+    // variants freely around a shared S/F area (Free Track or custom S/F gate)
+    // without off-track or shortcut invalidations.
+    const bool laxFriendsFree =
+        (S.friendsModeLocked && S.stageIdx == 0 &&
+         (!trk.sf.valid || trk.customCaptured));
+    if (S.track.overtakeBannerSec > 0.0f) {
+      S.track.overtakeBannerSec = max(0.0f, S.track.overtakeBannerSec - dt);
+    }
+
+    // Build leaderboard snapshot + available spatial trace mask for Auto-Rival
+    const uint8_t actDrvIdx = S.activeDriverIdx % MAX_DRIVER_PROFILES;
+    float drvBestLaps[MAX_DRIVER_PROFILES];
+    for (uint8_t i = 0; i < MAX_DRIVER_PROFILES; i++) {
+      drvBestLaps[i] = S.drivers[i].bestLapSec;
+    }
+    uint32_t traceAvailMask = 0U;
+    if (refTrace_ && refCount_ >= 2U && refLapTimeSec_ > 0.0f) {
+      traceAvailMask |= (1UL << actDrvIdx);
+    }
+    for (uint8_t i = 0; i < MAX_RIVAL_SLOTS; i++) {
+      if (rivalSlots_[i].valid && rivalSlots_[i].pts &&
+          rivalSlots_[i].count >= 2U &&
+          rivalSlots_[i].driverIdx < MAX_DRIVER_PROFILES) {
+        traceAvailMask |= (1UL << rivalSlots_[i].driverIdx);
+      }
+    }
+    uint8_t rankedTmp[4] = {};
+    const uint8_t nRankedTmp = hud_pure::buildFriendsLeaderboard(
+        drvBestLaps, MAX_DRIVER_PROFILES, rankedTmp, 4);
+    const uint8_t p1DrvIdx = (nRankedTmp > 0U) ? rankedTmp[0] : 255U;
+    if (p1DrvIdx < MAX_DRIVER_PROFILES && overallRefTrace_ &&
+        overallRefCount_ >= 2U && overallRefLapTimeSec_ > 0.0f) {
+      traceAvailMask |= (1UL << p1DrvIdx);
+    }
+
+    uint8_t effTargetMode = S.deltaTargetMode;
+    if (effTargetMode > (uint8_t)hud_pure::DELTA_TGT_LEADER) {
+      effTargetMode = (uint8_t)hud_pure::DELTA_TGT_OWN;
+    }
+    if (S.friendsModeLocked && S.friendsChaseLeader &&
+        effTargetMode == (uint8_t)hud_pure::DELTA_TGT_OWN) {
+      effTargetMode = (uint8_t)hud_pure::DELTA_TGT_LEADER;
+    }
+
+    const uint8_t chosenRivalIdx = hud_pure::selectAutoRivalDriver(
+        effTargetMode, drvBestLaps, MAX_DRIVER_PROFILES, actDrvIdx,
+        traceAvailMask);
+
+    const RefTracePt *activeRef = refTrace_;
+    size_t activeRefCount = refCount_;
+    float activeRefLapSec = refLapTimeSec_;
+    float activeRefLenM = refLapLenM_;
+    uint8_t resolvedRivalIdx = actDrvIdx;
+
+    if (chosenRivalIdx != actDrvIdx && chosenRivalIdx < MAX_DRIVER_PROFILES) {
+      bool foundRival = false;
+      for (uint8_t i = 0; i < MAX_RIVAL_SLOTS; i++) {
+        const DriverRefSlot &sl = rivalSlots_[i];
+        if (sl.valid && sl.driverIdx == chosenRivalIdx && sl.pts &&
+            sl.count >= 2U && sl.lapTimeSec > 0.0f) {
+          activeRef = sl.pts;
+          activeRefCount = sl.count;
+          activeRefLapSec = sl.lapTimeSec;
+          activeRefLenM = sl.lapLenM;
+          resolvedRivalIdx = chosenRivalIdx;
+          foundRival = true;
+          break;
+        }
+      }
+      if (!foundRival && chosenRivalIdx == p1DrvIdx && overallRefTrace_ &&
+          overallRefCount_ >= 2U && overallRefLapTimeSec_ > 0.0f) {
+        activeRef = overallRefTrace_;
+        activeRefCount = overallRefCount_;
+        activeRefLapSec = overallRefLapTimeSec_;
+        activeRefLenM = overallRefLapLenM_;
+        resolvedRivalIdx = p1DrvIdx;
+      }
+    } else if (effTargetMode == (uint8_t)hud_pure::DELTA_TGT_LEADER &&
+               overallRefTrace_ && overallRefCount_ >= 2U &&
+               overallRefLapTimeSec_ > 0.0f) {
+      activeRef = overallRefTrace_;
+      activeRefCount = overallRefCount_;
+      activeRefLapSec = overallRefLapTimeSec_;
+      activeRefLenM = overallRefLapLenM_;
+      resolvedRivalIdx =
+          (p1DrvIdx < MAX_DRIVER_PROFILES) ? p1DrvIdx : actDrvIdx;
+    }
+
+    S.track.activeRivalIdx = resolvedRivalIdx;
+    if (resolvedRivalIdx < MAX_DRIVER_PROFILES &&
+        S.drivers[resolvedRivalIdx].tag[0]) {
+      strlcpy(S.track.activeRivalTag, S.drivers[resolvedRivalIdx].tag,
+              sizeof(S.track.activeRivalTag));
+    } else {
+      strlcpy(S.track.activeRivalTag, "---", sizeof(S.track.activeRivalTag));
+    }
+
     const float activeBaseLapSec =
         (activeRefLapSec > 0.0f)
             ? activeRefLapSec
-            : (useLeaderRef ? S.track.overallBestLapSec : S.track.bestLapSec);
-    const float activeRefLenM = (useLeaderRef && overallRefLapLenM_ > 1.0f)
-                                    ? overallRefLapLenM_
-                                    : refLapLenM_;
+            : ((resolvedRivalIdx < MAX_DRIVER_PROFILES &&
+                S.drivers[resolvedRivalIdx].bestLapSec > 0.0f)
+                   ? S.drivers[resolvedRivalIdx].bestLapSec
+                   : S.track.bestLapSec);
     const bool hasBaseline =
         (activeRefLapSec > 0.0f && activeRef != nullptr && activeRefCount >= 2);
     float stageLenM =
@@ -1573,8 +1796,8 @@ public:
     }
 
     // 2. Spatial GPS-projected delta + 200 Hz IMU-Kalman inter-epoch prediction
-    if (useLeaderRef != lastUseLeaderRef_) {
-      lastUseLeaderRef_ = useLeaderRef;
+    if (resolvedRivalIdx != lastResolvedRivalIdx_) {
+      lastResolvedRivalIdx_ = resolvedRivalIdx;
       refMatchIdx_ = 0;
       hasSpatialMatch_ = false;
     }
@@ -1582,11 +1805,18 @@ public:
         (S.gpsFixOk || S.drActive || S.poseFusedOk || S.demoSimOn)) {
       if (gpsValid && newGnssEpoch && !S.demoSimOn) {
         float mRefT = 0.0f, mRefSpd = 0.0f, mRefDist = 0.0f;
+        const float matchRadM = laxFriendsFree ? 35.0f : 25.0f;
         if (hud_pure::matchSpatialRefTrace(
                 traceLat, traceLon, activeRef, activeRefCount, refMatchIdx_,
-                S.distMeters, 25.0f, mRefT, mRefSpd, mRefDist)) {
+                S.distMeters, matchRadM, mRefT, mRefSpd, mRefDist)) {
           refProgressDistM_ = mRefDist;
           hasSpatialMatch_ = true;
+        } else if (laxFriendsFree) {
+          // Diverged onto another variant (>35m from ref trace): fall back
+          // smoothly to distance progress so delta keeps flowing without
+          // stalling until rejoining the shared corridor.
+          hasSpatialMatch_ = false;
+          refProgressDistM_ = S.distMeters;
         } else if (!hasSpatialMatch_) {
           refProgressDistM_ = S.distMeters;
         }
@@ -1608,6 +1838,24 @@ public:
       S.deltaSec = 0.0f;
       S.track.predLapSec = (activeBaseLapSec > 0.0f) ? activeBaseLapSec : 0.0f;
       S.track.beatingOverallBest = false;
+    }
+
+    // Live Projected Leaderboard Position (PROJ P1/P2/...)
+    if (S.track.curLapFlag == LAP_VALID && hasBaseline &&
+        S.track.predLapSec > 1.0f) {
+      const hud_pure::ProjectedRankResult pr = hud_pure::computeProjectedRank(
+          drvBestLaps, MAX_DRIVER_PROFILES, actDrvIdx, S.track.predLapSec);
+      S.track.projRankPos = pr.valid ? pr.projPos : 0U;
+      S.track.curRankPos = pr.currentPos;
+      S.track.totalRankedDrivers = pr.totalRanked;
+      S.track.projRankDelta = pr.posDelta;
+    } else {
+      const hud_pure::ProjectedRankResult pr = hud_pure::computeProjectedRank(
+          drvBestLaps, MAX_DRIVER_PROFILES, actDrvIdx, 0.0f);
+      S.track.projRankPos = 0U;
+      S.track.curRankPos = pr.currentPos;
+      S.track.totalRankedDrivers = pr.totalRanked;
+      S.track.projRankDelta = 0;
     }
     // 3. Track Apex Vmin / Straight Vmax
     if (absLat < 0.25f && S.longG <= 0.08f) {
@@ -1708,9 +1956,9 @@ public:
     bool limEnabled = true;
     hud_pure::trackLimitMarginAndGrace((uint8_t)S.trackLimitStrictness,
                                        limMarginM, limGraceSec, limEnabled);
-    if (!limEnabled || S.demoSimOn) {
+    if (!limEnabled || S.demoSimOn || laxFriendsFree) {
       offTrackSec_ = 0.0f;
-      if (S.demoSimOn) {
+      if (S.demoSimOn || laxFriendsFree) {
         lastEdgeEv_ = {};
         S.track.edgeProxValid = false;
       }
@@ -2010,6 +2258,7 @@ public:
                                      : "TIMED LAP STARTED · L%02u GO!",
                  (unsigned)max<uint8_t>(1U, S.lapNum));
         showHudToast(goMsg, COLOR_EMERALD_BRIGHT, 1800);
+        hudTriggerLapSyncMarker(max<uint8_t>(1U, S.lapNum), millis());
         hudNotifyCamEvent(CAM_EVT_LAP_SPLIT);
         S.distMeters = overM;
         S.elapsedSec = overS;
@@ -2038,16 +2287,21 @@ public:
 
       if (sfDecision == hud_pure::SF_PIT_INLAP_FINISH) {
         finalFlag = LAP_INLAP;
-      } else if (sfDecision == hud_pure::SF_SHORTCUT_INVALID) {
+      } else if (sfDecision == hud_pure::SF_SHORTCUT_INVALID &&
+                 !laxFriendsFree) {
         finalFlag = LAP_INVALID;
       } else if (finalFlag == LAP_VALID && !S.demoSimOn &&
-                 (avgHdop > 4.2f || lapTime < 8.0f)) {
+                 (avgHdop > (laxFriendsFree ? 6.0f : 4.2f) ||
+                  lapTime < 8.0f)) {
         finalFlag = LAP_INVALID;
       }
       S.track.lastLapFlag = finalFlag;
 
       finalizeMicroSectors(lapDistM, max(lapDistM, stageLenM), lapTime);
 
+      if (S.lastFinishSec > 0.1f) {
+        S.track.prevLastLapSec = S.lastFinishSec;
+      }
       S.lastFinishSec = lapTime;
       S.lastFinishDelta =
           (S.track.bestLapSec > 0.0f) ? (lapTime - S.track.bestLapSec) : 0.0f;
@@ -2108,6 +2362,8 @@ public:
       }
       if (needSeedRef || isDrvBest) {
         commitCurTraceAsReference(lapDistM, lapTime);
+        storeDriverRefInRivalCache(actDrvIdx, curTrace_, curCount_, lapDistM,
+                                   lapTime);
       }
       if (isDrvBest) {
         const uint8_t stIdx = (S.stageIdx < STAGE_COUNT) ? S.stageIdx : 0;
@@ -2159,8 +2415,45 @@ public:
       lapSum.maxLonG = S.track.lapMaxLonG;
       lapSum.avgHdop = avgHdop;
       lapSum.flag = finalFlag;
+      const uint32_t lapSyncMs = millis();
+      hud_pure::formatLapSyncCode(lapSum.lapNum, lapSyncMs, lapSum.syncCode,
+                                  sizeof(lapSum.syncCode));
+
+      float prevRankBests[MAX_DRIVER_PROFILES];
+      for (uint8_t i = 0; i < MAX_DRIVER_PROFILES; i++) {
+        prevRankBests[i] = S.drivers[i].bestLapSec;
+      }
 
       TrackSessionManager::instance().applyCompletedLapToStateLocked(S, lapSum);
+
+      if (finalFlag == LAP_VALID) {
+        float newRankBests[MAX_DRIVER_PROFILES];
+        for (uint8_t i = 0; i < MAX_DRIVER_PROFILES; i++) {
+          newRankBests[i] = S.drivers[i].bestLapSec;
+        }
+        const hud_pure::OvertakeResult ov = hud_pure::detectOvertakeOnLap(
+            prevRankBests, newRankBests, MAX_DRIVER_PROFILES, actDrvIdx);
+        if (ov.climbed) {
+          S.track.overtakeBannerSec = 3.5f;
+          S.track.overtakeNewPos = ov.newPos;
+          S.track.overtakeGain = ov.posGain;
+          S.track.overtakeMarginSec = ov.marginSec;
+          if (ov.beatenDriverIdx < MAX_DRIVER_PROFILES &&
+              S.drivers[ov.beatenDriverIdx].tag[0]) {
+            strlcpy(S.track.overtakeBeatenTag,
+                    S.drivers[ov.beatenDriverIdx].tag,
+                    sizeof(S.track.overtakeBeatenTag));
+          } else {
+            S.track.overtakeBeatenTag[0] = '\0';
+          }
+          if (!isOvBest) {
+            // Celebratory rising overtake arpeggio when passing a friend!
+            AudioEngine::instance().enqueueTone(1320, 65, 0.36f, 1, 25, false);
+            AudioEngine::instance().enqueueTone(1760, 110, 0.44f, 1, 0, false);
+          }
+        }
+      }
+
       hudOnLapCompleted(lapSum);
       hudNotifyCamEvent((isOvBest || isDrvBest) ? CAM_EVT_BEST_LAP
                                                 : CAM_EVT_LAP_SPLIT);
@@ -2170,6 +2463,7 @@ public:
       uint16_t nextLap =
           S.drivers[S.activeDriverIdx % MAX_DRIVER_PROFILES].stintLapNum;
       S.lapNum = (uint8_t)constrain((int)(nextLap > 0 ? nextLap : 1), 1, 255);
+      hudTriggerLapSyncMarker(S.lapNum, lapSyncMs);
       S.distMeters = overM;
       S.elapsedSec = overS;
       S.runStartUs = esp_timer_get_time() -
@@ -2260,7 +2554,19 @@ private:
   size_t refMatchIdx_ = 0;
   float refProgressDistM_ = 0.0f;
   bool hasSpatialMatch_ = false;
-  bool lastUseLeaderRef_ = false;
+  uint8_t lastResolvedRivalIdx_ = 255;
+  static constexpr uint8_t MAX_RIVAL_SLOTS = 6;
+  static constexpr size_t MAX_RIVAL_TRACE_PTS = 512;
+  struct DriverRefSlot {
+    bool valid = false;
+    uint8_t driverIdx = 255;
+    size_t count = 0;
+    float lapLenM = 0.0f;
+    float lapTimeSec = 0.0f;
+    RefTracePt *pts = nullptr;
+  };
+  DriverRefSlot rivalSlots_[MAX_RIVAL_SLOTS] = {};
+  char rivalCacheTrackKey_[28] = "";
   double lapStartGnssSec_ = 0.0;
   bool hasLapStartGnss_ = false;
   double secCrossGnssSec_[2] = {0.0, 0.0};

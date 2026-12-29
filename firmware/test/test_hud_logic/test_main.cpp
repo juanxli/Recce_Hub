@@ -1060,19 +1060,16 @@ void test_friends_mode_v2_helpers(void) {
     TEST_ASSERT_EQUAL_INT8(0, hud_pure::stepFriendsAutoRun(true, false, true, 10.0f, 0.1f, moveSec, stopSec, false));
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, moveSec);
 
-    // Auto-stop: 45s when hasCompletedLap == false
+    // Auto-stop / Driver Swap trigger: 30s stopped (whether or not a lap completed)
     stopSec = 0.0f;
-    for (int i = 0; i < 44; i++) {
+    for (int i = 0; i < 29; i++) {
         TEST_ASSERT_EQUAL_INT8(0, hud_pure::stepFriendsAutoRun(true, true, true, 0.0f, 1.0f, moveSec, stopSec, false));
     }
     TEST_ASSERT_EQUAL_INT8(-1, hud_pure::stepFriendsAutoRun(true, true, true, 0.0f, 1.2f, moveSec, stopSec, false));
 
-    // Auto-stop: 75s when hasCompletedLap == true (stays active past 50s!)
+    // Auto-stop: also 30s when hasCompletedLap == true
     stopSec = 0.0f;
-    for (int i = 0; i < 50; i++) {
-        TEST_ASSERT_EQUAL_INT8(0, hud_pure::stepFriendsAutoRun(true, true, true, 0.0f, 1.0f, moveSec, stopSec, true));
-    }
-    for (int i = 0; i < 24; i++) {
+    for (int i = 0; i < 29; i++) {
         TEST_ASSERT_EQUAL_INT8(0, hud_pure::stepFriendsAutoRun(true, true, true, 0.0f, 1.0f, moveSec, stopSec, true));
     }
     TEST_ASSERT_EQUAL_INT8(-1, hud_pure::stepFriendsAutoRun(true, true, true, 0.0f, 1.2f, moveSec, stopSec, true));
@@ -1880,6 +1877,210 @@ void test_ubx_itow_nano_week_rollover_and_gnss_lap_timing(void) {
     TEST_ASSERT_TRUE(fabs(tBack - t7) < 1e-9);
 }
 
+void test_theoretical_best_lap_and_lap_sync_code(void) {
+    // 1. 3-sector valid laps with positive potential gain
+    const float bestSec3[3] = {31.20f, 34.50f, 28.10f}; // sum = 93.80s
+    const hud_pure::TheoreticalBestResult rValid =
+        hud_pure::computeTheoreticalBestLap(bestSec3, 3, 94.55f);
+    TEST_ASSERT_TRUE(rValid.valid);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 93.80f, rValid.theoreticalBestSec);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.75f, rValid.potentialGainSec);
+
+    char csBuf[16] = "";
+    hud_pure::formatLapTimeCs(rValid.theoreticalBestSec, csBuf, sizeof(csBuf));
+    TEST_ASSERT_EQUAL_STRING("1:33.80", csBuf);
+
+    // 2. Missing / invalid sector data or invalid best lap -> unavailable
+    const float missingSec[3] = {31.20f, 0.0f, 28.10f};
+    const hud_pure::TheoreticalBestResult rMissing =
+        hud_pure::computeTheoreticalBestLap(missingSec, 3, 94.55f);
+    TEST_ASSERT_FALSE(rMissing.valid);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, rMissing.theoreticalBestSec);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, rMissing.potentialGainSec);
+
+    const float nanSec[3] = {31.20f, NAN, 28.10f};
+    TEST_ASSERT_FALSE(hud_pure::computeTheoreticalBestLap(nanSec, 3, 94.55f).valid);
+    TEST_ASSERT_FALSE(hud_pure::computeTheoreticalBestLap(bestSec3, 3, 0.0f).valid);
+    TEST_ASSERT_FALSE(hud_pure::computeTheoreticalBestLap(bestSec3, 0, 94.55f).valid);
+    TEST_ASSERT_FALSE(hud_pure::computeTheoreticalBestLap(nullptr, 3, 94.55f).valid);
+
+    hud_pure::formatLapTimeCs(0.0f, csBuf, sizeof(csBuf));
+    TEST_ASSERT_EQUAL_STRING("--:--.--", csBuf);
+
+    // 3. Single-lap zero-gain case (and float-rounding clamp at 0.0f)
+    const float singleSec[3] = {32.00f, 35.00f, 29.00f}; // sum = 96.00s
+    const hud_pure::TheoreticalBestResult rSingle =
+        hud_pure::computeTheoreticalBestLap(singleSec, 3, 96.00f);
+    TEST_ASSERT_TRUE(rSingle.valid);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 96.00f, rSingle.theoreticalBestSec);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, rSingle.potentialGainSec);
+
+    const hud_pure::TheoreticalBestResult rRounded =
+        hud_pure::computeTheoreticalBestLap(singleSec, 3, 95.999f);
+    TEST_ASSERT_TRUE(rRounded.valid);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, rRounded.potentialGainSec);
+
+    // 4. Deterministic video-sync lap code format "L<lap> #<2-hex>"
+    char syncA[16] = "";
+    char syncB[16] = "";
+    hud_pure::formatLapSyncCode(4, 123456UL, syncA, sizeof(syncA));
+    hud_pure::formatLapSyncCode(4, 123456UL, syncB, sizeof(syncB));
+    TEST_ASSERT_EQUAL_STRING(syncA, syncB);
+    TEST_ASSERT_EQUAL_UINT32(7U, (uint32_t)strlen(syncA));
+    TEST_ASSERT_EQUAL_CHAR('L', syncA[0]);
+    TEST_ASSERT_EQUAL_CHAR('0', syncA[1]);
+    TEST_ASSERT_EQUAL_CHAR('4', syncA[2]);
+    TEST_ASSERT_EQUAL_CHAR(' ', syncA[3]);
+    TEST_ASSERT_EQUAL_CHAR('#', syncA[4]);
+
+    // 5. Stint + Lap optical sync code format "S<stint> L<lap> #<2-hex>"
+    char stintSync[20] = "";
+    hud_pure::formatStintLapSyncCode(3, 4, 123456UL, stintSync, sizeof(stintSync));
+    TEST_ASSERT_EQUAL_UINT32(11U, (uint32_t)strlen(stintSync));
+    TEST_ASSERT_EQUAL_CHAR('S', stintSync[0]);
+    TEST_ASSERT_EQUAL_CHAR('0', stintSync[1]);
+    TEST_ASSERT_EQUAL_CHAR('3', stintSync[2]);
+    TEST_ASSERT_EQUAL_CHAR(' ', stintSync[3]);
+    TEST_ASSERT_EQUAL_STRING(syncA, stintSync + 4);
+}
+
+void test_casual_friends_projected_rank_auto_rival_and_overtake(void) {
+    // 4 drivers: D0=98.0 (P3), D1=95.0 (P1), D2=96.5 (P2), D3=100.2 (P4)
+    float laps[6] = {98.0f, 95.0f, 96.5f, 100.2f, 0.0f, 0.0f};
+
+    // D3 (currently P4) predicting 96.1s -> projects P2 (+2 climb), ahead is D0 (P3)
+    const auto pr = hud_pure::computeProjectedRank(laps, 6, 3, 96.1f);
+    TEST_ASSERT_TRUE(pr.valid);
+    TEST_ASSERT_EQUAL_UINT8(4, pr.currentPos);
+    TEST_ASSERT_EQUAL_UINT8(2, pr.projPos);
+    TEST_ASSERT_EQUAL_INT8(2, pr.posDelta);
+    TEST_ASSERT_EQUAL_UINT8(4, pr.totalRanked);
+    TEST_ASSERT_EQUAL_UINT8(0, pr.aheadDriverIdx);
+
+    // D3 predicting 94.5s -> projects P1 (+3 climb)
+    const auto prP1 = hud_pure::computeProjectedRank(laps, 6, 3, 94.5f);
+    TEST_ASSERT_EQUAL_UINT8(1, prP1.projPos);
+    TEST_ASSERT_EQUAL_INT8(3, prP1.posDelta);
+
+    // Unranked D4 predicting 97.2s -> projects P3 out of 5, ahead is slowest ranked D3
+    const auto prNew = hud_pure::computeProjectedRank(laps, 6, 4, 97.2f);
+    TEST_ASSERT_TRUE(prNew.valid);
+    TEST_ASSERT_EQUAL_UINT8(0, prNew.currentPos);
+    TEST_ASSERT_EQUAL_UINT8(3, prNew.projPos);
+    TEST_ASSERT_EQUAL_UINT8(5, prNew.totalRanked);
+    TEST_ASSERT_EQUAL_UINT8(3, prNew.aheadDriverIdx);
+
+    // Auto-rival selection with full trace mask
+    const uint32_t allTraces = 0x0FU;
+    TEST_ASSERT_EQUAL_UINT8(3, hud_pure::selectAutoRivalDriver(
+        hud_pure::DELTA_TGT_OWN, laps, 6, 3, allTraces));
+    TEST_ASSERT_EQUAL_UINT8(1, hud_pure::selectAutoRivalDriver(
+        hud_pure::DELTA_TGT_LEADER, laps, 6, 3, allTraces));
+    // P4 (D3) chases P3 (D0); P3 (D0) chases P2 (D2); P2 (D2) chases P1 (D1); P1 chases self
+    TEST_ASSERT_EQUAL_UINT8(0, hud_pure::selectAutoRivalDriver(
+        hud_pure::DELTA_TGT_AUTO_RIVAL, laps, 6, 3, allTraces));
+    TEST_ASSERT_EQUAL_UINT8(2, hud_pure::selectAutoRivalDriver(
+        hud_pure::DELTA_TGT_AUTO_RIVAL, laps, 6, 0, allTraces));
+    TEST_ASSERT_EQUAL_UINT8(1, hud_pure::selectAutoRivalDriver(
+        hud_pure::DELTA_TGT_AUTO_RIVAL, laps, 6, 2, allTraces));
+    TEST_ASSERT_EQUAL_UINT8(1, hud_pure::selectAutoRivalDriver(
+        hud_pure::DELTA_TGT_AUTO_RIVAL, laps, 6, 1, allTraces));
+    // Unranked D4 chases slowest ranked D3 first; if D3 has no trace, walks up to D0
+    TEST_ASSERT_EQUAL_UINT8(3, hud_pure::selectAutoRivalDriver(
+        hud_pure::DELTA_TGT_AUTO_RIVAL, laps, 6, 4, allTraces));
+    TEST_ASSERT_EQUAL_UINT8(0, hud_pure::selectAutoRivalDriver(
+        hud_pure::DELTA_TGT_AUTO_RIVAL, laps, 6, 4, (1UL << 0) | (1UL << 1)));
+
+    // Overtake detection: D3 improves from 100.2s -> 96.2s (P4 -> P2, beating D2 96.5s by 0.3s)
+    float newLaps[6] = {98.0f, 95.0f, 96.5f, 96.2f, 0.0f, 0.0f};
+    const auto ov = hud_pure::detectOvertakeOnLap(laps, newLaps, 6, 3);
+    TEST_ASSERT_TRUE(ov.climbed);
+    TEST_ASSERT_FALSE(ov.tookP1);
+    TEST_ASSERT_EQUAL_UINT8(4, ov.oldPos);
+    TEST_ASSERT_EQUAL_UINT8(2, ov.newPos);
+    TEST_ASSERT_EQUAL_UINT8(2, ov.posGain);
+    TEST_ASSERT_EQUAL_UINT8(2, ov.beatenDriverIdx);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.30f, ov.marginSec);
+
+    // Overtake P1: D3 improves from 96.2s -> 94.8s (P2 -> P1, beating D1 95.0s by 0.2s)
+    float p1Laps[6] = {98.0f, 95.0f, 96.5f, 94.8f, 0.0f, 0.0f};
+    const auto ovP1 = hud_pure::detectOvertakeOnLap(newLaps, p1Laps, 6, 3);
+    TEST_ASSERT_TRUE(ovP1.climbed);
+    TEST_ASSERT_TRUE(ovP1.tookP1);
+    TEST_ASSERT_EQUAL_UINT8(1, ovP1.newPos);
+    TEST_ASSERT_EQUAL_UINT8(1, ovP1.beatenDriverIdx);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.20f, ovP1.marginSec);
+
+    // Driver signature colors: distinct across first 8 slots, valid contrast text
+    for (uint8_t i = 0; i < 8; ++i) {
+        TEST_ASSERT_NOT_EQUAL(0x0000U, hud_pure::driverSignatureColor565(i));
+        for (uint8_t j = i + 1; j < 8; ++j) {
+            TEST_ASSERT_NOT_EQUAL(hud_pure::driverSignatureColor565(i),
+                                  hud_pure::driverSignatureColor565(j));
+        }
+    }
+    TEST_ASSERT_EQUAL_HEX16(0x0000U, hud_pure::driverSignatureText565(0));
+    TEST_ASSERT_EQUAL_HEX16(0xFFFFU, hud_pure::driverSignatureText565(3));
+}
+
+void test_sy6970_vbus_and_charge_popup_screen_off_logic(void) {
+    // Live REG0B PG_STAT / BUS_STAT / CHRG_STAT and REG11[7] BUS_GD detection (excluding OTG=7)
+    TEST_ASSERT_TRUE(hud_pure::sy6970VbusPresentFromRegs(true, 0x04U, true, 0x00U));  // PG_STAT
+    TEST_ASSERT_TRUE(hud_pure::sy6970VbusPresentFromRegs(true, 0x60U, false, 0x00U)); // DCP
+    TEST_ASSERT_TRUE(hud_pure::sy6970VbusPresentFromRegs(true, 0x10U, false, 0x00U)); // Fast chg
+    TEST_ASSERT_FALSE(hud_pure::sy6970VbusPresentFromRegs(true, 0xE0U, true, 0x80U)); // OTG only
+    TEST_ASSERT_TRUE(hud_pure::sy6970VbusPresentFromRegs(true, 0x00U, true, 0x80U));  // BUS_GD comparator (AUTO_DPDM off)
+    TEST_ASSERT_FALSE(hud_pure::sy6970VbusPresentFromRegs(true, 0x00U, true, 0x00U)); // Unplugged
+    TEST_ASSERT_TRUE(hud_pure::sy6970VbusPresentFromRegs(false, 0x00U, true, 0x80U)); // Fallback if REG0B failed
+
+    // Plug-in while screen is OFF -> LED-only charging animation, screen stays OFF
+    hud_pure::ChargePopupState st = {};
+    bool timedOut = true;
+    float idleSec = 120.0f;
+    hud_pure::onChargeVbusEdge(st, true, false, true, 10000UL, 3000UL, timedOut);
+    TEST_ASSERT_TRUE(hud_pure::isChargePopupActive(st, 10050UL));
+    TEST_ASSERT_TRUE(st.ledOnly);
+    TEST_ASSERT_TRUE(timedOut);
+    TEST_ASSERT_FALSE(hud_pure::stepChargePopupExpiry(st, 10500UL, timedOut, idleSec));
+    TEST_ASSERT_TRUE(timedOut);
+
+    // After 3s expiry -> LED animation stops, screen stays OFF
+    TEST_ASSERT_FALSE(hud_pure::stepChargePopupExpiry(st, 13000UL, timedOut, idleSec));
+    TEST_ASSERT_FALSE(st.ledOnly);
+    TEST_ASSERT_FALSE(hud_pure::isChargePopupActive(st, 13000UL));
+    TEST_ASSERT_TRUE(timedOut);
+
+    // Unplugging mid-animation clears LED popup immediately while screen stays OFF
+    hud_pure::onChargeVbusEdge(st, true, false, true, 20000UL, 3000UL, timedOut);
+    TEST_ASSERT_TRUE(st.ledOnly);
+    hud_pure::onChargeVbusEdge(st, false, true, true, 20800UL, 3000UL, timedOut);
+    TEST_ASSERT_FALSE(st.ledOnly);
+    TEST_ASSERT_FALSE(hud_pure::isChargePopupActive(st, 20800UL));
+    TEST_ASSERT_TRUE(timedOut);
+
+    // Tapping while screen is OFF wakes HUD, clears LED-only popup, and swallows wake tap
+    hud_pure::onChargeVbusEdge(st, true, false, true, 30000UL, 3000UL, timedOut);
+    TEST_ASSERT_TRUE(hud_pure::onChargeUserActivity(st, timedOut, idleSec));
+    TEST_ASSERT_FALSE(st.ledOnly);
+    TEST_ASSERT_FALSE(hud_pure::isChargePopupActive(st, 30500UL));
+    TEST_ASSERT_FALSE(timedOut);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, idleSec);
+
+    // Plug-in while screen is ON -> compact banner (ledOnly == false) and stays awake
+    hud_pure::onChargeVbusEdge(st, true, false, true, 40000UL, 3000UL, timedOut);
+    TEST_ASSERT_TRUE(hud_pure::isChargePopupActive(st, 40500UL));
+    TEST_ASSERT_FALSE(st.ledOnly);
+    TEST_ASSERT_TRUE(hud_pure::stepChargePopupExpiry(st, 41000UL, timedOut, idleSec));
+    TEST_ASSERT_FALSE(hud_pure::stepChargePopupExpiry(st, 43000UL, timedOut, idleSec));
+    TEST_ASSERT_FALSE(timedOut);
+
+    // Charge-disabled suppresses popup completely
+    timedOut = true;
+    hud_pure::onChargeVbusEdge(st, true, false, false, 50000UL, 3000UL, timedOut);
+    TEST_ASSERT_FALSE(hud_pure::isChargePopupActive(st, 50100UL));
+    TEST_ASSERT_TRUE(timedOut);
+}
+
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -1924,5 +2125,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_gnss_adequacy_progress_and_hysteresis);
     RUN_TEST(test_granular_cfg_clamping_and_helpers);
     RUN_TEST(test_ubx_itow_nano_week_rollover_and_gnss_lap_timing);
+    RUN_TEST(test_theoretical_best_lap_and_lap_sync_code);
+    RUN_TEST(test_casual_friends_projected_rank_auto_rival_and_overtake);
+    RUN_TEST(test_sy6970_vbus_and_charge_popup_screen_off_logic);
     return UNITY_END();
 }

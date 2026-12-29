@@ -186,10 +186,25 @@ class HudBleClient(context: Context) {
   @Volatile private var negotiatedMtu = 23
   @Volatile private var mtuRequestedOnce = false
 
+  // BLE file upload queue (0xFF14 PUT: strictly 1 file in flight until HUD sends 0x06 PutResult)
+  private data class PendingBleUpload(
+    val kind: Int,
+    val fileName: String,
+    val payload: ByteArray,
+  )
+  private val uploadQueueLock = Any()
+  private val pendingUploads = ArrayDeque<PendingBleUpload>()
+  @Volatile private var activeUpload: PendingBleUpload? = null
+  private var uploadBatchDone = 0
+  private var uploadBatchTotal = 0
+  private var uploadBatchOk = 0
+  private var waitingMtuForUpload = false
+
   private val scanTimeoutRunnable = Runnable { stopScanInternal(fromTimeout = true) }
   private val opTimeoutRunnable = Runnable { onGattOpTimeout() }
   private val connectTimeoutRunnable = Runnable { onConnectTimeout() }
   private val xferWatchdogRunnable = Runnable { onXferWatchdogTimeout() }
+  private val uploadAckTimeoutRunnable = Runnable { onUploadAckTimeout() }
   private val discoverServicesRunnable = Runnable {
     if (activeGatt != null) {
       enqueueGattOp(GattOp.DiscoverServices)
@@ -601,16 +616,92 @@ class HudBleClient(context: Context) {
       addLog("ERR: Sync payload size invalid (${payload.size} B, max 32768)")
       return
     }
-    val nameBytes = fileName.toByteArray(Charsets.US_ASCII)
-    val nLen = minOf(28, nameBytes.size)
+    val item = PendingBleUpload(kind = kind, fileName = fileName, payload = payload)
+    var shouldStart = false
+    var totalQueued = 0
+    synchronized(uploadQueueLock) {
+      // Deduplicate already-queued (not yet active) entry with same filename
+      val existingIdx = pendingUploads.indexOfFirst { it.fileName.equals(fileName, ignoreCase = true) }
+      if (existingIdx >= 0) {
+        pendingUploads.removeAt(existingIdx)
+        uploadBatchTotal = maxOf(0, uploadBatchTotal - 1)
+      }
+      pendingUploads.addLast(item)
+      uploadBatchTotal++
+      totalQueued = uploadBatchTotal
+      if (activeUpload == null) {
+        shouldStart = true
+      }
+    }
+    if (shouldStart) {
+      mainHandler.post { startNextQueuedUpload() }
+    } else {
+      addLog("BLE Sync: queued $fileName (${payload.size} B, $totalQueued in batch)")
+    }
+  }
+
+  private fun startNextQueuedUpload() {
+    if (_state.value.linkState != BleLinkState.LINKED || chDataCtrl == null) {
+      clearUploadQueue("BLE disconnected before sync finished")
+      return
+    }
+    val next: PendingBleUpload?
+    val idxShown: Int
+    val totalShown: Int
+    synchronized(uploadQueueLock) {
+      if (activeUpload != null) return
+      val polled = pendingUploads.removeFirstOrNull()
+      if (polled == null) {
+        uploadBatchDone = 0
+        uploadBatchTotal = 0
+        uploadBatchOk = 0
+        return
+      }
+      next = polled
+      activeUpload = polled
+      idxShown = uploadBatchDone + 1
+      totalShown = maxOf(idxShown, uploadBatchTotal)
+    }
+    val item = next ?: return
+
+    // Negotiate MTU before slicing chunks so we transmit 140B packets instead of 16B
+    if (negotiatedMtu < 100 && !mtuRequestedOnce &&
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+    ) {
+      mtuRequestedOnce = true
+      waitingMtuForUpload = true
+      _state.update {
+        it.copy(transfer = it.transfer.copy(statusText = "Negotiating MTU for ${item.fileName}..."))
+      }
+      enqueueGattOp(GattOp.RequestMtu)
+      mainHandler.postDelayed({
+        if (waitingMtuForUpload) {
+          waitingMtuForUpload = false
+          val cur = synchronized(uploadQueueLock) { activeUpload }
+          if (cur != null) transmitActiveUploadPackets(cur, idxShown, totalShown)
+        }
+      }, 650L)
+      return
+    }
+    transmitActiveUploadPackets(item, idxShown, totalShown)
+  }
+
+  private fun transmitActiveUploadPackets(item: PendingBleUpload, idxShown: Int, totalShown: Int) {
+    val payload = item.payload
+    val nameBytes = item.fileName.toByteArray(Charsets.US_ASCII)
+    val nLen = minOf(31, nameBytes.size)
     val beginPkt = ByteArray(3 + nLen)
     beginPkt[0] = 0x10
-    beginPkt[1] = (kind and 0xFF).toByte()
+    beginPkt[1] = (item.kind and 0xFF).toByte()
     beginPkt[2] = (nLen and 0xFF).toByte()
     System.arraycopy(nameBytes, 0, beginPkt, 3, nLen)
 
-    if (negotiatedMtu < 100) {
-      enqueueGattOp(GattOp.RequestMtu)
+    _state.update {
+      it.copy(
+        transfer = it.transfer.copy(
+          statusText = "Syncing $idxShown/$totalShown: ${item.fileName} (${payload.size} B)...",
+        )
+      )
     }
     enqueueGattOp(GattOp.WriteDataCtrl(beginPkt))
 
@@ -631,7 +722,90 @@ class HudBleClient(context: Context) {
       ((payload.size ushr 8) and 0xFF).toByte(),
     )
     enqueueGattOp(GattOp.WriteDataCtrl(commitPkt))
-    addLog("BLE Sync: pushed $fileName (${payload.size} B) to HUD")
+    // Generous ACK timeout accounting for chunk transmission + LittleFS atomic write + track rescan
+    val estTxMs = ((payload.size / chunkMax) + 4) * 35L
+    mainHandler.removeCallbacks(uploadAckTimeoutRunnable)
+    mainHandler.postDelayed(uploadAckTimeoutRunnable, (estTxMs + 10_000L).coerceIn(12_000L, 45_000L))
+    addLog("BLE Sync [$idxShown/$totalShown]: sending ${item.fileName} (${payload.size} B, MTU=$negotiatedMtu)")
+  }
+
+  private fun finishActiveUpload(ok: Boolean, reason: String = "") {
+    mainHandler.removeCallbacks(uploadAckTimeoutRunnable)
+    val finished: PendingBleUpload?
+    val done: Int
+    val total: Int
+    val okCnt: Int
+    val hasMore: Boolean
+    synchronized(uploadQueueLock) {
+      finished = activeUpload
+      activeUpload = null
+      waitingMtuForUpload = false
+      if (finished != null) {
+        uploadBatchDone++
+        if (ok) uploadBatchOk++
+      }
+      done = uploadBatchDone
+      total = maxOf(done, uploadBatchTotal)
+      okCnt = uploadBatchOk
+      hasMore = pendingUploads.isNotEmpty()
+      if (!hasMore) {
+        uploadBatchDone = 0
+        uploadBatchTotal = 0
+        uploadBatchOk = 0
+      }
+    }
+    val nm = finished?.fileName ?: "payload"
+    addLog(
+      if (ok) "BLE Sync [$done/$total]: $nm confirmed ✓"
+      else "ERR BLE Sync [$done/$total]: $nm failed${if (reason.isNotEmpty()) " ($reason)" else ""}"
+    )
+    if (hasMore) {
+      _state.update {
+        it.copy(
+          transfer = it.transfer.copy(
+            statusText = "Synced $done/$total ($nm ${if (ok) "✓" else "ERR"}); next..."
+          )
+        )
+      }
+      // Short settle gap so HUD finishes toast/FS housekeeping before next file
+      mainHandler.postDelayed({ startNextQueuedUpload() }, 180L)
+    } else {
+      _state.update {
+        it.copy(
+          transfer = it.transfer.copy(
+            statusText = if (total > 1) {
+              if (okCnt == total) "HUD synced all $okCnt/$total files ✓"
+              else "HUD synced $okCnt/$total files (some failed)"
+            } else {
+              if (ok) "HUD sync confirmed ✓" else "HUD sync failed"
+            }
+          )
+        )
+      }
+    }
+  }
+
+  private fun onUploadAckTimeout() {
+    if (activeUpload != null) {
+      finishActiveUpload(ok = false, reason = "ACK timeout")
+    }
+  }
+
+  private fun clearUploadQueue(reason: String = "") {
+    mainHandler.removeCallbacks(uploadAckTimeoutRunnable)
+    val hadAny: Boolean
+    synchronized(uploadQueueLock) {
+      hadAny = activeUpload != null || pendingUploads.isNotEmpty()
+      activeUpload = null
+      waitingMtuForUpload = false
+      pendingUploads.clear()
+      uploadBatchDone = 0
+      uploadBatchTotal = 0
+      uploadBatchOk = 0
+    }
+    if (hadAny && reason.isNotEmpty()) {
+      addLog("BLE Sync cleared: $reason")
+    }
   }
 
   fun listLocalDownloadedFiles(): List<String> {
@@ -785,7 +959,7 @@ class HudBleClient(context: Context) {
   private fun checkHeartbeat() {
     if (_state.value.linkState != BleLinkState.LINKED) return
     val nowMs = SystemClock.elapsedRealtime()
-    val hbTimeoutMs = if (_state.value.transfer.downloading) 12_000L else HEARTBEAT_TIMEOUT_MS
+    val hbTimeoutMs = if (_state.value.transfer.downloading || activeUpload != null) 12_000L else HEARTBEAT_TIMEOUT_MS
     if (isHeartbeatExpired(lastRxElapsedMs, nowMs, hbTimeoutMs)) {
       handleUnexpectedLinkLoss("Out of range (no telemetry >${hbTimeoutMs / 1000}s)")
       return
@@ -918,6 +1092,7 @@ class HudBleClient(context: Context) {
     mainHandler.removeCallbacks(xferWatchdogRunnable)
     mainHandler.removeCallbacks(heartbeatRunnable)
     mainHandler.removeCallbacks(discoverServicesRunnable)
+    clearUploadQueue()
     connectingFromSavedMac = false
     connectingMac = ""
     cueSubscribed = false
@@ -1242,6 +1417,15 @@ class HudBleClient(context: Context) {
         mainHandler.removeCallbacks(opTimeoutRunnable)
         drainGattOps()
       }
+      if (waitingMtuForUpload) {
+        waitingMtuForUpload = false
+        val cur = synchronized(uploadQueueLock) { activeUpload }
+        val idxShown = synchronized(uploadQueueLock) { uploadBatchDone + 1 }
+        val totalShown = synchronized(uploadQueueLock) { maxOf(idxShown, uploadBatchTotal) }
+        if (cur != null) {
+          mainHandler.post { transmitActiveUploadPackets(cur, idxShown, totalShown) }
+        }
+      }
     }
 
     override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
@@ -1429,14 +1613,7 @@ class HudBleClient(context: Context) {
 
   private fun handleIncomingDataPacket(pkt: HudDataPacket) {
     if (pkt is HudDataPacket.PutResult) {
-      addLog(if (pkt.ok) "HUD confirmed sync ✓" else "ERR: HUD rejected sync payload")
-      _state.update {
-        it.copy(
-          transfer = it.transfer.copy(
-            statusText = if (pkt.ok) "HUD sync confirmed ✓" else "HUD sync failed"
-          )
-        )
-      }
+      finishActiveUpload(ok = pkt.ok, reason = if (pkt.ok) "" else "HUD rejected payload")
       return
     }
     if (!_state.value.transfer.downloading) return

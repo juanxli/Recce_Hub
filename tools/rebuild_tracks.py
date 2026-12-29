@@ -37,6 +37,13 @@ CLUB_CIRCUITS = {
     "es_kotarr.json", "es_calafat.json", "es_guadix.json", "es_albacete.json",
     "es_cartagena.json", "es_navarra.json", "es_jarama.json", "es_valencia.json",
     "es_castelloli.json", "es_monteblanco.json",
+    "es_tordesillas_full.json", "es_tordesillas_full_rev.json",
+    "es_tordesillas_rental.json", "es_tordesillas_rental_rev.json",
+    "es_tordesillas_club.json", "es_tordesillas_mini.json",
+    "es_fk1_full.json", "es_fk1_full_rev.json",
+    "es_fk1_gp.json", "es_fk1_gp_rev.json",
+    "es_fk1_south.json", "es_fk1_fast.json",
+    "es_fk1_short.json", "es_fk1_kart.json",
 }
 
 EXPLICIT_RELATIONS = {
@@ -850,15 +857,21 @@ def sync_viewer_and_sim(built_tracks):
             lite = {
                 "id": src["id"],
                 "name": src["name"],
+            }
+            if src.get("group"):
+                lite["group"] = src["group"]
+            if src.get("layout"):
+                lite["layout"] = src["layout"]
+            lite.update({
                 "series": src["series"],
                 "length_km": src["length_km"],
                 "target_lap_sec": src["target_lap_sec"],
                 "sf": src["sf"],
                 "sectors": src["sectors"],
-            }
+            })
             lines[idx] = f"{indent}{json.dumps(lite, separators=(',', ':'), ensure_ascii=False)}{comma}\n"
             updated += 1
-    assert updated == len(built_tracks), f"Expected 64 updated lines in recce-module.html, got {updated}"
+    assert updated == len(built_tracks), f"Expected {len(built_tracks)} updated lines in recce-module.html, got {updated}"
     with open(SIM_HTML, "w", encoding="utf-8") as f:
         f.writelines(lines)
     print(f"Synced {SIM_HTML} ({updated} tracks updated)")
@@ -1007,6 +1020,12 @@ def main():
         new_obj = {
             "id": orig["id"],
             "name": orig["name"],
+        }
+        if orig.get("group"):
+            new_obj["group"] = orig["group"]
+        if orig.get("layout"):
+            new_obj["layout"] = orig["layout"]
+        new_obj.update({
             "series": orig["series"],
             "length_km": final_len_km,
             "target_lap_sec": orig["target_lap_sec"],
@@ -1015,9 +1034,11 @@ def main():
             "sf": sf_obj,
             "sectors": sectors_out,
             "path": path_edges,
-        }
+        })
         if pit_info:
             new_obj["pit_speed_kph"] = pit_info["pit_speed_kph"]
+            if orig.get("pit_width_m"):
+                new_obj["pit_width_m"] = orig["pit_width_m"]
             new_obj["pit_in"] = pit_info["pit_in"]
             new_obj["pit_out"] = pit_info["pit_out"]
             new_obj["pit_path"] = pit_info["pit_path"]

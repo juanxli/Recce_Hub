@@ -86,10 +86,12 @@ public:
         Serial.println("[USB-MSC] RECCE_HUD FAT16 USB drive queued for background build");
     }
 
-    void requestRefresh(bool remountPulse = false) {
+    void requestRefresh(bool remountPulse = false, uint32_t delayMs = 0) {
         if (remountPulse) {
             pendingRemountPulse_ = true;
         }
+        refreshReqMs_ = millis();
+        refreshDelayMs_ = delayMs;
         pendingRefresh_ = true;
     }
 
@@ -103,9 +105,13 @@ public:
         if (!diskBuf_) return;
         if (pendingRefresh_) {
             if (isBusyDriving()) return;
+            if (refreshDelayMs_ > 0 && (millis() - refreshReqMs_) < refreshDelayMs_) {
+                return;
+            }
             bool pulse = pendingRemountPulse_;
             pendingRefresh_ = false;
             pendingRemountPulse_ = false;
+            refreshDelayMs_ = 0;
             rebuildFromLittleFs(pulse);
             return;
         }
@@ -317,6 +323,8 @@ private:
     uint16_t exportedFileCount_ = 0;
     uint32_t usedBytes_ = 0;
     volatile bool pendingRefresh_ = false;
+    volatile uint32_t refreshReqMs_ = 0;
+    volatile uint32_t refreshDelayMs_ = 0;
     volatile bool hostWriteDirty_ = false;
     volatile uint32_t lastHostWriteMs_ = 0;
     bool formatted_ = false;

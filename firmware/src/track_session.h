@@ -139,6 +139,7 @@ static inline bool hudLittleFsWriteAtomicLocked(const char *destPath,
     }
     return false;
   }
+  hudUpdateFsUsageCacheFromBytes(LittleFS.totalBytes(), LittleFS.usedBytes());
   return true;
 }
 
@@ -294,6 +295,8 @@ static constexpr uint8_t TRACK_CAT_CUSTOM = (1U << 4);
 struct TrackGateSpec {
   char id[20] = "FREE";
   char name[24] = "FREE TRACK";
+  char group[24] = "";
+  char layout[20] = "";
   float lengthKm = 2.50f;
   float offTrackM = 14.0f; // Legacy off-track radius from centerline (m)
   float defaultHalfWidthM =
@@ -319,11 +322,24 @@ struct TrackListEntry {
   char path[48] = "";
   char id[20] = "";
   char name[24] = "";
+  char group[24] = "";
+  char layout[20] = "";
   float lengthKm = 0.0f;
   uint8_t sectorCount = 0;
   uint8_t seriesMask = 0;
   bool isCustom = false;
   bool isStage = false;
+};
+
+struct TrackBrowserItem {
+  bool isGroup = false;
+  int16_t trackIdx = -1;
+  char groupName[24] = "";
+  uint8_t layoutCount = 0;
+  uint8_t seriesMask = 0;
+  float minLenKm = 0.0f;
+  float maxLenKm = 0.0f;
+  bool hasActiveTrack = false;
 };
 
 struct TrackShapePt {
@@ -791,6 +807,154 @@ public:
     return filteredTrackIndex(6, posInFilter);
   }
 
+  uint8_t groupedBrowserCount(uint8_t filterIdx) const {
+    uint8_t cnt = 0;
+    if (lockTracks()) {
+      if (tracks_) {
+        for (uint8_t i = 0; i < trackCount_; i++) {
+          const TrackListEntry &e = tracks_[i];
+          if (!trackMatchesFilter(e, filterIdx))
+            continue;
+          if (e.group[0] != '\0') {
+            bool seenEarlier = false;
+            uint8_t grpTotal = 0;
+            for (uint8_t j = 0; j < trackCount_; j++) {
+              if (!trackMatchesFilter(tracks_[j], filterIdx))
+                continue;
+              if (strcasecmp(tracks_[j].group, e.group) == 0) {
+                if (j < i)
+                  seenEarlier = true;
+                grpTotal++;
+              }
+            }
+            if (grpTotal >= 2 && seenEarlier)
+              continue;
+          }
+          cnt++;
+        }
+      }
+      unlockTracks();
+    }
+    return cnt;
+  }
+
+  bool groupedBrowserItem(uint8_t filterIdx, uint8_t posInBrowser,
+                          const char *activeTrackId,
+                          TrackBrowserItem &out) const {
+    out = {};
+    bool found = false;
+    if (lockTracks()) {
+      if (tracks_) {
+        uint8_t curPos = 0;
+        for (uint8_t i = 0; i < trackCount_; i++) {
+          const TrackListEntry &e = tracks_[i];
+          if (!trackMatchesFilter(e, filterIdx))
+            continue;
+          uint8_t grpTotal = 0;
+          bool seenEarlier = false;
+          if (e.group[0] != '\0') {
+            for (uint8_t j = 0; j < trackCount_; j++) {
+              if (!trackMatchesFilter(tracks_[j], filterIdx))
+                continue;
+              if (strcasecmp(tracks_[j].group, e.group) == 0) {
+                if (j < i)
+                  seenEarlier = true;
+                grpTotal++;
+              }
+            }
+            if (grpTotal >= 2 && seenEarlier)
+              continue;
+          }
+          if (curPos == posInBrowser) {
+            if (grpTotal >= 2) {
+              out.isGroup = true;
+              out.trackIdx = (int16_t)i;
+              strlcpy(out.groupName, e.group, sizeof(out.groupName));
+              out.layoutCount = grpTotal;
+              out.minLenKm = e.lengthKm;
+              out.maxLenKm = e.lengthKm;
+              out.seriesMask = e.seriesMask;
+              out.hasActiveTrack = false;
+              for (uint8_t j = 0; j < trackCount_; j++) {
+                if (!trackMatchesFilter(tracks_[j], filterIdx))
+                  continue;
+                if (strcasecmp(tracks_[j].group, e.group) == 0) {
+                  if (tracks_[j].lengthKm < out.minLenKm)
+                    out.minLenKm = tracks_[j].lengthKm;
+                  if (tracks_[j].lengthKm > out.maxLenKm)
+                    out.maxLenKm = tracks_[j].lengthKm;
+                  out.seriesMask |= tracks_[j].seriesMask;
+                  if (activeTrackId && activeTrackId[0] &&
+                      strcmp(tracks_[j].id, activeTrackId) == 0) {
+                    out.hasActiveTrack = true;
+                  }
+                }
+              }
+            } else {
+              out.isGroup = false;
+              out.trackIdx = (int16_t)i;
+              out.layoutCount = 1;
+              out.seriesMask = e.seriesMask;
+              out.minLenKm = e.lengthKm;
+              out.maxLenKm = e.lengthKm;
+              out.hasActiveTrack = (activeTrackId && activeTrackId[0] &&
+                                    strcmp(e.id, activeTrackId) == 0);
+            }
+            found = true;
+            break;
+          }
+          curPos++;
+        }
+      }
+      unlockTracks();
+    }
+    return found;
+  }
+
+  uint8_t groupLayoutCount(uint8_t filterIdx, const char *groupName) const {
+    if (!groupName || !groupName[0])
+      return 0;
+    uint8_t cnt = 0;
+    if (lockTracks()) {
+      if (tracks_) {
+        for (uint8_t i = 0; i < trackCount_; i++) {
+          if (trackMatchesFilter(tracks_[i], filterIdx) &&
+              tracks_[i].group[0] != '\0' &&
+              strcasecmp(tracks_[i].group, groupName) == 0) {
+            cnt++;
+          }
+        }
+      }
+      unlockTracks();
+    }
+    return cnt;
+  }
+
+  int16_t groupLayoutTrackIndex(uint8_t filterIdx, const char *groupName,
+                                uint8_t posInGroup) const {
+    if (!groupName || !groupName[0])
+      return -1;
+    int16_t res = -1;
+    if (lockTracks()) {
+      if (tracks_) {
+        uint8_t cur = 0;
+        for (uint8_t i = 0; i < trackCount_; i++) {
+          if (trackMatchesFilter(tracks_[i], filterIdx) &&
+              tracks_[i].group[0] != '\0' &&
+              strcasecmp(tracks_[i].group, groupName) == 0) {
+            if (cur == posInGroup) {
+              res = (int16_t)i;
+              break;
+            }
+            cur++;
+          }
+        }
+      }
+      unlockTracks();
+    }
+    return res;
+  }
+
   bool hasStageById(const char *stageId) const {
     if (!stageId || !stageId[0])
       return false;
@@ -874,10 +1038,14 @@ public:
 
   int16_t findNearestTrackIndex(double lat, double lon, float maxDistKm,
                                 float &outDistKm, char *outName,
-                                size_t outNameSz) const {
+                                size_t outNameSz, char *outId = nullptr,
+                                size_t outIdSz = 0,
+                                bool onlyCircuits = false) const {
     outDistKm = 999999.0f;
     if (outName && outNameSz > 0)
       outName[0] = '\0';
+    if (outId && outIdSz > 0)
+      outId[0] = '\0';
     if (hud_pure::isNullIslandCoord(lat, lon))
       return -1;
     int16_t bestIdx = -1;
@@ -892,6 +1060,8 @@ public:
         for (uint8_t i = 0; i < n; i++) {
           const TrackGateSpec &spec = cachedTracks_[i];
           if (!spec.name[0] || !spec.sf.valid)
+            continue;
+          if (onlyCircuits && spec.isStage)
             continue;
           if (strcmp(spec.id, "FREE") == 0 ||
               strcmp(spec.id, curTrack_.id) == 0) {
@@ -909,6 +1079,9 @@ public:
             bestIdx = (int16_t)i;
             if (outName && outNameSz > 0) {
               strlcpy(outName, spec.name, outNameSz);
+            }
+            if (outId && outIdSz > 0) {
+              strlcpy(outId, spec.id, outIdSz);
             }
           }
         }
@@ -1137,10 +1310,10 @@ public:
         strlcpy(trkId, "CUST_MAP", sizeof(trkId));
       }
     }
-    char lowSlug[24] = "";
+    char lowSlug[32] = "";
     const char *src = (fileName && fileName[0]) ? fileName : trkId;
     size_t j = 0;
-    for (size_t i = 0; src[i] && j < 20 && j + 1 < sizeof(lowSlug); i++) {
+    for (size_t i = 0; src[i] && j < 28 && j + 1 < sizeof(lowSlug); i++) {
       char c = (char)tolower((unsigned char)src[i]);
       if (c == '.')
         break;
@@ -1150,7 +1323,7 @@ public:
     lowSlug[j] = '\0';
     if (!lowSlug[0])
       strlcpy(lowSlug, "cust_map", sizeof(lowSlug));
-    char path[48];
+    char path[64];
     snprintf(path, sizeof(path), "/tracks/%s.json", lowSlug);
 
     if (!xSdMutex)
@@ -1176,6 +1349,21 @@ public:
       LittleFS.remove(path);
       xSemaphoreGive(xSdMutex);
       return false;
+    }
+    // Remove any older file in /tracks/ that carries the same track ID under a different filename
+    if (importedSpec.id[0] && lockTracks(100)) {
+      char stalePath[48] = "";
+      for (uint8_t i = 0; i < trackCount_; i++) {
+        if (strcasecmp(tracks_[i].id, importedSpec.id) == 0 &&
+            strcasecmp(tracks_[i].path, path) != 0) {
+          strlcpy(stalePath, tracks_[i].path, sizeof(stalePath));
+          break;
+        }
+      }
+      unlockTracks();
+      if (stalePath[0] && LittleFS.exists(stalePath)) {
+        LittleFS.remove(stalePath);
+      }
     }
     scanTracksLocked();
     ensureCachedTrackPool();
@@ -1572,6 +1760,70 @@ public:
     return true;
   }
 
+  bool captureCustomStartFinishFromBle(double lat, double lon, float headingDeg,
+                                       float halfWidthM, bool hasHeading,
+                                       bool separated, double finLat,
+                                       double finLon, bool hasFin) {
+    if (!isfinite(lat) || !isfinite(lon) || lat < -90.0 || lat > 90.0 ||
+        lon < -180.0 || lon > 180.0 || hud_pure::isNullIslandCoord(lat, lon)) {
+      return false;
+    }
+    const float hw = constrain(isfinite(halfWidthM) ? halfWidthM : 14.0f, 4.0f,
+                               30.0f);
+    const float hdg = isfinite(headingDeg) ? headingDeg : 0.0f;
+    const bool useSepFin =
+        separated && hasFin && isfinite(finLat) && isfinite(finLon) &&
+        finLat >= -90.0 && finLat <= 90.0 && finLon >= -180.0 &&
+        finLon <= 180.0 && !hud_pure::isNullIslandCoord(finLat, finLon);
+
+    TrackGateSpec spec = {};
+    snprintf(spec.id, sizeof(spec.id), "CUSTOM_SF");
+    snprintf(spec.name, sizeof(spec.name),
+             useSepFin ? "CUSTOM STAGE" : "CUSTOM S/F");
+    spec.lengthKm = 2.50f;
+    spec.isStage = useSepFin;
+    spec.sf = hud_pure::makePerpGateFromPoint(lat, lon, hdg, hw);
+    spec.sf.hasHeading = hasHeading;
+    if (useSepFin) {
+      spec.fin = hud_pure::makePerpGateFromPoint(finLat, finLon, hdg, hw);
+      spec.fin.hasHeading = false;
+    }
+    spec.sectorCount = 0;
+    spec.validGpsSectorCount = 0;
+    spec.customCaptured = true;
+    setActiveTrack(spec);
+    clearActiveTrackShape(spec.id);
+
+    if (lockTracks(50)) {
+      pendingCustomTrack_ = spec;
+      customTrackSaveDirty_ = true;
+      unlockTracks();
+    }
+
+    withDataLockSafe([&]() {
+      if (strcmp(S.activeTrackId, spec.id) != 0) {
+        resetSessionOverallBestsLocked(S);
+      }
+      applyTrackSpecToStateLocked(spec, S);
+      S.stageIdx = 0;
+      S.freeStageType = useSepFin ? TYPE_RALLY : TYPE_TRACK;
+      S.customGateValid[0] = true;
+      S.customLat[0] = lat;
+      S.customLon[0] = lon;
+      S.freeGateSeparated = useSepFin;
+      if (useSepFin) {
+        S.customFinValid[0] = true;
+        S.customFinLat[0] = finLat;
+        S.customFinLon[0] = finLon;
+      } else {
+        S.customFinValid[0] = false;
+      }
+      S.gpsGatePassed = false;
+      saveNvsDirty_.store(true, std::memory_order_release);
+    });
+    return true;
+  }
+
   bool resetCustomSfToFreeLocked(HUDState &hs) {
     const TrackGateSpec cur = getActiveTrack();
     if (strcmp(cur.id, "CUSTOM_SF") != 0 &&
@@ -1669,6 +1921,40 @@ public:
     return pushed;
   }
 
+  // Reassign queued laps (in RAM ring and /queue/pending_laps.jsonl) from
+  // one friend to another (single lap if matchLapNum > 0, else all matching
+  // fromTag + matchStintNum if > 0). Safe to call from UI thread!
+  void requestReassignPendingLaps(const char *fromTag, uint16_t matchLapNum,
+                                  float matchLapSec, const char *toName,
+                                  const char *toTag) {
+    if (!fromTag || !fromTag[0] || !toName || !toTag || !toTag[0])
+      return;
+    // Update any not-yet-flushed laps in the RAM ring immediately
+    portENTER_CRITICAL(&ringMux_);
+    for (uint8_t k = 0; k < ringCount_ && k < LAP_RING_CAP; k++) {
+      CompletedLapSummary &r = ring_[(ringHead_ + k) % LAP_RING_CAP];
+      if (strcmp(r.driverTag, fromTag) != 0)
+        continue;
+      if (matchLapNum > 0 && r.lapNum != matchLapNum)
+        continue;
+      if (matchLapSec > 0.1f && fabsf(r.lapSec - matchLapSec) > 0.05f)
+        continue;
+      strlcpy(r.driverName, toName, sizeof(r.driverName));
+      strlcpy(r.driverTag, toTag, sizeof(r.driverTag));
+    }
+    portEXIT_CRITICAL(&ringMux_);
+
+    if (lockTracks(30)) {
+      strlcpy(reassignFromTag_, fromTag, sizeof(reassignFromTag_));
+      strlcpy(reassignToName_, toName, sizeof(reassignToName_));
+      strlcpy(reassignToTag_, toTag, sizeof(reassignToTag_));
+      reassignMatchLapNum_ = matchLapNum;
+      reassignMatchLapSec_ = matchLapSec;
+      reassignLapsDirty_.store(true, std::memory_order_release);
+      unlockTracks();
+    }
+  }
+
   // Called from sensorTelemetryTask OUTSIDE xDataMutex, OR from
   // flushSyncBeforeSleep().
   void resetFsWriteBackoff() {
@@ -1733,10 +2019,14 @@ public:
     bool wantSaveTrackRef =
         saveTrackRefDirty_.load(std::memory_order_acquire) &&
         (!busyDriving || forceNow);
+    bool wantReassignLaps =
+        reassignLapsDirty_.load(std::memory_order_acquire) &&
+        (!busyDriving || forceNow);
 
     const bool wantAnyWrite =
         allowFsWrites && (hasLaps || hasStages || wantDriversJson ||
-                          needCustomTrack || wantSaveTrackRef);
+                          needCustomTrack || wantSaveTrackRef ||
+                          wantReassignLaps);
     if (!wantAnyWrite && !needDeleteTrack && !wantRefreshTracks &&
         !wantRefreshStats && !wantSelectTrack && !wantLoadTrackRef &&
         !forceNow) {
@@ -1954,7 +2244,28 @@ public:
       }
     }
 
-    // 3b. Deferred persisted reference lap load/save (never writes while
+    // 3b. Deferred pending_laps.jsonl driver reassignment (atomic rewrite)
+    if (allowFsWrites && !fsWriteHalted_ && (!busyDriving || forceNow) &&
+        reassignLapsDirty_.exchange(false, std::memory_order_acq_rel)) {
+      char rFrom[4] = "", rToName[16] = "", rToTag[4] = "";
+      uint16_t rLapNum = 0;
+      float rLapSec = 0.0f;
+      if (lockTracks(30)) {
+        strlcpy(rFrom, reassignFromTag_, sizeof(rFrom));
+        strlcpy(rToName, reassignToName_, sizeof(rToName));
+        strlcpy(rToTag, reassignToTag_, sizeof(rToTag));
+        rLapNum = reassignMatchLapNum_;
+        rLapSec = reassignMatchLapSec_;
+        unlockTracks();
+      }
+      if (rFrom[0] && rToTag[0]) {
+        reassignPendingLapsJsonlLocked(rFrom, rLapNum, rLapSec, rToName,
+                                       rToTag);
+      }
+      feedWdtIfSubscribed();
+    }
+
+    // 3c. Deferred persisted reference lap load/save (never writes while
     // actively driving unless forceNow before sleep)
     bool reloadedTrackRef = false;
     if (loadTrackRefDirty_.exchange(false, std::memory_order_acq_rel)) {
@@ -2257,6 +2568,12 @@ private:
   bool persistedRefRevDir_ = false;
   char pendingRefLoadTrackId_[20] = "";
   bool pendingRefLoadRevDir_ = false;
+  char reassignFromTag_[4] = "";
+  char reassignToName_[16] = "";
+  char reassignToTag_[4] = "";
+  uint16_t reassignMatchLapNum_ = 0;
+  float reassignMatchLapSec_ = 0.0f;
+  std::atomic<bool> reassignLapsDirty_{false};
   SemaphoreHandle_t shapeMutex_ = nullptr;
   mutable SemaphoreHandle_t trackMutex_ = nullptr;
 
@@ -2911,6 +3228,10 @@ private:
           decodeStr(val, vLen, spec.id, sizeof(spec.id));
         } else if (keyEq("name", 4)) {
           decodeStr(val, vLen, spec.name, sizeof(spec.name));
+        } else if (keyEq("group", 5)) {
+          decodeStr(val, vLen, spec.group, sizeof(spec.group));
+        } else if (keyEq("layout", 6)) {
+          decodeStr(val, vLen, spec.layout, sizeof(spec.layout));
         } else if (keyEq("length_km", 9)) {
           double lenKm = 0.0;
           if (decodeNum(val, vLen, lenKm) && lenKm > 0.05)
@@ -3406,6 +3727,8 @@ private:
               snprintf(e.path, sizeof(e.path), "%s", fullPath);
               snprintf(e.id, sizeof(e.id), "%s", fsParseSpec_.id);
               snprintf(e.name, sizeof(e.name), "%s", fsParseSpec_.name);
+              snprintf(e.group, sizeof(e.group), "%s", fsParseSpec_.group);
+              snprintf(e.layout, sizeof(e.layout), "%s", fsParseSpec_.layout);
               e.lengthKm = fsParseSpec_.lengthKm;
               e.sectorCount = fsParseSpec_.sectorCount;
               e.seriesMask = fsParseSpec_.seriesMask;
@@ -3640,6 +3963,76 @@ private:
         20U);
   }
 
+  static bool reassignPendingLapsJsonlLocked(const char *fromTag,
+                                             uint16_t matchLapNum,
+                                             float matchLapSec,
+                                             const char *toName,
+                                             const char *toTag) {
+    if (!LittleFS.exists("/queue/pending_laps.jsonl"))
+      return true;
+    File in = LittleFS.open("/queue/pending_laps.jsonl", "r");
+    if (!in)
+      return false;
+    char toNameEsc[32], toTagEsc[12];
+    hud_pure::jsonEscapeCopy(toName, toNameEsc, sizeof(toNameEsc));
+    hud_pure::jsonEscapeCopy(toTag, toTagEsc, sizeof(toTagEsc));
+    char tagNeedle[28];
+    snprintf(tagNeedle, sizeof(tagNeedle), "\"driver_tag\":\"%s\"", fromTag);
+
+    bool ok = hudLittleFsWriteAtomicLocked(
+        "/queue/pending_laps.jsonl",
+        [&](File &out) -> bool {
+          char line[512];
+          while (in.available()) {
+            hudLittleFsFeedWdtSafe();
+            size_t len = in.readBytesUntil('\n', line, sizeof(line) - 1U);
+            line[len] = '\0';
+            while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ')) {
+              line[--len] = '\0';
+            }
+            if (len == 0)
+              continue;
+            bool match = (strstr(line, tagNeedle) != nullptr);
+            if (match && matchLapNum > 0) {
+              char lapNeedle[24];
+              snprintf(lapNeedle, sizeof(lapNeedle), "\"lap\":%u,",
+                       (unsigned)matchLapNum);
+              if (!strstr(line, lapNeedle))
+                match = false;
+            }
+            if (match && matchLapSec > 0.1f) {
+              const char *lsPos = strstr(line, "\"lap_sec\":");
+              if (lsPos) {
+                float v = strtof(lsPos + 10, nullptr);
+                if (fabsf(v - matchLapSec) > 0.05f)
+                  match = false;
+              }
+            }
+            if (match) {
+              const char *drvKey = strstr(line, "\"driver\":\"");
+              const char *stintKey =
+                  drvKey ? strstr(drvKey, ",\"stint\":") : nullptr;
+              if (drvKey && stintKey) {
+                out.write((const uint8_t *)line, (size_t)(drvKey - line));
+                out.printf("\"driver\":\"%s\",\"driver_tag\":\"%s\"%s\n",
+                           toNameEsc, toTagEsc, stintKey);
+                if (out.getWriteError())
+                  return false;
+                continue;
+              }
+            }
+            out.print(line);
+            out.print('\n');
+            if (out.getWriteError())
+              return false;
+          }
+          return true;
+        },
+        1U);
+    in.close();
+    return ok;
+  }
+
   static bool appendLapsToQueueLocked(const CompletedLapSummary *laps,
                                       uint8_t count) {
     hudLittleFsFeedWdtSafe();
@@ -3658,13 +4051,14 @@ private:
     for (uint8_t i = 0; i < count; i++) {
       const CompletedLapSummary &l = laps[i];
       char tsEsc[36], dtEsc[16], trkEsc[40], sesEsc[36], drvEsc[32], tagEsc[12],
-          lapFmt[20];
+          syncEsc[20], lapFmt[20];
       hud_pure::jsonEscapeCopy(l.timestamp, tsEsc, sizeof(tsEsc));
       hud_pure::jsonEscapeCopy(l.dateStr, dtEsc, sizeof(dtEsc));
       hud_pure::jsonEscapeCopy(l.trackName, trkEsc, sizeof(trkEsc));
       hud_pure::jsonEscapeCopy(l.sessionId, sesEsc, sizeof(sesEsc));
       hud_pure::jsonEscapeCopy(l.driverName, drvEsc, sizeof(drvEsc));
       hud_pure::jsonEscapeCopy(l.driverTag, tagEsc, sizeof(tagEsc));
+      hud_pure::jsonEscapeCopy(l.syncCode, syncEsc, sizeof(syncEsc));
       hud_pure::formatLapTimeMs(l.lapSec, lapFmt, sizeof(lapFmt));
 
       float apexClean =
@@ -3677,12 +4071,12 @@ private:
           "\"s1\":%.3f,\"s2\":%.3f,\"s3\":%.3f,"
           "\"top_speed\":%.1f,\"min_apex\":%.1f,\"max_rpm\":%u,"
           "\"max_lat_g\":%.2f,\"max_lon_g\":%.2f,\"valid\":\"%s\",\"hdop\":%."
-          "2f}\n",
+          "2f,\"sync_code\":\"%s\"}\n",
           tsEsc, dtEsc, trkEsc, sesEsc, drvEsc, tagEsc, (unsigned)l.stintNum,
           (unsigned)l.lapNum, (double)l.lapSec, lapFmt, (double)l.sec[0],
           (double)l.sec[1], (double)l.sec[2], (double)l.topSpeedKph,
           (double)apexClean, (unsigned)l.maxRpm, (double)l.maxLatG,
-          (double)l.maxLonG, lapFlagName(l.flag), (double)l.avgHdop);
+          (double)l.maxLonG, lapFlagName(l.flag), (double)l.avgHdop, syncEsc);
       if (n <= 0 || f.getWriteError()) {
         allOk = false;
         break;
@@ -3694,6 +4088,9 @@ private:
     f.close();
     if (!allOk) {
       hudLittleFsRaiseStorageFullWarn();
+    } else {
+      hudUpdateFsUsageCacheFromBytes(LittleFS.totalBytes(),
+                                     LittleFS.usedBytes());
     }
     return allOk;
   }

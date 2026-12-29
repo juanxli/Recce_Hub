@@ -18,6 +18,7 @@ class CamBleEngine;
 bool hudImportDriversJsonFromBle(const char *json, size_t len);
 bool hudImportCustomTrackJsonFromBle(const char *fileName, const char *json,
                                      size_t len);
+bool hudImportStartFinishGateFromBle(const char *json, size_t len);
 void hudFlushTelemetryLogNow();
 
 // ============================================================================
@@ -1149,7 +1150,7 @@ private:
   };
   static constexpr uint8_t MAX_BLE_FILES = 24;
   static constexpr uint8_t DATA_CMD_CAP = 8;
-  static constexpr uint8_t PUT_RING_CAP = 16;
+  static constexpr uint8_t PUT_RING_CAP = 32;
   struct PutPkt {
     uint8_t op;
     uint16_t len;
@@ -1286,10 +1287,21 @@ private:
         putLen_ = 0;
         putExpectedLen_ = 0;
         putOverflow_.store(false, std::memory_order_release);
+        hudSetTransferUiProgress(
+            XFER_UI_BLE_RX, putName_, 0U, 0U, false,
+            putKind_ == 1 ? "BLE DRIVERS"
+                          : (putKind_ == 3 ? "BLE S/F GATE" : "BLE TRACK"));
       } else if (pkt.op == 0x11 && pkt.len > 0) {
         if (putBuf_ && putLen_ + pkt.len <= 32768U) {
           memcpy(putBuf_ + putLen_, pkt.data, pkt.len);
           putLen_ += pkt.len;
+          static uint32_t s_lastPutUiMs = 0;
+          const uint32_t nowUi = millis();
+          if ((nowUi - s_lastPutUiMs) >= 100UL) {
+            s_lastPutUiMs = nowUi;
+            hudSetTransferUiProgress(XFER_UI_BLE_RX, putName_,
+                                     (uint32_t)putLen_, 0U, false, nullptr);
+          }
         } else {
           putOverflow_.store(true, std::memory_order_release);
         }
@@ -1300,6 +1312,10 @@ private:
                               : 0U;
         const bool hadOverflow =
             putOverflow_.exchange(false, std::memory_order_acq_rel);
+        hudSetTransferUiProgress(
+            XFER_UI_BLE_RX, putName_, (uint32_t)putLen_,
+            putExpectedLen_ > 0 ? (uint32_t)putExpectedLen_ : (uint32_t)putLen_,
+            true, "SAVING TO FLASH...");
         bool ok = false;
         if (!hadOverflow && putBuf_ && putLen_ > 2 && putLen_ <= 32768U &&
             (putExpectedLen_ == 0 || putLen_ == (size_t)putExpectedLen_)) {
@@ -1309,13 +1325,24 @@ private:
             ok = hudImportDriversJsonFromBle(jsonStr, putLen_);
           } else if (putKind_ == 2) {
             ok = hudImportCustomTrackJsonFromBle(putName_, jsonStr, putLen_);
+          } else if (putKind_ == 3) {
+            ok = hudImportStartFinishGateFromBle(jsonStr, putLen_);
           }
         }
         putLen_ = 0;
+        hudFinishTransferUi(
+            ok,
+            ok ? (putKind_ == 1 ? "DRIVERS SAVED"
+                                : (putKind_ == 3 ? "S/F GATE SAVED"
+                                                 : "TRACK SAVED"))
+               : (hadOverflow ? "BLE BUFFER FULL" : "IMPORT ERROR"),
+            850UL);
         uint8_t resPkt[2] = {0x06, (uint8_t)(ok ? 1 : 0)};
         sendDataReliable(resPkt, sizeof(resPkt));
         if (ok) {
-          showHudToast(putKind_ == 1 ? "DRIVERS SYNCED" : "TRACK SYNCED",
+          showHudToast(putKind_ == 1 ? "DRIVERS SYNCED"
+                                     : (putKind_ == 3 ? "S/F GATE SYNCED"
+                                                      : "TRACK SYNCED"),
                        COLOR_EMERALD, 1100);
         }
       }
@@ -1658,6 +1685,9 @@ private:
       }
 
       bool aborted = false;
+      uint32_t lastGetUiMs = 0;
+      hudSetTransferUiProgress(XFER_UI_BLE_TX, e.exportName, offset, e.size,
+                               false, "SENDING TO PHONE");
       while (offset < e.size &&
              !xferCancelReq_.load(std::memory_order_acquire) &&
              (connHandle_.load(std::memory_order_acquire) != 0xFFFF ||
@@ -1716,6 +1746,14 @@ private:
           seq++;
           offset += (uint32_t)chunkLen;
           pos += chunkLen;
+          {
+            const uint32_t nowUi = millis();
+            if ((nowUi - lastGetUiMs) >= 120UL || offset >= e.size) {
+              lastGetUiMs = nowUi;
+              hudSetTransferUiProgress(XFER_UI_BLE_TX, e.exportName, offset,
+                                       e.size, false, "SENDING TO PHONE");
+            }
+          }
 
           if (needWindowAck) {
             uint32_t waitStart = millis();
@@ -1765,6 +1803,7 @@ private:
       if (aborted || xferCancelReq_.load(std::memory_order_acquire) ||
           (connHandle_.load(std::memory_order_acquire) == 0xFFFF &&
            !coord.hasPhoneDataSub())) {
+        hudFinishTransferUi(false, "BLE TRANSFER STOPPED", 600UL);
         if (connHandle_.load(std::memory_order_acquire) != 0xFFFF ||
             coord.hasPhoneDataSub()) {
           uint8_t errPkt[3] = {0x05, e.id, 3};
@@ -1772,6 +1811,7 @@ private:
         }
         return;
       }
+      hudFinishTransferUi(true, "SENT TO PHONE", 600UL);
       uint8_t eofPkt[8] = {0x04,
                            e.id,
                            (uint8_t)(offset & 0xFFU),

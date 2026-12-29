@@ -123,6 +123,9 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
   fun uploadCustomTrackToHud(fileName: String, json: String) =
     withClient { it.uploadJsonToHud(2, fileName, json) }
 
+  fun uploadStartFinishToHud(json: String) =
+    withClient { it.uploadJsonToHud(3, "SF_GATE.JSN", json) }
+
   fun refreshLocalDownloads() = withClient { it.listLocalDownloadedFiles() }
 
   fun clearLocalDownloads() = withClient { it.clearLocalDownloads() }

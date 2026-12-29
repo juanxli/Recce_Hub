@@ -102,6 +102,7 @@ fun TrackModePane(
   onDownloadHudData: () -> Unit,
   onUploadDrivers: (String) -> Unit,
   onUploadCustomTrack: (String, String) -> Unit,
+  onUploadStartFinish: (String) -> Unit = {},
   onSendCmd: (Int, Int) -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -115,11 +116,13 @@ fun TrackModePane(
   var subTab by remember { mutableIntStateOf(0) } // 0=MAP, 1=ALL TRACKS, 2=DRIVERS
   var seriesFilter by remember { mutableStateOf("ALL") }
   var searchQuery by remember { mutableStateOf("") }
+  var expandedGroups by remember { mutableStateOf<Set<String>>(emptySet()) }
   var reverseDir by remember { mutableStateOf(false) }
   var placeMode by remember { mutableStateOf("") } // "", "SF", "S1", "S2", "S3", "FIN", "PIT_IN", "PIT_OUT", "PATH", "PIT_PATH"
   var selectedGateKey by remember { mutableStateOf("SF") }
   var showEdges by remember { mutableStateOf(true) }
   var showPit by remember { mutableStateOf(true) }
+  var autoSyncGroup by remember { mutableStateOf(true) }
   var strictMarginM by remember { mutableDoubleStateOf(1.5) }
   var showCreateDialog by remember { mutableStateOf(false) }
   var createStageDefault by remember { mutableStateOf(false) }
@@ -260,7 +263,15 @@ fun TrackModePane(
   }
 
   fun ensureEditableCustomTrack(cur: TrackDefinition): TrackDefinition {
-    return if (cur.isCustom) cur else cur.copy(
+    if (cur.isCustom) return cur
+    // Preserve exact id/name/group/layout for grouped circuits so edits override cleanly without duplicating variants
+    if (cur.group.isNotBlank()) {
+      return cur.copy(
+        series = (cur.series + "CUSTOM").distinct(),
+        isCustom = true,
+      )
+    }
+    return cur.copy(
       id = "CUST_${cur.id}".take(18),
       name = "${cur.name} EDIT".take(22),
       series = (cur.series + "CUSTOM").distinct(),
@@ -277,7 +288,10 @@ fun TrackModePane(
       updatedRaw.isStage,
     )
     val finalTrk = if (km > 0.0) updatedRaw.copy(lengthKm = km) else updatedRaw
-    val next = if (original.isCustom) {
+    val next = if (autoSyncGroup && finalTrk.group.isNotBlank()) {
+      val (propagated, _) = TrackRepository.applyEditsToGroup(finalTrk, tracks)
+      propagated
+    } else if (original.isCustom || tracks.any { it.id == finalTrk.id }) {
       tracks.map { if (it.id == finalTrk.id) finalTrk else it }
     } else {
       listOf(finalTrk) + tracks
@@ -431,6 +445,45 @@ fun TrackModePane(
       return TrackRepository.computeBearingDeg(from.lat, from.lon, to.lat, to.lon)
     }
     return gate.heading
+  }
+
+  fun uploadStartFinishGateToHud(trk: TrackDefinition) {
+    val sf = trk.sf
+    if (sf == null) {
+      statusBanner = "Tap DROP S/F and tap the map first to place Start/Finish"
+      return
+    }
+    if (!linked) {
+      statusBanner = "Connect HUD via BLE to upload Start/Finish gate"
+      return
+    }
+    val fin = trk.fin
+    val sep = (fin != null && trk.isStage)
+    val hdg = TrackRepository.normalizeHeadingDeg(if (reverseDir) sf.heading + 180.0 else sf.heading)
+    val hw = sf.halfWidthM.coerceIn(4.0, 30.0)
+    val json = buildString {
+      append(
+        String.format(
+          Locale.US,
+          """{"lat":%.7f,"lon":%.7f,"hdg":%.1f,"hw":%.1f,"sep":%s""",
+          sf.lat,
+          sf.lon,
+          hdg,
+          hw,
+          if (sep) "true" else "false",
+        )
+      )
+      if (sep && fin != null) {
+        append(String.format(Locale.US, ""","finLat":%.7f,"finLon":%.7f""", fin.lat, fin.lon))
+      }
+      append("}")
+    }
+    onUploadStartFinish(json)
+    statusBanner = if (sep) {
+      "Uploaded START + FINISH gates to HUD ✓"
+    } else {
+      String.format(Locale.US, "Uploaded S/F gate (%.0f°, %.0fm) to HUD ✓", hdg, hw * 2.0)
+    }
   }
 
   val mapBridge = remember(selectedTrackId, tracks) {
@@ -697,6 +750,99 @@ fun TrackModePane(
                 }
               }
 
+              // Quick Layout Switcher when selected track belongs to a multi-layout Track Group
+              val curGrp = selectedTrack?.group.orEmpty()
+              val siblingLayouts = remember(tracks, curGrp) {
+                if (curGrp.isBlank()) emptyList()
+                else tracks.filter { it.group.equals(curGrp, ignoreCase = true) }
+              }
+              if (siblingLayouts.size >= 2) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = "${curGrp}:",
+                    color = HudAmber,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                  )
+                  siblingLayouts.forEach { lay ->
+                    val actLay = lay.id == selectedTrackId
+                    SmallChip(
+                      text = lay.layout.ifBlank { lay.name },
+                      bg = if (actLay) Color(0xFF052E23) else HudPanelAlt,
+                      fg = if (actLay) HudEmerald else HudText,
+                      onClick = {
+                        selectedTrackId = lay.id
+                        placeMode = ""
+                      },
+                    )
+                  }
+                }
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  SmallChip(
+                    text = if (autoSyncGroup) "⚡ GROUP SYNC: ON" else "GROUP SYNC: OFF",
+                    bg = if (autoSyncGroup) Color(0xFF052E23) else HudPanelAlt,
+                    fg = if (autoSyncGroup) HudEmerald else HudMuted,
+                    onClick = {
+                      autoSyncGroup = !autoSyncGroup
+                      statusBanner = if (autoSyncGroup) {
+                        "Edits auto-apply to all ${siblingLayouts.size} layouts of $curGrp"
+                      } else {
+                        "Editing single layout only"
+                      }
+                    },
+                  )
+                  SmallChip(
+                    text = "APPLY TO ALL (${siblingLayouts.size})",
+                    bg = Color(0xFF3B2604),
+                    fg = HudAmber,
+                    onClick = {
+                      val cur = selectedTrack ?: return@SmallChip
+                      val editable = ensureEditableCustomTrack(cur)
+                      val (propagated, cnt) = TrackRepository.applyEditsToGroup(editable, tracks)
+                      tracks = propagated
+                      TrackRepository.saveCustomTracks(context, propagated)
+                      statusBanner = "Propagated edits to $cnt sibling layout(s) in $curGrp ✓"
+                    },
+                  )
+                  SmallChip(
+                    text = "⬆ SYNC GROUP (${siblingLayouts.size})",
+                    bg = Color(0xFF082F49),
+                    fg = HudCyan,
+                    onClick = {
+                      val cur = selectedTrack ?: return@SmallChip
+                      val editable = ensureEditableCustomTrack(cur)
+                      val (propagated, _) = TrackRepository.applyEditsToGroup(editable, tracks)
+                      tracks = propagated
+                      TrackRepository.saveCustomTracks(context, propagated)
+                      val grpTracks = propagated.filter { it.group.equals(curGrp, ignoreCase = true) }
+                      if (linked) {
+                        grpTracks.forEach { t ->
+                          onUploadCustomTrack(
+                            TrackRepository.firmwareFileNameFor(t),
+                            TrackRepository.toFirmwareCustomJson(t),
+                          )
+                        }
+                        statusBanner = "Pushing all ${grpTracks.size} layouts of $curGrp to HUD..."
+                      } else {
+                        statusBanner = "Saved all ${grpTracks.size} layouts locally; connect HUD to sync"
+                      }
+                    },
+                  )
+                }
+              }
+
               // Quick row: Driver pill + Go to Phone + Go to HUD + Change Track
               Row(
                 modifier = Modifier
@@ -924,6 +1070,19 @@ fun TrackModePane(
                 },
               )
             }
+            SmallChip(
+              text = "⬆ UPLOAD S/F",
+              bg = if (linked) Color(0xFF052E23) else HudPanelAlt,
+              fg = if (linked) HudEmerald else HudMuted,
+              onClick = {
+                val trk = selectedTrack
+                if (trk != null) {
+                  uploadStartFinishGateToHud(trk)
+                } else {
+                  statusBanner = "Select or create a track and drop S/F first"
+                }
+              },
+            )
             if (selectedTrack?.isCustom == true) {
               SmallChip(
                 text = "⬆ SYNC HUD",
@@ -931,7 +1090,10 @@ fun TrackModePane(
                 fg = HudCyan,
                 onClick = {
                   val trk = selectedTrack
-                  onUploadCustomTrack("${trk.id.lowercase(Locale.US)}.json", TrackRepository.toFirmwareCustomJson(trk))
+                  onUploadCustomTrack(
+                    TrackRepository.firmwareFileNameFor(trk),
+                    TrackRepository.toFirmwareCustomJson(trk),
+                  )
                   statusBanner = if (linked) "Pushed ${trk.name} to HUD" else "Saved locally; connect HUD to sync"
                 },
               )
@@ -1119,6 +1281,32 @@ fun TrackModePane(
                         inactiveTrackColor = HudBorder,
                       ),
                     )
+                    if (selectedGateKey == "SF" || selectedGateKey == "FIN") {
+                      Button(
+                        onClick = { uploadStartFinishGateToHud(trk) },
+                        enabled = linked,
+                        colors = ButtonDefaults.buttonColors(
+                          containerColor = Color(0xFF052E23),
+                          contentColor = HudEmerald,
+                          disabledContainerColor = HudPanelAlt,
+                          disabledContentColor = HudMuted,
+                        ),
+                        border = BorderStroke(1.dp, if (linked) HudEmerald else HudBorder),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                      ) {
+                        Text(
+                          text = if (trk.isStage && trk.fin != null) {
+                            "⬆ UPLOAD START & FINISH TO HUD"
+                          } else {
+                            "⬆ UPLOAD START/FINISH LINE TO HUD"
+                          },
+                          fontSize = 11.5.sp,
+                          fontWeight = FontWeight.ExtraBold,
+                        )
+                      }
+                    }
                   }
                 }
                 if (trk.sf == null && trk.sectors.isEmpty() && trk.fin == null) {
@@ -1191,7 +1379,7 @@ fun TrackModePane(
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
                   Text("Pit Speed:", color = HudMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                  listOf(40, 50, 60, 80).forEach { spd ->
+                  listOf(30, 40, 50, 60, 80).forEach { spd ->
                     val selSpd = trk.pitSpeedKph == spd
                     SmallChip(
                       text = "$spd kph",
@@ -1288,9 +1476,38 @@ fun TrackModePane(
                 "CUSTOM" -> t.isCustom || t.series.any { it.equals("CUSTOM", ignoreCase = true) }
                 else -> t.series.any { it.equals(seriesFilter, ignoreCase = true) }
               }
-              val qOk = q.isEmpty() || t.name.lowercase(Locale.US).contains(q) || t.id.lowercase(Locale.US).contains(q)
+              val qOk = q.isEmpty() ||
+                t.name.lowercase(Locale.US).contains(q) ||
+                t.id.lowercase(Locale.US).contains(q) ||
+                t.group.lowercase(Locale.US).contains(q) ||
+                t.layout.lowercase(Locale.US).contains(q)
               catOk && qOk
             }
+          }
+
+          // Group multi-layout venues into collapsible Track Group entries
+          val browserRows = remember(filtered) {
+            val groupCounts = HashMap<String, Int>()
+            filtered.forEach { t ->
+              if (t.group.isNotBlank()) {
+                val k = t.group.uppercase(Locale.US)
+                groupCounts[k] = (groupCounts[k] ?: 0) + 1
+              }
+            }
+            val emittedGroups = HashSet<String>()
+            val out = ArrayList<Pair<String?, List<TrackDefinition>>>()
+            for (t in filtered) {
+              val gk = t.group.uppercase(Locale.US)
+              if (t.group.isNotBlank() && (groupCounts[gk] ?: 0) >= 2) {
+                if (emittedGroups.add(gk)) {
+                  val members = filtered.filter { it.group.equals(t.group, ignoreCase = true) }
+                  out.add(t.group to members)
+                }
+              } else {
+                out.add(null to listOf(t))
+              }
+            }
+            out
           }
 
           Column(
@@ -1300,61 +1517,187 @@ fun TrackModePane(
               .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(6.dp),
           ) {
-            filtered.forEach { trk ->
-              val isSel = trk.id == selectedTrackId
-              Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = if (isSel) Color(0xFF052E23) else HudPanel,
-                border = BorderStroke(1.dp, if (isSel) HudEmerald else HudBorder),
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .clickable {
-                    selectedTrackId = trk.id
-                    placeMode = ""
-                    subTab = 0
-                  },
-              ) {
-                Row(
-                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                  horizontalArrangement = Arrangement.SpaceBetween,
-                  verticalAlignment = Alignment.CenterVertically,
+            browserRows.forEach { (grpName, members) ->
+              if (grpName != null) {
+                val grpKey = grpName.uppercase(Locale.US)
+                val hasActive = members.any { it.id == selectedTrackId }
+                val isExp = expandedGroups.contains(grpKey) || searchQuery.isNotBlank() || hasActive
+                val minKm = members.minOf { it.lengthKm }
+                val maxKm = members.maxOf { it.lengthKm }
+                Surface(
+                  shape = RoundedCornerShape(10.dp),
+                  color = if (hasActive) Color(0xFF052E23) else HudPanel,
+                  border = BorderStroke(1.dp, if (hasActive) HudEmerald else HudAmber.copy(alpha = 0.7f)),
+                  modifier = Modifier.fillMaxWidth(),
                 ) {
-                  Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                      text = trk.name,
-                      color = if (isSel) HudEmerald else HudText,
-                      fontWeight = FontWeight.Bold,
-                      fontSize = 14.sp,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                    )
-                    val kind = if (trk.isStage) "STAGE" else "CIRCUIT"
-                    val info = String.format(
-                      Locale.US,
-                      "%s · %.2f km · %d sec%s",
-                      kind,
-                      trk.lengthKm,
-                      trk.sectors.size,
-                      if (trk.targetLapSec > 0.5) " · Ref ${formatLapTime(trk.targetLapSec)}" else "",
-                    )
-                    Text(text = info, color = HudMuted, fontSize = 11.5.sp)
+                  Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                          expandedGroups = if (expandedGroups.contains(grpKey)) {
+                            expandedGroups - grpKey
+                          } else {
+                            expandedGroups + grpKey
+                          }
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                      horizontalArrangement = Arrangement.SpaceBetween,
+                      verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                      Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                          text = (if (isExp) "▾ " else "▸ ") + grpName,
+                          color = if (hasActive) HudEmerald else HudText,
+                          fontWeight = FontWeight.ExtraBold,
+                          fontSize = 14.sp,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                        val lenSpan = if (kotlin.math.abs(maxKm - minKm) >= 0.02) {
+                          String.format(Locale.US, "%.2f–%.2f km", minKm, maxKm)
+                        } else {
+                          String.format(Locale.US, "%.2f km", maxKm)
+                        }
+                        Text(
+                          text = "TRACK GROUP · ${members.size} layouts · $lenSpan",
+                          color = HudMuted,
+                          fontSize = 11.5.sp,
+                        )
+                      }
+                      Spacer(Modifier.width(8.dp))
+                      Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xFF3B2604),
+                        border = BorderStroke(1.dp, HudAmber),
+                      ) {
+                        Text(
+                          text = "${members.size} LAYOUTS",
+                          color = HudAmber,
+                          fontSize = 10.5.sp,
+                          fontWeight = FontWeight.ExtraBold,
+                          modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        )
+                      }
+                    }
+                    if (isExp) {
+                      Column(
+                        modifier = Modifier
+                          .fillMaxWidth()
+                          .padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                      ) {
+                        members.forEach { trk ->
+                          val isSel = trk.id == selectedTrackId
+                          Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (isSel) Color(0xFF064E3B) else HudPanelAlt,
+                            border = BorderStroke(1.dp, if (isSel) HudEmerald else HudBorder),
+                            modifier = Modifier
+                              .fillMaxWidth()
+                              .clickable {
+                                selectedTrackId = trk.id
+                                placeMode = ""
+                                subTab = 0
+                              },
+                          ) {
+                            Row(
+                              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                              horizontalArrangement = Arrangement.SpaceBetween,
+                              verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                              Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                  text = trk.layout.ifBlank { trk.name },
+                                  color = if (isSel) HudEmerald else HudText,
+                                  fontWeight = FontWeight.Bold,
+                                  fontSize = 13.sp,
+                                  maxLines = 1,
+                                  overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                  text = String.format(
+                                    Locale.US,
+                                    "%.3f km · %d sec%s",
+                                    trk.lengthKm,
+                                    trk.sectors.size,
+                                    if (trk.targetLapSec > 0.5) " · Ref ${formatLapTime(trk.targetLapSec)}" else "",
+                                  ),
+                                  color = HudMuted,
+                                  fontSize = 11.sp,
+                                )
+                              }
+                              val isRev = trk.layout.contains("REV", ignoreCase = true)
+                              Text(
+                                text = if (isRev) "CCW" else "CW",
+                                color = if (isRev) HudPurple else HudCyan,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                              )
+                            }
+                          }
+                        }
+                      }
+                    }
                   }
-                  Spacer(Modifier.width(8.dp))
-                  Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = HudPanelAlt,
-                    border = BorderStroke(
-                      1.dp,
-                      if (trk.isStage) HudAmber else if (trk.isCustom) HudPurple else HudCyan.copy(alpha = 0.6f),
-                    ),
+                }
+              } else {
+                val trk = members.first()
+                val isSel = trk.id == selectedTrackId
+                Surface(
+                  shape = RoundedCornerShape(10.dp),
+                  color = if (isSel) Color(0xFF052E23) else HudPanel,
+                  border = BorderStroke(1.dp, if (isSel) HudEmerald else HudBorder),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                      selectedTrackId = trk.id
+                      placeMode = ""
+                      subTab = 0
+                    },
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                   ) {
-                    Text(
-                      text = trk.series.firstOrNull() ?: if (trk.isStage) "STAGE" else "TRACK",
-                      color = if (trk.isStage) HudAmber else if (trk.isCustom) HudPurple else HudCyan,
-                      fontSize = 10.5.sp,
-                      fontWeight = FontWeight.Bold,
-                      modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                      Text(
+                        text = trk.name,
+                        color = if (isSel) HudEmerald else HudText,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                      val kind = if (trk.isStage) "STAGE" else "CIRCUIT"
+                      val info = String.format(
+                        Locale.US,
+                        "%s · %.2f km · %d sec%s",
+                        kind,
+                        trk.lengthKm,
+                        trk.sectors.size,
+                        if (trk.targetLapSec > 0.5) " · Ref ${formatLapTime(trk.targetLapSec)}" else "",
+                      )
+                      Text(text = info, color = HudMuted, fontSize = 11.5.sp)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                      shape = RoundedCornerShape(999.dp),
+                      color = HudPanelAlt,
+                      border = BorderStroke(
+                        1.dp,
+                        if (trk.isStage) HudAmber else if (trk.isCustom) HudPurple else HudCyan.copy(alpha = 0.6f),
+                      ),
+                    ) {
+                      Text(
+                        text = trk.series.firstOrNull() ?: if (trk.isStage) "STAGE" else "TRACK",
+                        color = if (trk.isStage) HudAmber else if (trk.isCustom) HudPurple else HudCyan,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                      )
+                    }
                   }
                 }
               }

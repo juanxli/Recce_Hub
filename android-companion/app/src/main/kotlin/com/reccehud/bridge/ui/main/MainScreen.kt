@@ -162,6 +162,7 @@ fun MainScreen(
     readDownloadedTextFile = { name -> viewModel.readDownloadedTextFile(name) },
     onUploadDrivers = { json -> viewModel.uploadDriversToHud(json) },
     onUploadCustomTrack = { name, json -> viewModel.uploadCustomTrackToHud(name, json) },
+    onUploadStartFinish = { json -> viewModel.uploadStartFinishToHud(json) },
     readDownloadedFilesJson = { viewModel.readDownloadedFilesBase64Json() },
   )
 }
@@ -192,6 +193,7 @@ internal fun HudCompanionContent(
   readDownloadedTextFile: (String) -> String? = { null },
   onUploadDrivers: (String) -> Unit = {},
   onUploadCustomTrack: (String, String) -> Unit = { _, _ -> },
+  onUploadStartFinish: (String) -> Unit = {},
   readDownloadedFilesJson: () -> String = { "[]" },
 ) {
   val linked = state.linkState == BleLinkState.LINKED
@@ -297,6 +299,7 @@ internal fun HudCompanionContent(
         onDownloadHudData = onDownloadHudData,
         onUploadDrivers = onUploadDrivers,
         onUploadCustomTrack = onUploadCustomTrack,
+        onUploadStartFinish = onUploadStartFinish,
         onSendCmd = onSendCmd,
         modifier = Modifier
           .weight(1f)
@@ -1024,7 +1027,7 @@ private fun AnalyzerWebViewPane(
       @JavascriptInterface
       fun uploadTrackToHud(fileName: String, json: String): Boolean {
         if (!isLinkedState.value) return false
-        val safeName = fileName.trim().ifEmpty { "custom_track.json" }.take(28)
+        val safeName = fileName.trim().ifEmpty { "custom_track.json" }.take(31)
         val payloadBytes = json.toByteArray(Charsets.UTF_8)
         if (payloadBytes.isEmpty() || payloadBytes.size > 32768) return false
         mainHandler.post { uploadTrackCb.value(safeName, json) }

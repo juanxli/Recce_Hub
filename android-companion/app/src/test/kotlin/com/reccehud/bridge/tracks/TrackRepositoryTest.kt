@@ -213,4 +213,90 @@ class TrackRepositoryTest {
     assertTrue(fwJson.contains("\"pit_in\":"))
     assertTrue(fwJson.contains(",5.5,5.5]"))
   }
+
+  @Test
+  fun trackGroup_parsesAndPropagatesEditsAcrossReverseAndShortcutVariants() {
+    val fullPath = listOf(
+      41.508000 to -4.979000,
+      41.509000 to -4.979000,
+      41.509000 to -4.978000,
+      41.508000 to -4.978000,
+    )
+    val full = TrackDefinition(
+      id = "ES_TORD_FULL",
+      name = "TORDESILLAS FULL",
+      group = "KARTING TORDESILLAS",
+      layout = "FULL",
+      series = listOf("SPAIN"),
+      widthM = 8.4,
+      offTrackM = 5.7,
+      sf = TrackGatePoint(41.508000, -4.979000, 0.0, 12.0),
+      path = fullPath,
+      pathWidths = listOf(4.6 to 3.8, 4.4 to 4.0, 4.2 to 4.2, 4.5 to 3.9),
+      pitSpeedKph = 30,
+      pitWidthM = 4.2,
+      pitIn = TrackGatePoint(41.507800, -4.979150, 0.0, 6.0),
+      pitOut = TrackGatePoint(41.508400, -4.979150, 0.0, 6.0),
+      pitPath = listOf(41.507800 to -4.979150, 41.508400 to -4.979150),
+      isCustom = true,
+    )
+    val fullRev = TrackDefinition(
+      id = "ES_TORD_FULL_REV",
+      name = "TORDESILLAS FULL REV",
+      group = "KARTING TORDESILLAS",
+      layout = "FULL REV",
+      series = listOf("SPAIN"),
+      widthM = 7.6,
+      sf = TrackGatePoint(41.508000, -4.979000, 180.0, 12.0),
+      path = fullPath.reversed(),
+      pathWidths = List(4) { 3.8 to 3.8 },
+    )
+    val mini = TrackDefinition(
+      id = "ES_TORD_MINI",
+      name = "TORDESILLAS MINI",
+      group = "KARTING TORDESILLAS",
+      layout = "MINI",
+      series = listOf("SPAIN"),
+      widthM = 7.6,
+      sf = TrackGatePoint(41.508000, -4.979000, 0.0, 12.0),
+      path = listOf(
+        41.508000 to -4.979000,
+        41.509000 to -4.979000,
+        41.508500 to -4.978500, // shortcut-only point (~45m from outer edge)
+        41.508000 to -4.978000,
+      ),
+      pathWidths = List(4) { 3.8 to 3.8 },
+    )
+
+    val (updated, cnt) = TrackRepository.applyEditsToGroup(full, listOf(full, fullRev, mini))
+    assertEquals(2, cnt)
+
+    val revOut = updated.first { it.id == "ES_TORD_FULL_REV" }
+    assertTrue(revOut.isCustom)
+    assertEquals(180.0, revOut.sf!!.heading, 0.1)
+    assertEquals(30, revOut.pitSpeedKph)
+    assertEquals(4.2, revOut.pitWidthM, 0.05)
+    assertEquals(41.508400, revOut.pitIn!!.lat, 1e-6)
+    assertEquals(180.0, revOut.pitIn!!.heading, 0.1)
+    assertEquals(41.507800, revOut.pitOut!!.lat, 1e-6)
+    // Reversed layout swaps wL and wR on the S/F vertex (4.6, 3.8 -> 3.8, 4.6)
+    assertEquals(3.8, revOut.pathWidths[0].first, 0.1)
+    assertEquals(4.6, revOut.pathWidths[0].second, 0.1)
+
+    val miniOut = updated.first { it.id == "ES_TORD_MINI" }
+    assertTrue(miniOut.isCustom)
+    assertEquals(4.6, miniOut.pathWidths[0].first, 0.1)
+    assertEquals(3.8, miniOut.pathWidths[0].second, 0.1)
+    // Shortcut vertex stays at its shortcut location and inherits average half-width (4.2m)
+    assertEquals(41.508500, miniOut.path[2].first, 1e-5)
+    assertEquals(-4.978500, miniOut.path[2].second, 1e-5)
+    assertEquals(4.2, miniOut.pathWidths[2].first, 0.1)
+
+    // Group & layout round-trip + 6-decimal firmware JSON + clean filename mapping
+    val fwJson = TrackRepository.toFirmwareCustomJson(revOut)
+    assertTrue(fwJson.contains("\"group\":\"KARTING TORDESILLAS\""))
+    assertTrue(fwJson.contains("\"layout\":\"FULL REV\""))
+    assertTrue(fwJson.contains("41.508000"))
+    assertEquals("es_tord_full_rev.json", TrackRepository.firmwareFileNameFor(revOut))
+  }
 }
