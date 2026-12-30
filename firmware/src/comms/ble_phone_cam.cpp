@@ -4345,3 +4345,8 @@ void CamBleEngine::taskLoop() {
         vTaskDelay(pdMS_TO_TICKS(25));
     }
   }
+
+// Out-of-line definition for cross-TU linkage
+void hudNotifyCamEvent(HudCamEvent evt) {
+  CamBleEngine::instance().pushHudEvent(evt);
+}

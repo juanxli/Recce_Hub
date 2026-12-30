@@ -627,6 +627,4 @@ inline void hudNotifyPhoneCue(uint8_t cmdType, uint8_t cueId, uint8_t flags,
   PhoneBridgeEngine::instance().sendCuePacket(cmdType, cueId, flags, extra);
 }
 
-inline void hudNotifyCamEvent(HudCamEvent evt) {
-  CamBleEngine::instance().pushHudEvent(evt);
-}
+void hudNotifyCamEvent(HudCamEvent evt);

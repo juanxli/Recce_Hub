@@ -25,7 +25,7 @@
 
 #include "core/panic_rtc.h"
 
-static std::atomic<bool> s_fwUpdateRebootReq{false};
+std::atomic<bool> s_fwUpdateRebootReq{false};
 
 #if !ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
 #include <esp32-hal-tinyusb.h>

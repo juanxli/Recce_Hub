@@ -18,6 +18,7 @@
 #include "../hud_i18n.h"
 #include "../hud_fonts.h"
 #include "../audio_engine.h"
+#include "track_session.h"
 // clang-format on
 
 #ifndef HUD_SEVERE_ALERT_DECLARED
@@ -508,13 +509,9 @@ private:
   uint32_t nextLogSeq();
 };
 
-inline void hudStartTelemetryLog() {
-  TelemetryLogger::instance().requestStartNewFile(S.stageIdx);
-}
+void hudStartTelemetryLog();
 
-inline void hudStopTelemetryLog() {
-  TelemetryLogger::instance().requestCloseFile();
-}
+void hudStopTelemetryLog();
 
 inline void hudDiscardTelemetryLog() {
   TelemetryLogger::instance().requestDiscardFile();

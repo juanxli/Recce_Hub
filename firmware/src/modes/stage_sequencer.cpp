@@ -373,10 +373,7 @@ void renderChargeLedRingFrame(uint8_t pct, bool isFull,
 // touching AMOLED or CST226SE.
 // Returns: 0 = completed/unplugged, 1 = BTN2 pressed (hand over to boot hold),
 //          2 = Touch pressed (hand over to boot hold).
-static uint8_t playOffChargingLedAnim(uint8_t pct, bool isFull, uint32_t durMs,
-                                      bool allowWakeBreak,
-                                      bool ledBusAlreadyReady,
-                                      bool pollVbusDrop) {
+uint8_t playOffChargingLedAnim(uint8_t pct, bool isFull, uint32_t durMs, bool allowWakeBreak, bool ledBusAlreadyReady, bool pollVbusDrop) {
   initGamma22Lut();
   if (!ledBusAlreadyReady) {
     pinMode(PIN_5V_EN, OUTPUT);

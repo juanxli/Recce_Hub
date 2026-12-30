@@ -5958,3 +5958,13 @@ uint32_t TelemetryLogger::nextLogSeq() {
     }
     return seq;
   }
+
+// Out-of-line definition for cross-TU linkage
+void hudStartTelemetryLog() {
+  TelemetryLogger::instance().requestStartNewFile(S.stageIdx);
+}
+
+// Out-of-line definition for cross-TU linkage
+void hudStopTelemetryLog() {
+  TelemetryLogger::instance().requestCloseFile();
+}
