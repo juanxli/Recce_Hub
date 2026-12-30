@@ -42,6 +42,9 @@ import androidx.compose.ui.unit.sp
 import com.reccehud.bridge.ble.BleLinkState
 import com.reccehud.bridge.ble.HudBridgeUiState
 import com.reccehud.bridge.protocol.GnssSatBarInfo
+import com.reccehud.bridge.ui.components.ActionButton
+import com.reccehud.bridge.ui.components.HudCard
+import com.reccehud.bridge.ui.components.StatusPill
 import com.reccehud.bridge.ui.theme.HudAmber
 import com.reccehud.bridge.ui.theme.HudBg
 import com.reccehud.bridge.ui.theme.HudBorder
