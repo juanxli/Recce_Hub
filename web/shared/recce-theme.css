@@ -1,0 +1,56 @@
+/* RECCE-HUD Unified AMOLED Motorsport Theme Palette
+ * Single source of truth for web tools, aligned with firmware/src/ui/theme_palette.h
+ * and Android Companion AMOLED cockpit tokens.
+ */
+:root {
+  /* Core AMOLED motorsport palette (1:1 with firmware PAL_*) */
+  --recce-amoled-bg: #000000;
+  --recce-amoled-surface: #1A1D24;
+  --recce-amoled-border: #2B2F36;
+  --recce-amoled-green: #00E676;
+  --recce-amoled-purple: #D500F9;
+  --recce-amoled-red: #FF1744;
+  --recce-amoled-amber: #FFB300;
+  --recce-amoled-cyan: #00E5FF;
+  --recce-amoled-primary: #FFFFFF;
+  --recce-amoled-muted: #6E7681;
+
+  /* Default dark web cockpit tokens */
+  --bg: #070b14;
+  --surface: #0e1625;
+  --surface-alt: #131e32;
+  --border: #1e2d4a;
+  --text: #e2e8f0;
+  --muted: #8494ad;
+  --accent: #38bdf8;
+  --emerald: #10b981;
+  --purple: #c084fc;
+  --amber: #f59e0b;
+  --red: #f43f5e;
+  --cyan: #22d3ee;
+  --rose: #fb7185;
+  --os-grey: #64748b;
+  --lap-blue: #3b82f6;
+  --scrollbar-track: #070b14;
+  --scrollbar-thumb: #243352;
+}
+
+[data-theme="light"] {
+  --bg: #f1f5f9;
+  --surface: #ffffff;
+  --surface-alt: #f8fafc;
+  --border: #cbd5e1;
+  --text: #0f172a;
+  --muted: #475569;
+  --accent: #0284c7;
+  --emerald: #059669;
+  --purple: #9333ea;
+  --amber: #d97706;
+  --red: #e11d48;
+  --cyan: #0891b2;
+  --rose: #e11d48;
+  --os-grey: #64748b;
+  --lap-blue: #2563eb;
+  --scrollbar-track: #e2e8f0;
+  --scrollbar-thumb: #94a3b8;
+}

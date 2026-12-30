@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RECCE HUD — 64-Circuit GPS Gate Map Viewer</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+/*__RECCE_THEME_CSS__*/
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: #09090b;
+      color: #f4f4f5;
+      display: flex;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    #sidebar {
+      width: 360px;
+      background: #111116;
+      border-right: 1px solid #27272a;
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+    }
+
+    #hdr {
+      padding: 14px 16px;
+      border-bottom: 1px solid #27272a;
+    }
+
+    #hdr h1 {
+      font-size: 16px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      color: #34d399;
+    }
+
+    #hdr p {
+      font-size: 12px;
+      color: #a1a1aa;
+      margin-top: 3px;
+    }
+
+    #controls {
+      padding: 10px 12px;
+      border-bottom: 1px solid #27272a;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    #search {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid #3f3f46;
+      background: #09090b;
+      color: #fff;
+      font-size: 13px;
+    }
+
+    #filters {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 4px;
+    }
+
+    .fbtn {
+      padding: 6px 2px;
+      font-size: 10.5px;
+      font-weight: 700;
+      border-radius: 5px;
+      border: 1px solid #3f3f46;
+      background: #18181b;
+      color: #a1a1aa;
+      cursor: pointer;
+    }
+
+    .fbtn.act {
+      background: #064e3b;
+      border-color: #34d399;
+      color: #ecfdf5;
+    }
+
+    #worldBtn {
+      padding: 7px;
+      font-size: 12px;
+      font-weight: 700;
+      border-radius: 6px;
+      border: 1px solid #0891b2;
+      background: #083344;
+      color: #67e8f9;
+      cursor: pointer;
+    }
+
+    #list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .item {
+      padding: 9px 10px;
+      border-radius: 7px;
+      border: 1px solid #27272a;
+      background: #18181b;
+      cursor: pointer;
+      transition: 0.12s;
+    }
+
+    .item:hover {
+      border-color: #52525b;
+      background: #202026;
+    }
+
+    .item.act {
+      border-color: #34d399;
+      background: #052e16;
+    }
+
+    .item-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .item-name {
+      font-size: 13px;
+      font-weight: 700;
+      color: #fff;
+    }
+
+    .item-meta {
+      font-size: 11px;
+      color: #a1a1aa;
+      margin-top: 3px;
+      display: flex;
+      justify-content: space-between;
+    }
+
+    .badge {
+      font-size: 10px;
+      font-weight: 800;
+      padding: 2px 5px;
+      border-radius: 4px;
+      background: #27272a;
+      color: #22d3ee;
+    }
+
+    #mapWrap {
+      flex: 1;
+      position: relative;
+    }
+
+    #map {
+      width: 100%;
+      height: 100%;
+    }
+
+    #infoBox {
+      position: absolute;
+      bottom: 16px;
+      left: 16px;
+      z-index: 1000;
+      background: rgba(9, 9, 11, 0.92);
+      border: 1px solid #3f3f46;
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 12px;
+      max-width: 440px;
+    }
+
+    #infoBox strong {
+      color: #34d399;
+      font-size: 14px;
+    }
+
+    .leg {
+      display: flex;
+      gap: 12px;
+      margin-top: 6px;
+      font-size: 11px;
+      color: #d4d4d8;
+    }
+
+    .dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 2px;
+      margin-right: 4px;
+      vertical-align: -1px;
+    }
+  </style>
+</head>
+
+<body>
+  <div id="sidebar">
+    <div id="hdr">
+      <h1>RECCE HUD · GPS GATE MAP</h1>
+      <p>64 real circuits from <code>firmware/data/tracks/</code></p>
+    </div>
+    <div id="controls">
+      <input id="search" type="text" placeholder="Search circuit (Jarama, Spa, Daytona...)" />
+      <div id="filters"></div>
+      <button id="worldBtn" type="button">Show All 64 Circuits (World View)</button>
+    </div>
+    <div id="list"></div>
+  </div>
+  <div id="mapWrap">
+    <div id="map"></div>
+    <div id="infoBox">
+      <div id="infoText"><strong>Select a circuit</strong> to inspect its exact Start/Finish &amp; Sector GPS beams on
+        satellite imagery.</div>
+      <div class="leg">
+        <span><span class="dot" style="background:#10b981"></span>Start/Finish (32m)</span>
+        <span><span class="dot" style="background:#22d3ee"></span>Sector 1</span>
+        <span><span class="dot" style="background:#fbbf24"></span>Sector 2</span>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+/*__RECCE_SHARED_TRACKS_LOADER_JS__*/
+  </script>
+  <script>
+    const TRACKS = /*__BUILTIN_TRACKS_START__*/[]/*__BUILTIN_TRACKS_END__*/;
+
+    const googleSat = L.tileLayer("https://mt{s}.google.com/vt/lyrs=s&x={x}&y={y}&z={z}", {
+      subdomains: ["0", "1", "2", "3"], maxNativeZoom: 21, maxZoom: 22, attribution: "Google Satellite"
+    });
+    const googleHybrid = L.tileLayer("https://mt{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}", {
+      subdomains: ["0", "1", "2", "3"], maxNativeZoom: 21, maxZoom: 22, attribution: "Google Hybrid"
+    });
+    const pnoaLayer = L.tileLayer.wms("https://www.ign.es/wms-inspire/pnoa-ma", {
+      layers: "OI.OrthoimageCoverage", format: "image/jpeg", transparent: false, maxZoom: 22, attribution: "IGN PNOA"
+    });
+    const satLayer = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
+      maxNativeZoom: 19, maxZoom: 22, attribution: "Esri World Imagery"
+    });
+    const streetLayer = L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
+      subdomains: "abcd", maxZoom: 20, attribution: "Carto Voyager"
+    });
+    const map = L.map("map", { center: [40.5, -3.6], zoom: 5, maxZoom: 22, layers: [googleSat] });
+    L.control.layers({
+      "Satellite HD (Google)": googleSat,
+      "Satellite + Labels": googleHybrid,
+      "Spain PNOA HD (IGN)": pnoaLayer,
+      "Esri Satellite": satLayer,
+      "Street Map (Carto)": streetLayer
+    }).addTo(map);
+
+    const worldGroup = L.layerGroup().addTo(map);
+    const gateGroup = L.layerGroup().addTo(map);
+
+    let activeFilter = "ALL";
+    let activeId = null;
+
+    function destPoint(lat, lon, bearingDeg, distM) {
+      const R = 6371000;
+      const br = bearingDeg * Math.PI / 180;
+      const p1 = lat * Math.PI / 180;
+      const l1 = lon * Math.PI / 180;
+      const dr = distM / R;
+      const p2 = Math.asin(Math.sin(p1) * Math.cos(dr) + Math.cos(p1) * Math.sin(dr) * Math.cos(br));
+      const l2 = l1 + Math.atan2(Math.sin(br) * Math.sin(dr) * Math.cos(p1), Math.cos(dr) - Math.sin(p1) * Math.sin(p2));
+      return [p2 * 180 / Math.PI, l2 * 180 / Math.PI];
+    }
+
+    function buildEdgePolys(pathPts) {
+      const n = pathPts.length;
+      const left = [], right = [];
+      if (n < 3) return { left, right };
+      const refLat = pathPts[0][0], refLon = pathPts[0][1];
+      const cosLat = Math.max(0.1, Math.cos(refLat * Math.PI / 180));
+      const cxy = pathPts.map((p) => [(p[1] - refLon) * 111320 * cosLat, (p[0] - refLat) * 110540]);
+      const lxy = [], rxy = [];
+      for (let i = 0; i < n; i++) {
+        const prev = cxy[(i - 1 + n) % n];
+        const curr = cxy[i];
+        const next = cxy[(i + 1) % n];
+        let ax = curr[0] - prev[0], ay = curr[1] - prev[1];
+        let al = Math.hypot(ax, ay);
+        let bx = next[0] - curr[0], by = next[1] - curr[1];
+        let bl = Math.hypot(bx, by);
+        ax = al > 1e-4 ? ax / al : 0; ay = al > 1e-4 ? ay / al : 0;
+        bx = bl > 1e-4 ? bx / bl : 0; by = bl > 1e-4 ? by / bl : 0;
+        let tx = ax + bx, ty = ay + by;
+        let tl = Math.hypot(tx, ty);
+        if (tl < 1e-4) {
+          tx = bx || ax || 1;
+          ty = by || ay || 0;
+          tl = Math.hypot(tx, ty) || 1;
+        }
+        tx /= tl; ty /= tl;
+        const nxR = ty, nyR = -tx;
+        const wl = Number(pathPts[i][2]) || 6.5;
+        const wr = Number(pathPts[i][3]) || 6.5;
+        lxy.push([curr[0] - nxR * wl, curr[1] - nyR * wl]);
+        rxy.push([curr[0] + nxR * wr, curr[1] + nyR * wr]);
+      }
+      for (const arr of [lxy, rxy]) {
+        for (let pass = 0; pass < 3; pass++) {
+          let changed = false;
+          for (let i = 0; i < n; i++) {
+            const j = (i + 1) % n;
+            const cx = cxy[j][0] - cxy[i][0], cy = cxy[j][1] - cxy[i][1];
+            const ex = arr[j][0] - arr[i][0], ey = arr[j][1] - arr[i][1];
+            if (cx * ex + cy * ey < 0) {
+              const mx = 0.5 * (arr[i][0] + arr[j][0]), my = 0.5 * (arr[i][1] + arr[j][1]);
+              arr[i][0] = mx; arr[i][1] = my;
+              arr[j][0] = mx; arr[j][1] = my;
+              changed = true;
+            }
+          }
+          if (!changed) break;
+        }
+      }
+      for (let i = 0; i < n; i++) {
+        left.push([refLat + lxy[i][1] / 110540, refLon + lxy[i][0] / (111320 * cosLat)]);
+        right.push([refLat + rxy[i][1] / 110540, refLon + rxy[i][0] / (111320 * cosLat)]);
+      }
+      return { left, right };
+    }
+
+    function drawGate(g, color, label) {
+      const hw = g.half_width_m || 16;
+      const hdg = g.heading || 0;
+      const pA = destPoint(g.lat, g.lon, (hdg + 270) % 360, hw);
+      const pB = destPoint(g.lat, g.lon, (hdg + 90) % 360, hw);
+      const pFwd = destPoint(g.lat, g.lon, hdg, 36);
+      L.polyline([pA, pB], { color, weight: 6, opacity: 0.95 }).addTo(gateGroup)
+        .bindPopup("<b>" + label + "</b><br>Lat: " + g.lat.toFixed(6) + "<br>Lon: " + g.lon.toFixed(6) + "<br>Heading: " + hdg.toFixed(1) + "&deg;<br>Width: " + (hw * 2) + "m");
+      L.polyline([[g.lat, g.lon], pFwd], { color, weight: 3, dashArray: "5,5", opacity: 0.9 }).addTo(gateGroup);
+      L.circleMarker([g.lat, g.lon], { radius: 5, color: "#000", fillColor: color, fillOpacity: 1, weight: 1.5 }).addTo(gateGroup)
+        .bindTooltip(label, { permanent: true, direction: "right", offset: [8, 0] });
+    }
+
+    function selectTrack(t) {
+      activeId = t.id;
+      gateGroup.clearLayers();
+      const pts = [[t.sf.lat, t.sf.lon]];
+      if (Array.isArray(t.path) && t.path.length >= 3) {
+        const llPts = t.path.map(p => [p[0], p[1]]);
+        const loopPts = [...llPts, llPts[0]];
+        if (t.path[0].length >= 4) {
+          const edges = buildEdgePolys(t.path);
+          L.polygon([...edges.left, ...edges.right.slice().reverse()], {
+            color: "#0ea5e9", weight: 1.5, opacity: 0.85, fillColor: "#0f172a", fillOpacity: 0.45
+          }).addTo(gateGroup);
+        }
+        L.polyline(loopPts, { color: "#09090b", weight: 5, opacity: 0.75 }).addTo(gateGroup);
+        L.polyline(loopPts, { color: "#38bdf8", weight: 2.5, opacity: 0.95 }).addTo(gateGroup);
+        llPts.forEach(p => pts.push(p));
+      }
+      if (Array.isArray(t.pit_path) && t.pit_path.length >= 2) {
+        L.polyline(t.pit_path, { color: "#f59e0b", weight: 3, dashArray: "6,5", opacity: 0.9 }).addTo(gateGroup);
+      }
+      if (t.pit_in && Math.abs(t.pit_in.lat) > 0.01) {
+        drawGate(t.pit_in, "#f59e0b", "PIT IN");
+      }
+      if (t.pit_out && Math.abs(t.pit_out.lat) > 0.01) {
+        drawGate(t.pit_out, "#2dd4bf", "PIT OUT");
+      }
+      drawGate(t.sf, "#10b981", "S/F · " + t.name);
+      if (Array.isArray(t.sectors)) {
+        t.sectors.forEach((s, idx) => {
+          if (s && (Math.abs(s.lat) > 0.01 || Math.abs(s.lon) > 0.01)) {
+            drawGate(s, idx === 0 ? "#22d3ee" : "#fbbf24", "S" + (idx + 1) + " (" + (s.target_sec || 0) + "s)");
+            pts.push([s.lat, s.lon]);
+          }
+        });
+      }
+      if (pts.length > 1) {
+        map.fitBounds(L.latLngBounds(pts).pad(0.35), { maxZoom: 16 });
+      } else {
+        map.setView([t.sf.lat, t.sf.lon], 16);
+      }
+      const secCnt = Array.isArray(t.sectors) ? t.sectors.length : 0;
+      document.getElementById("infoText").innerHTML =
+        "<strong>" + t.name + "</strong> <span style=\"color:#a1a1aa\">(" + t._file + ")</span><br>" +
+        "Series: <b>" + (t.series || "-") + "</b> · Length: <b>" + Number(t.length_km).toFixed(3) + " km</b> · Sectors: <b>" + secCnt + "</b><br>" +
+        "S/F: <code>" + t.sf.lat.toFixed(6) + ", " + t.sf.lon.toFixed(6) + "</code> · Heading: <b>" + Number(t.sf.heading).toFixed(1) + "&deg;</b>";
+      renderList();
+    }
+
+    TRACKS.forEach((t) => {
+      L.circleMarker([t.sf.lat, t.sf.lon], { radius: 6, color: "#052e16", fillColor: "#34d399", fillOpacity: 0.9, weight: 1.5 })
+        .addTo(worldGroup)
+        .bindTooltip(t.name + " (" + t.series + ")")
+        .on("click", () => selectTrack(t));
+    });
+
+    const FILTER_KEYS = window.RecceTracksLoader.FILTER_KEYS;
+    function matchFilter(t, f) {
+      return window.RecceTracksLoader.matchSeriesFilter(t, f);
+    }
+
+    function renderFilters() {
+      const el = document.getElementById("filters");
+      el.innerHTML = "";
+      FILTER_KEYS.forEach((k) => {
+        const cnt = TRACKS.filter((t) => matchFilter(t, k)).length;
+        const b = document.createElement("button");
+        b.className = "fbtn" + (activeFilter === k ? " act" : "");
+        b.textContent = k + " (" + cnt + ")";
+        b.onclick = () => { activeFilter = k; renderFilters(); renderList(); };
+        el.appendChild(b);
+      });
+    }
+
+    function renderList() {
+      const q = document.getElementById("search").value.trim().toLowerCase();
+      const el = document.getElementById("list");
+      el.innerHTML = "";
+      window.RecceTracksLoader.filterTracks(TRACKS, activeFilter, q)
+        .forEach((t) => {
+          const div = document.createElement("div");
+          div.className = "item" + (t.id === activeId ? " act" : "");
+          const secCnt = Array.isArray(t.sectors) ? t.sectors.length : 0;
+          div.innerHTML = "<div class=\"item-top\"><span class=\"item-name\">" + t.name + "</span><span class=\"badge\">" + (t.series || "").replace(/SPAIN/g, "ESP").replace(/,/g, "·") + "</span></div>" +
+            "<div class=\"item-meta\"><span>" + Number(t.length_km).toFixed(3) + " km · " + secCnt + " GPS sectors</span><span>" + t.sf.lat.toFixed(3) + ", " + t.sf.lon.toFixed(3) + "</span></div>";
+          div.onclick = () => selectTrack(t);
+          el.appendChild(div);
+        });
+    }
+
+    document.getElementById("search").addEventListener("input", renderList);
+    document.getElementById("worldBtn").addEventListener("click", () => {
+      gateGroup.clearLayers();
+      activeId = null;
+      map.setView([36, -10], 3);
+      renderList();
+    });
+
+    renderFilters();
+    renderList();
+    const jarama = TRACKS.find((t) => t.id === "ES_JARAMA");
+    if (jarama) selectTrack(jarama);
+  </script>
+</body>
+
+</html>

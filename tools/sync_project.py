@@ -6,19 +6,16 @@ Syncs:
   1. shared/tracks/*.json -> firmware/data/tracks/*.json
   2. shared/tracks/*.json (excluding free_track.json) ->
        - android-companion/app/src/main/assets/tracks/tracks_index.json
-       - track-map-viewer.html (const TRACKS = [...];)
-       - usb_data_parser.html (/*__BUILTIN_TRACKS_START__*/.../*__BUILTIN_TRACKS_END__*/)
-       - recce-module.html (per-line track metadata entries)
   3. shared/audio/*.wav -> firmware/data/audio/*.wav
                         -> android-companion/app/src/main/assets/audio/*.wav
   4. shared/i18n/*.json -> firmware/data/lang/*.json
-  5. Root web artifacts ->
-       - usb_data_parser.html -> android-companion/app/src/main/assets/analyzer/usb_data_parser.html
-       - stage_planner.html   -> docs/index.html
-       - codriver_soundbank_69.js -> docs/codriver_soundbank_69.js
+  5. web/apps/* + web/shared/* + shared/tracks/* (via tools/build_web.py) ->
+       - dist/web/*.html + dist/web/codriver_soundbank_69.js
+       - android-companion/app/src/main/assets/analyzer/usb_data_parser.html
+       - docs/index.html + docs/codriver_soundbank_69.js
 
 Usage:
-  python tools/sync_project.py          # Apply sync and verify SHA-256 parity
+  python tools/sync_project.py          # Apply sync + web build and verify SHA-256 parity
   python tools/sync_project.py --check  # Dry-run parity check (non-zero exit on drift)
 """
 
@@ -27,14 +24,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
-import re
 import shutil
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import List, Tuple
 
-ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import build_web  # noqa: E402
+
+ROOT = TOOLS_DIR.parent
 
 SHARED_TRACKS = ROOT / "shared" / "tracks"
 SHARED_AUDIO = ROOT / "shared" / "audio"
@@ -48,18 +49,6 @@ ANDROID_TRACKS_INDEX = (
     ROOT / "android-companion" / "app" / "src" / "main" / "assets" / "tracks" / "tracks_index.json"
 )
 ANDROID_AUDIO = ROOT / "android-companion" / "app" / "src" / "main" / "assets" / "audio"
-ANDROID_ANALYZER_HTML = (
-    ROOT / "android-companion" / "app" / "src" / "main" / "assets" / "analyzer" / "usb_data_parser.html"
-)
-
-VIEWER_HTML = ROOT / "track-map-viewer.html"
-USB_PARSER_HTML = ROOT / "usb_data_parser.html"
-SIM_HTML = ROOT / "recce-module.html"
-STAGE_PLANNER_HTML = ROOT / "stage_planner.html"
-SOUNDBANK_JS = ROOT / "codriver_soundbank_69.js"
-
-DOCS_INDEX_HTML = ROOT / "docs" / "index.html"
-DOCS_SOUNDBANK_JS = ROOT / "docs" / "codriver_soundbank_69.js"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -150,11 +139,9 @@ def sync_directory(
     if not check_only:
         dst_dir.mkdir(parents=True, exist_ok=True)
 
-    # Copy/verify all source files
     for name, src_path in src_files.items():
         sync_file_copy(src_path, dst_dir / name, check_only, drifts, updated, verified)
 
-    # Remove stale files matching pattern in dst_dir
     if dst_dir.is_dir():
         for dst_path in sorted(dst_dir.glob(pattern)):
             if dst_path.is_file() and dst_path.name not in src_files:
@@ -165,17 +152,6 @@ def sync_directory(
                     updated.append(f"{rel(dst_path)} (deleted stale)")
 
 
-def load_master_tracks() -> List[Tuple[str, dict]]:
-    tracks: List[Tuple[str, dict]] = []
-    for p in sorted(SHARED_TRACKS.glob("*.json")):
-        if p.name == "free_track.json":
-            continue
-        with p.open("r", encoding="utf-8") as f:
-            obj = json.load(f)
-        tracks.append((p.name, obj))
-    return tracks
-
-
 def build_android_tracks_index(tracks: List[Tuple[str, dict]]) -> bytes:
     index_arr = []
     for bn, obj in sorted(tracks, key=lambda kv: kv[0]):
@@ -183,90 +159,6 @@ def build_android_tracks_index(tracks: List[Tuple[str, dict]]) -> bytes:
         entry.update(obj)
         index_arr.append(entry)
     return json.dumps(index_arr, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-
-
-def build_viewer_tracks_array(tracks: List[Tuple[str, dict]]) -> List[dict]:
-    viewer_arr = []
-    for bn, obj in sorted(tracks, key=lambda kv: kv[1]["name"]):
-        vo = dict(obj)
-        vo["_file"] = bn
-        viewer_arr.append(vo)
-    return viewer_arr
-
-
-def sync_html_track_markers(
-    tracks: List[Tuple[str, dict]],
-    check_only: bool,
-    drifts: List[str],
-    updated: List[str],
-    verified: List[Tuple[str, str]],
-) -> None:
-    viewer_arr = build_viewer_tracks_array(tracks)
-    viewer_json = json.dumps(viewer_arr, separators=(",", ":"), ensure_ascii=False)
-
-    # 1. track-map-viewer.html (const TRACKS = [...];)
-    if VIEWER_HTML.exists():
-        raw = VIEWER_HTML.read_bytes()
-        text = raw.decode("utf-8")
-        tracks_js = f"const TRACKS = {viewer_json};"
-        new_text, nsub = re.subn(r"const TRACKS = \[.*?\];", lambda _: tracks_js, text, count=1, flags=re.S)
-        if nsub != 1:
-            drifts.append(f"{rel(VIEWER_HTML)} (missing 'const TRACKS = [...];' marker)")
-        else:
-            sync_file_bytes(VIEWER_HTML, new_text.encode("utf-8"), check_only, drifts, updated, verified)
-
-    # 2. usb_data_parser.html (/*__BUILTIN_TRACKS_START__*/.../*__BUILTIN_TRACKS_END__*/)
-    if USB_PARSER_HTML.exists():
-        raw = USB_PARSER_HTML.read_bytes()
-        text = raw.decode("utf-8")
-        if "/*__BUILTIN_TRACKS_START__*/" not in text:
-            drifts.append(f"{rel(USB_PARSER_HTML)} (missing BUILTIN_TRACKS marker)")
-        else:
-            repl = f"/*__BUILTIN_TRACKS_START__*/{viewer_json}/*__BUILTIN_TRACKS_END__*/"
-            new_text, nsub = re.subn(
-                r"/\*__BUILTIN_TRACKS_START__\*/.*?/\*__BUILTIN_TRACKS_END__\*/",
-                lambda _: repl,
-                text,
-                count=1,
-                flags=re.S,
-            )
-            if nsub != 1:
-                drifts.append(f"{rel(USB_PARSER_HTML)} (failed to substitute BUILTIN_TRACKS marker)")
-            else:
-                sync_file_bytes(USB_PARSER_HTML, new_text.encode("utf-8"), check_only, drifts, updated, verified)
-
-    # 3. recce-module.html (per-line track metadata)
-    if SIM_HTML.exists():
-        raw = SIM_HTML.read_bytes()
-        text = raw.decode("utf-8")
-        by_id: Dict[str, dict] = {obj["id"]: obj for _, obj in tracks}
-        lines = text.splitlines(keepends=True)
-        matched = 0
-        for idx, line in enumerate(lines):
-            m = re.match(r'^(\s*)(\{"id":"([^"]+)",.*?\})(,?)(\r?\n?)$', line)
-            if m and m.group(3) in by_id:
-                indent, _, tid, comma, eol = m.groups()
-                src = by_id[tid]
-                lite: Dict[str, object] = {"id": src["id"], "name": src["name"]}
-                if src.get("group"):
-                    lite["group"] = src["group"]
-                if src.get("layout"):
-                    lite["layout"] = src["layout"]
-                lite.update(
-                    {
-                        "series": src["series"],
-                        "length_km": src["length_km"],
-                        "target_lap_sec": src["target_lap_sec"],
-                        "sf": src["sf"],
-                        "sectors": src["sectors"],
-                    }
-                )
-                lines[idx] = f"{indent}{json.dumps(lite, separators=(',', ':'), ensure_ascii=False)}{comma}{eol}"
-                matched += 1
-        if matched == 0:
-            drifts.append(f"{rel(SIM_HTML)} (no track metadata lines matched)")
-        else:
-            sync_file_bytes(SIM_HTML, "".join(lines).encode("utf-8"), check_only, drifts, updated, verified)
 
 
 def main() -> int:
@@ -283,9 +175,9 @@ def main() -> int:
     updated: List[str] = []
     verified: List[Tuple[str, str]] = []
 
-    # 1. Tracks: shared/tracks -> firmware/data/tracks, Android tracks_index.json, HTML markers
+    # 1. Tracks: shared/tracks -> firmware/data/tracks, Android tracks_index.json
     sync_directory(SHARED_TRACKS, FW_TRACKS, "*.json", check_only, drifts, updated, verified)
-    master_tracks = load_master_tracks()
+    master_tracks = build_web.load_master_tracks()
     sync_file_bytes(
         ANDROID_TRACKS_INDEX,
         build_android_tracks_index(master_tracks),
@@ -294,7 +186,6 @@ def main() -> int:
         updated,
         verified,
     )
-    sync_html_track_markers(master_tracks, check_only, drifts, updated, verified)
 
     # 2. Audio: shared/audio -> firmware/data/audio & android assets/audio
     sync_directory(SHARED_AUDIO, FW_AUDIO, "*.wav", check_only, drifts, updated, verified)
@@ -304,11 +195,14 @@ def main() -> int:
     if SHARED_I18N.is_dir():
         sync_directory(SHARED_I18N, FW_LANG, "*.json", check_only, drifts, updated, verified)
 
-    # 4. Root web tools -> Android WebView & GitHub Pages docs/
-    # (Run AFTER HTML track marker sync so usb_data_parser.html is already up to date)
-    sync_file_copy(USB_PARSER_HTML, ANDROID_ANALYZER_HTML, check_only, drifts, updated, verified)
-    sync_file_copy(STAGE_PLANNER_HTML, DOCS_INDEX_HTML, check_only, drifts, updated, verified)
-    sync_file_copy(SOUNDBANK_JS, DOCS_SOUNDBANK_JS, check_only, drifts, updated, verified)
+    # 4. Web tools: web/apps + web/shared + shared/tracks -> dist/web, Android WebView, docs/
+    build_web.build_all_web(
+        check_only=check_only,
+        master_tracks=master_tracks,
+        drifts=drifts,
+        updated=updated,
+        verified=verified,
+    )
 
     mode = "CHECK" if check_only else "SYNC"
     print(f"[{mode}] Verified SHA-256 parity on {len(verified)} targets ({len(master_tracks)} circuits).")

@@ -4,6 +4,7 @@
 .gradle-local-tmp/
 .kotlin/
 build/
+dist/
 .cache/
 __pycache__/
 *.pyc

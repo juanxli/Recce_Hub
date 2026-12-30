@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="dark light" />
   <title>RECCE HUD · Phone Bridge Companion (0xFF10)</title>
   <style>
+/*__RECCE_THEME_CSS__*/
     :root {
       color-scheme: dark;
       --bg: #070a0f;
@@ -375,28 +376,20 @@
 
   <script src="./codriver_soundbank_69.js"></script>
   <script>
+/*__RECCE_SHARED_BLE_PROTOCOL_JS__*/
+  </script>
+  <script>
     (() => {
-      const UUID_SVC = 0xFF10;
-      const UUID_CUE = 0xFF11;
-      const UUID_TEL = 0xFF12;
-      const UUID_CMD = 0xFF13;
-
-      const CUE_NAMES = [
-        'R1','R2','R3','R4','R5','R6','L1','L2','L3','L4','L5','L6',
-        'HP_R','HP_L','SQR_R','SQR_L','CHICANE','FLAT','INTO','AND',
-        'IMMEDIATE','IMMEDIATELY','THEN','ONTO','KEEP_IN','KEEP_OUT',
-        'KEEP_L','KEEP_R','STAY_L','STAY_R','TIGHTENS','OPENS',
-        'LONG','HALF_LONG','NARROWS','OVER_CREST','OVER_JUMP','CREST',
-        'JUMP','BUMP','DIP','CAUTION','DANGER','DONT_CUT','CUT',
-        'BAD_CAMB','GOOD_CAMB','SLIPPERY','WATER','SURF_CHG',
-        'D_30','D_40','D_50','D_60','D_70','D_80','D_90','D_100',
-        'D_120','D_150','D_200','C_5','C_4','C_3','C_2','C_1',
-        'GO','FLYING_FINISH','FINISH'
-      ];
-
-      const STAGES = ['FREE STAGE','1/4 DRAG','1/2 DRAG'];
-      const STAGE_TYPES = ['RALLY','TRACK','DRAG','DASH'];
-      const RUN_STATES = ['IDLE','COUNTDOWN','RUNNING','FINISHED'];
+      const {
+        UUID_SVC,
+        UUID_CUE,
+        UUID_TEL,
+        UUID_CMD,
+        CUE_NAMES,
+        STAGES,
+        STAGE_TYPES,
+        RUN_STATES
+      } = window.RecceBleProtocol;
 
       let bleDev = null, chCue = null, chTel = null, chCmd = null;
       let audioCtx = null, audioCache = new Map();
