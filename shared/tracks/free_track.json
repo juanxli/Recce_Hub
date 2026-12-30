@@ -1,0 +1,25 @@
+{
+  "id": "FREE",
+  "name": "FREE TRACK",
+  "series": "SPAIN,FIA,IMSA,WEC",
+  "length_km": 2.25,
+  "target_lap_sec": 68.9,
+  "sf": {
+    "lat": 0,
+    "lon": 0,
+    "heading": 0,
+    "half_width_m": 14
+  },
+  "sectors": [
+    {
+      "lat": 0,
+      "lon": 0,
+      "target_sec": 22.5
+    },
+    {
+      "lat": 0,
+      "lon": 0,
+      "target_sec": 23.2
+    }
+  ]
+}

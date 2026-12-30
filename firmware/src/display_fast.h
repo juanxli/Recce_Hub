@@ -741,6 +741,7 @@ private:
   bool ready_ = false;
 };
 
+#ifdef DISPLAY_FAST_IMPLEMENTATION
 void IRAM_ATTR displayFastTeIsr(void *arg) {
   DisplayFastEngine *self = static_cast<DisplayFastEngine *>(arg);
   const uint32_t nowUs = (uint32_t)esp_timer_get_time();
@@ -786,3 +787,4 @@ void IRAM_ATTR displayFastTeIsr(void *arg) {
     }
   }
 }
+#endif

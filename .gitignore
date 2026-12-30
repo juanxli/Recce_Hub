@@ -1,19 +1,30 @@
+# Build & IDE caches
 .pio/
 .gradle/
 .gradle-local-tmp/
 .kotlin/
 build/
-*.log
-*.zip
 .cache/
-RECCE-HUD-Companion.apk
+__pycache__/
+*.pyc
 compile_commands.json
 local.properties
-*.apk
-logs/
 stage-planner-pages/
+
+# Logs, archives, binaries & test reports
+*.log
+*.zip
+*.apk
+*.obj
+RECCE-HUD-Companion.apk
+recce_audit_bundle.zip
+repo_manifest.csv
+logs/
+recce logs/
+tools/stress_report_*.json
+firmware/gnss_emi_log.txt
+firmware/lib/**/extras/*.pdf
+
+# OS files
 .DS_Store
 Thumbs.db
-
-*.obj
-recce logs/

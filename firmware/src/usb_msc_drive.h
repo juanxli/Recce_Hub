@@ -6,8 +6,8 @@
 #include <esp_task_wdt.h>
 #include <atomic>
 #include "hud_types.h"
-#include "recce_engine.h"
-#include "track_session.h"
+#include "modes/recce_engine.h"
+#include "modes/track_session.h"
 
 #if !ARDUINO_USB_MODE
 #include <USB.h>
@@ -1138,6 +1138,7 @@ private:
     }
 };
 
+#ifdef USB_MSC_DRIVE_IMPLEMENTATION
 // Global pre-init hook: runs during C++ static initialization before app_main() calls USB.begin()
 struct HudUsbDrivePreInitializer {
     HudUsbDrivePreInitializer() {
@@ -1216,3 +1217,5 @@ extern "C" {
     }
 }
 #endif
+#endif
+

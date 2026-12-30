@@ -17,11 +17,12 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TRACKS_DIR = os.path.join(ROOT, "firmware", "data", "tracks")
+TRACKS_DIR = os.path.join(ROOT, "shared", "tracks")
+FIRMWARE_TRACKS_DIR = os.path.join(ROOT, "firmware", "data", "tracks")
 ANDROID_INDEX = os.path.join(ROOT, "android-companion", "app", "src", "main", "assets", "tracks", "tracks_index.json")
 VIEWER_HTML = os.path.join(ROOT, "track-map-viewer.html")
 SIM_HTML = os.path.join(ROOT, "recce-module.html")
-CACHE_DIR = r"C:\Users\juans\.gemini\antigravity\brain\d25948ab-8f23-4910-b05d-51da848e3038\scratch\osm_cache"
+CACHE_DIR = os.environ.get("RECCE_OSM_CACHE_DIR", os.path.join(ROOT, ".cache", "osm_cache"))
 
 MAX_SHAPE_PTS = 440  # Firmware buffer is 512 (PSRAM); keep comfortable headroom
 MAX_PIT_PTS = 64     # Firmware pit buffer is 96 (PSRAM)
