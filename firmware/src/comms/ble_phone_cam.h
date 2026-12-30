@@ -4,7 +4,10 @@
 #include "../ble_obd.h"
 #include "../ble_radio.h"
 #include "../codriver_soundbank.h"
+#include "../generated/recce_spec.h"
 #include "../hud_logic_pure.h"
+static_assert(CUE_COUNT == RecceSpec::PACENOTE_TOKEN_COUNT,
+              "RallyCueId count must match shared/spec/protocol.json");
 #include "../hud_types.h"
 #include <Arduino.h>
 #include <NimBLEDevice.h>

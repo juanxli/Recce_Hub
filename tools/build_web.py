@@ -51,6 +51,7 @@ SHARED_SOUNDBANK_JS = WEB_SHARED / "codriver_soundbank_69.js"
 SHARED_MARKERS: Dict[str, Path] = {
     "/*__RECCE_THEME_CSS__*/": WEB_SHARED / "recce-theme.css",
     "/*__RECCE_TAILWIND_CSS__*/": WEB_SHARED / "recce-tailwind.css",
+    "/*__RECCE_SHARED_SPEC_JS__*/": WEB_SHARED / "recce-spec.js",
     "/*__RECCE_SHARED_TLOG_PARSER_JS__*/": WEB_SHARED / "tlog-parser.js",
     "/*__RECCE_SHARED_BLE_PROTOCOL_JS__*/": WEB_SHARED / "ble-protocol.js",
     "/*__RECCE_SHARED_TRACKS_LOADER_JS__*/": WEB_SHARED / "tracks-loader.js",

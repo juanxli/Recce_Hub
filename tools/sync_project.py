@@ -34,6 +34,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import build_web  # noqa: E402
+import gen_spec  # noqa: E402
 
 ROOT = TOOLS_DIR.parent
 
@@ -174,6 +175,14 @@ def main() -> int:
     drifts: List[str] = []
     updated: List[str] = []
     verified: List[Tuple[str, str]] = []
+
+    # 0. Cross-platform specs: shared/spec/*.json -> firmware, Android, Web
+    gen_spec.generate_all_specs(
+        check_only=check_only,
+        drifts=drifts,
+        updated=updated,
+        verified=verified,
+    )
 
     # 1. Tracks: shared/tracks -> firmware/data/tracks, Android tracks_index.json
     sync_directory(SHARED_TRACKS, FW_TRACKS, "*.json", check_only, drifts, updated, verified)

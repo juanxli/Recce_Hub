@@ -1,0 +1,28 @@
+{
+  "$schema": "recce-hud/palette-spec/v1",
+  "amoled": {
+    "BG": { "rgb565": "0x0000", "hex": "#000000", "comment": "True-black AMOLED canvas" },
+    "SURFACE": { "rgb565": "0x18E4", "hex": "#1A1D24", "comment": "Inactive delta track, modal cards" },
+    "BORDER": { "rgb565": "0x2966", "hex": "#2B2F36", "comment": "Subtle neutral slate borders/dividers" },
+    "DRIVER_BG": { "rgb565": "0x072E", "hex": "#00E676", "comment": "Bright motorsport green (#000000 bold text)" },
+    "PURPLE": { "rgb565": "0xD01F", "hex": "#D500F9", "comment": "Car fastest lap / purple delta" },
+    "GREEN": { "rgb565": "0x072E", "hex": "#00E676", "comment": "Driver PB / negative delta" },
+    "RED": { "rgb565": "0xF8A8", "hex": "#FF1744", "comment": "Positive delta / NO GPS pill" },
+    "AMBER": { "rgb565": "0xFD80", "hex": "#FFB300", "comment": "OUTLAP / acquiring GPS / handover border" },
+    "PRIMARY": { "rgb565": "0xFFFF", "hex": "#FFFFFF", "comment": "Hero numbers" },
+    "MUTED": { "rgb565": "0x6BB0", "hex": "#6E7681", "comment": "Slate gray (fixed from 0x6BA0 olive)" }
+  },
+  "companion": {
+    "BG": "#070A0F",
+    "PANEL": "#101622",
+    "PANEL_ALT": "#172031",
+    "BORDER": "#28354D",
+    "TEXT": "#F1F5F9",
+    "MUTED": "#94A3B8",
+    "CYAN": "#22D3EE",
+    "EMERALD": "#34D399",
+    "AMBER": "#FBBF24",
+    "ROSE": "#FB7185",
+    "PURPLE": "#C084FC"
+  }
+}

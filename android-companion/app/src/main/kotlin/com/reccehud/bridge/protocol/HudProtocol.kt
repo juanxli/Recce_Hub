@@ -1,5 +1,6 @@
 package com.reccehud.bridge.protocol
 
+import com.reccehud.bridge.generated.RecceSpec
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
@@ -39,28 +40,28 @@ data class StageDef(
 
 /** Remote control opcodes written to characteristic 0xFF13 on T4S3_HUD. */
 object PhoneRemoteOpcode {
-  const val CYCLE_VIEW = 1
-  const val START_OR_MARK = 2
-  const val TOGGLE_MENU = 3
-  const val CYCLE_AUDIO_MODE = 4
-  const val SET_ROUTE_MODE = 5
-  const val CAM_REC_TOGGLE = 6
-  const val CAM_HILIGHT = 7
-  const val SET_AUDIO_OUT = 8
-  const val LOCK_START_FLAG = 9
-  const val LOCK_FINISH_FLAG = 10
-  const val CYCLE_STAGE = 11
-  const val ABORT_COUNTDOWN = 12
-  const val CYCLE_FREE_TYPE = 13
-  const val TOGGLE_GATE_MODE = 14
-  const val OPEN_TRACK_MAP = 15
-  const val SELECT_DRIVER = 16
-  const val TOGGLE_REVERSE = 17
-  const val CYCLE_GNSS_RATE = 18
-  const val RESET_GNSS_JITTER = 19
-  const val SET_FRIENDS_MODE = 20
-  const val SET_FRIENDS_CHASE = 21
-  const val HAND_TO_FRIEND = 22
+  const val CYCLE_VIEW = RecceSpec.RemoteOpcode.CYCLE_VIEW
+  const val START_OR_MARK = RecceSpec.RemoteOpcode.START_OR_MARK
+  const val TOGGLE_MENU = RecceSpec.RemoteOpcode.TOGGLE_MENU
+  const val CYCLE_AUDIO_MODE = RecceSpec.RemoteOpcode.CYCLE_AUDIO_MODE
+  const val SET_ROUTE_MODE = RecceSpec.RemoteOpcode.SET_ROUTE_MODE
+  const val CAM_REC_TOGGLE = RecceSpec.RemoteOpcode.CAM_REC_TOGGLE
+  const val CAM_HILIGHT = RecceSpec.RemoteOpcode.CAM_HILIGHT
+  const val SET_AUDIO_OUT = RecceSpec.RemoteOpcode.SET_AUDIO_OUT
+  const val LOCK_START_FLAG = RecceSpec.RemoteOpcode.LOCK_START_FLAG
+  const val LOCK_FINISH_FLAG = RecceSpec.RemoteOpcode.LOCK_FINISH_FLAG
+  const val CYCLE_STAGE = RecceSpec.RemoteOpcode.CYCLE_STAGE
+  const val ABORT_COUNTDOWN = RecceSpec.RemoteOpcode.ABORT_COUNTDOWN
+  const val CYCLE_FREE_TYPE = RecceSpec.RemoteOpcode.CYCLE_FREE_TYPE
+  const val TOGGLE_GATE_MODE = RecceSpec.RemoteOpcode.TOGGLE_GATE_MODE
+  const val OPEN_TRACK_MAP = RecceSpec.RemoteOpcode.OPEN_TRACK_MAP
+  const val SELECT_DRIVER = RecceSpec.RemoteOpcode.SELECT_DRIVER
+  const val TOGGLE_REVERSE = RecceSpec.RemoteOpcode.TOGGLE_REVERSE
+  const val CYCLE_GNSS_RATE = RecceSpec.RemoteOpcode.CYCLE_GNSS_RATE
+  const val RESET_GNSS_JITTER = RecceSpec.RemoteOpcode.RESET_GNSS_JITTER
+  const val SET_FRIENDS_MODE = RecceSpec.RemoteOpcode.SET_FRIENDS_MODE
+  const val SET_FRIENDS_CHASE = RecceSpec.RemoteOpcode.SET_FRIENDS_CHASE
+  const val HAND_TO_FRIEND = RecceSpec.RemoteOpcode.HAND_TO_FRIEND
 }
 
 data class GnssSatBarInfo(
@@ -170,13 +171,13 @@ sealed class HudDataPacket {
 }
 
 object HudProtocol {
-  val UUID_SERVICE: UUID = UUID.fromString("0000ff10-0000-1000-8000-00805f9b34fb")
-  val UUID_CHAR_CUE: UUID = UUID.fromString("0000ff11-0000-1000-8000-00805f9b34fb")
-  val UUID_CHAR_TELEM: UUID = UUID.fromString("0000ff12-0000-1000-8000-00805f9b34fb")
-  val UUID_CHAR_CMD: UUID = UUID.fromString("0000ff13-0000-1000-8000-00805f9b34fb")
-  val UUID_CHAR_DATA_CTRL: UUID = UUID.fromString("0000ff14-0000-1000-8000-00805f9b34fb")
-  val UUID_CHAR_DATA_STREAM: UUID = UUID.fromString("0000ff15-0000-1000-8000-00805f9b34fb")
-  val UUID_CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+  val UUID_SERVICE: UUID = RecceSpec.Ble.UUID_SERVICE
+  val UUID_CHAR_CUE: UUID = RecceSpec.Ble.UUID_CHAR_CUE
+  val UUID_CHAR_TELEM: UUID = RecceSpec.Ble.UUID_CHAR_TELEM
+  val UUID_CHAR_CMD: UUID = RecceSpec.Ble.UUID_CHAR_CMD
+  val UUID_CHAR_DATA_CTRL: UUID = RecceSpec.Ble.UUID_CHAR_DATA_CTRL
+  val UUID_CHAR_DATA_STREAM: UUID = RecceSpec.Ble.UUID_CHAR_DATA_STREAM
+  val UUID_CCCD: UUID = RecceSpec.Ble.UUID_CCCD
 
   val STAGES: List<StageDef> = listOf(
     StageDef(0, "FREE STAGE", StageType.RALLY, 2.000f, 60.00f),
@@ -185,18 +186,7 @@ object HudProtocol {
   )
 
   /** Exact 1:1 order with firmware RallyCueId enum (0..68) and bundled WAV assets. */
-  val CUE_NAMES: List<String> = listOf(
-    "R1", "R2", "R3", "R4", "R5", "R6", "L1", "L2", "L3", "L4", "L5", "L6",
-    "HP_R", "HP_L", "SQR_R", "SQR_L", "CHICANE", "FLAT", "INTO", "AND",
-    "IMMEDIATE", "IMMEDIATELY", "THEN", "ONTO", "KEEP_IN", "KEEP_OUT",
-    "KEEP_L", "KEEP_R", "STAY_L", "STAY_R", "TIGHTENS", "OPENS",
-    "LONG", "HALF_LONG", "NARROWS", "OVER_CREST", "OVER_JUMP", "CREST",
-    "JUMP", "BUMP", "DIP", "CAUTION", "DANGER", "DONT_CUT", "CUT",
-    "BAD_CAMB", "GOOD_CAMB", "SLIPPERY", "WATER", "SURF_CHG",
-    "D_30", "D_40", "D_50", "D_60", "D_70", "D_80", "D_90", "D_100",
-    "D_120", "D_150", "D_200", "C_5", "C_4", "C_3", "C_2", "C_1",
-    "GO", "FLYING_FINISH", "FINISH",
-  )
+  val CUE_NAMES: List<String> = RecceSpec.PACENOTE_TOKENS
 
   fun stageFor(index: Int): StageDef = STAGES.getOrElse(index) { STAGES.first() }
 

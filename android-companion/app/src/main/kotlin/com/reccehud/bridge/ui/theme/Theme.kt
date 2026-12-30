@@ -8,18 +8,19 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
+import com.reccehud.bridge.generated.RecceSpec
 
-val HudBg = Color(0xFF070A0F)
-val HudPanel = Color(0xFF101622)
-val HudPanelAlt = Color(0xFF172031)
-val HudBorder = Color(0xFF28354D)
-val HudText = Color(0xFFF1F5F9)
-val HudMuted = Color(0xFF94A3B8)
-val HudCyan = Color(0xFF22D3EE)
-val HudEmerald = Color(0xFF34D399)
-val HudAmber = Color(0xFFFBBF24)
-val HudRose = Color(0xFFFB7185)
-val HudPurple = Color(0xFFC084FC)
+val HudBg = Color(RecceSpec.Palette.COMPANION_BG)
+val HudPanel = Color(RecceSpec.Palette.COMPANION_PANEL)
+val HudPanelAlt = Color(RecceSpec.Palette.COMPANION_PANEL_ALT)
+val HudBorder = Color(RecceSpec.Palette.COMPANION_BORDER)
+val HudText = Color(RecceSpec.Palette.COMPANION_TEXT)
+val HudMuted = Color(RecceSpec.Palette.COMPANION_MUTED)
+val HudCyan = Color(RecceSpec.Palette.COMPANION_CYAN)
+val HudEmerald = Color(RecceSpec.Palette.COMPANION_EMERALD)
+val HudAmber = Color(RecceSpec.Palette.COMPANION_AMBER)
+val HudRose = Color(RecceSpec.Palette.COMPANION_ROSE)
+val HudPurple = Color(RecceSpec.Palette.COMPANION_PURPLE)
 
 private val MotorsportDarkScheme = darkColorScheme(
   primary = HudPurple,

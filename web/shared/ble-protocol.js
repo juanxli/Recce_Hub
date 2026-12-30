@@ -1,31 +1,26 @@
 /* RECCE-HUD Shared BLE GATT Protocol Constants (Service 0xFF10)
- * Single source of truth for Web Bluetooth tools, aligned with
- * firmware/src/comms/ble_phone_cam.h and Android BleBridgeService.
+ * Consumes generated window.RecceSpec (from shared/spec/protocol.json).
  */
 (function (global) {
   'use strict';
 
-  const UUID_SVC = 0xFF10;
-  const UUID_CUE = 0xFF11; // Notify: co-driver cue IDs
-  const UUID_TEL = 0xFF12; // Notify: telemetry / drag / lap frame
-  const UUID_CMD = 0xFF13; // Write: remote command / control opcodes
+  const spec = global.RecceSpec;
+  if (!spec) {
+    throw new Error('RecceSpec must be loaded before ble-protocol.js');
+  }
 
-  const CUE_NAMES = [
-    'R1','R2','R3','R4','R5','R6','L1','L2','L3','L4','L5','L6',
-    'HP_R','HP_L','SQR_R','SQR_L','CHICANE','FLAT','INTO','AND',
-    'IMMEDIATE','IMMEDIATELY','THEN','ONTO','KEEP_IN','KEEP_OUT',
-    'KEEP_L','KEEP_R','STAY_L','STAY_R','TIGHTENS','OPENS',
-    'LONG','HALF_LONG','NARROWS','OVER_CREST','OVER_JUMP','CREST',
-    'JUMP','BUMP','DIP','CAUTION','DANGER','DONT_CUT','CUT',
-    'BAD_CAMB','GOOD_CAMB','SLIPPERY','WATER','SURF_CHG',
-    'D_30','D_40','D_50','D_60','D_70','D_80','D_90','D_100',
-    'D_120','D_150','D_200','C_5','C_4','C_3','C_2','C_1',
-    'GO','FLYING_FINISH','FINISH'
-  ];
+  const UUID_SVC = spec.BLE.UUID_SVC;
+  const UUID_CUE = spec.BLE.UUID_CUE;
+  const UUID_TEL = spec.BLE.UUID_TEL;
+  const UUID_CMD = spec.BLE.UUID_CMD;
+  const UUID_DATA_CTRL = spec.BLE.UUID_DATA_CTRL;
+  const UUID_DATA_STREAM = spec.BLE.UUID_DATA_STREAM;
 
-  const STAGES = ['FREE STAGE', '1/4 DRAG', '1/2 DRAG'];
-  const STAGE_TYPES = ['RALLY', 'TRACK', 'DRAG', 'DASH'];
-  const RUN_STATES = ['IDLE', 'COUNTDOWN', 'RUNNING', 'FINISHED'];
+  const CUE_NAMES = spec.PACENOTE_TOKENS;
+  const STAGES = spec.STAGES;
+  const STAGE_TYPES = spec.STAGE_TYPES;
+  const RUN_STATES = spec.RUN_STATES;
+  const REMOTE_OPCODES = spec.REMOTE_OPCODES;
 
   function cueName(id) {
     return CUE_NAMES[id] || ('CUE_' + id);
@@ -43,10 +38,13 @@
     UUID_CUE,
     UUID_TEL,
     UUID_CMD,
+    UUID_DATA_CTRL,
+    UUID_DATA_STREAM,
     CUE_NAMES,
     STAGES,
     STAGE_TYPES,
     RUN_STATES,
+    REMOTE_OPCODES,
     cueName,
     buildRequestDeviceOptions
   });

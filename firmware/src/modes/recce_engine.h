@@ -13,6 +13,7 @@
 #include <atomic>
 #include <ctype.h>
 #include <math.h>
+#include "../generated/recce_spec.h"
 #include "../hud_types.h"
 #include "../hud_logic_pure.h"
 #include "../hud_i18n.h"
@@ -402,7 +403,7 @@ struct __attribute__((packed)) TlbHeader {
   uint32_t startMs;   // millis() at file open
   uint32_t reserved;  // 0
 };
-static_assert(sizeof(TlbHeader) == 16, "TlbHeader must be 16 bytes");
+static_assert(sizeof(TlbHeader) == RecceSpec::TLB_HEADER_SIZE, "TlbHeader must match RecceSpec::TLB_HEADER_SIZE");
 
 struct __attribute__((packed)) TlbRecord {
   uint32_t elapsedMs;    // elapsed ms since run start
@@ -422,7 +423,7 @@ struct __attribute__((packed)) TlbRecord {
   uint8_t flags;    // bit0=obdActive, bit1=evMode, bit2=evBmsValid,
                     // bit3=stationaryHeartbeat
 };
-static_assert(sizeof(TlbRecord) == 28, "TlbRecord must be 28 bytes");
+static_assert(sizeof(TlbRecord) == RecceSpec::TLB_RECORD_SIZE, "TlbRecord must match RecceSpec::TLB_RECORD_SIZE");
 
 class TelemetryLogger {
 public:

@@ -5,11 +5,12 @@
 (function (global) {
   'use strict';
 
-  const TLB_MAGIC = 'TLB1';
-  const TLB_HEADER_SIZE = 16;
-  const TLB_DEFAULT_RECORD_SIZE = 28;
+  const specTlog = (global.RecceSpec && global.RecceSpec.TLOG) || null;
+  const TLB_MAGIC = specTlog ? specTlog.MAGIC : 'TLB1';
+  const TLB_HEADER_SIZE = specTlog ? specTlog.HEADER_SIZE : 16;
+  const TLB_DEFAULT_RECORD_SIZE = specTlog ? specTlog.RECORD_SIZE : 28;
   const MPS_TO_KPH = 3.6;
-  const SYNC_NAMES = ['', 'LAUNCH_SYNC', 'CLAP_SYNC', 'LAP_SYNC', 'SPLIT_SYNC', 'STOP_SYNC'];
+  const SYNC_NAMES = specTlog ? specTlog.SYNC_CODES : ['', 'LAUNCH_SYNC', 'CLAP_SYNC', 'LAP_SYNC', 'SPLIT_SYNC', 'STOP_SYNC'];
 
   let _crc32Table = null;
 

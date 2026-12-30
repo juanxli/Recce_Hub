@@ -1,0 +1,71 @@
+{
+  "$schema": "recce-hud/protocol-spec/v1",
+  "ble": {
+    "service_uuid_16": "0xFF10",
+    "service_uuid_128": "0000ff10-0000-1000-8000-00805f9b34fb",
+    "char_cue_uuid_16": "0xFF11",
+    "char_cue_uuid_128": "0000ff11-0000-1000-8000-00805f9b34fb",
+    "char_telem_uuid_16": "0xFF12",
+    "char_telem_uuid_128": "0000ff12-0000-1000-8000-00805f9b34fb",
+    "char_cmd_uuid_16": "0xFF13",
+    "char_cmd_uuid_128": "0000ff13-0000-1000-8000-00805f9b34fb",
+    "char_data_ctrl_uuid_16": "0xFF14",
+    "char_data_ctrl_uuid_128": "0000ff14-0000-1000-8000-00805f9b34fb",
+    "char_data_stream_uuid_16": "0xFF15",
+    "char_data_stream_uuid_128": "0000ff15-0000-1000-8000-00805f9b34fb",
+    "cccd_uuid_16": "0x2902",
+    "cccd_uuid_128": "00002902-0000-1000-8000-00805f9b34fb"
+  },
+  "remote_opcodes": {
+    "CYCLE_VIEW": 1,
+    "START_OR_MARK": 2,
+    "TOGGLE_MENU": 3,
+    "CYCLE_AUDIO_MODE": 4,
+    "SET_ROUTE_MODE": 5,
+    "CAM_REC_TOGGLE": 6,
+    "CAM_HILIGHT": 7,
+    "SET_AUDIO_OUT": 8,
+    "LOCK_START_FLAG": 9,
+    "LOCK_FINISH_FLAG": 10,
+    "CYCLE_STAGE": 11,
+    "ABORT_COUNTDOWN": 12,
+    "CYCLE_FREE_TYPE": 13,
+    "TOGGLE_GATE_MODE": 14,
+    "OPEN_TRACK_MAP": 15,
+    "SELECT_DRIVER": 16,
+    "TOGGLE_REVERSE": 17,
+    "CYCLE_GNSS_RATE": 18,
+    "RESET_GNSS_JITTER": 19,
+    "SET_FRIENDS_MODE": 20,
+    "SET_FRIENDS_CHASE": 21,
+    "HAND_TO_FRIEND": 22
+  },
+  "pacenote_tokens": [
+    "R1", "R2", "R3", "R4", "R5", "R6", "L1", "L2", "L3", "L4", "L5", "L6",
+    "HP_R", "HP_L", "SQR_R", "SQR_L", "CHICANE", "FLAT", "INTO", "AND",
+    "IMMEDIATE", "IMMEDIATELY", "THEN", "ONTO", "KEEP_IN", "KEEP_OUT",
+    "KEEP_L", "KEEP_R", "STAY_L", "STAY_R", "TIGHTENS", "OPENS",
+    "LONG", "HALF_LONG", "NARROWS", "OVER_CREST", "OVER_JUMP", "CREST",
+    "JUMP", "BUMP", "DIP", "CAUTION", "DANGER", "DONT_CUT", "CUT",
+    "BAD_CAMB", "GOOD_CAMB", "SLIPPERY", "WATER", "SURF_CHG",
+    "D_30", "D_40", "D_50", "D_60", "D_70", "D_80", "D_90", "D_100",
+    "D_120", "D_150", "D_200", "C_5", "C_4", "C_3", "C_2", "C_1",
+    "GO", "FLYING_FINISH", "FINISH"
+  ],
+  "tlog": {
+    "magic": "TLB1",
+    "version": 1,
+    "header_size": 16,
+    "record_size": 28,
+    "sync_codes": ["", "LAUNCH_SYNC", "CLAP_SYNC", "LAP_SYNC", "SPLIT_SYNC", "STOP_SYNC"],
+    "flags": {
+      "OBD_ACTIVE": 1,
+      "EV_MODE": 2,
+      "EV_BMS_VALID": 4,
+      "STATIONARY_HEARTBEAT": 8
+    }
+  },
+  "stages": ["FREE STAGE", "1/4 DRAG", "1/2 DRAG"],
+  "stage_types": ["RALLY", "TRACK", "DRAG", "DASH"],
+  "run_states": ["IDLE", "COUNTDOWN", "RUNNING", "FINISHED"]
+}
